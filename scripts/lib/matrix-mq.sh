@@ -12,6 +12,10 @@
 #   4. the broker: the driver starts the ones that are not there yet (once for the whole run).
 #
 # The file is sourced, it is not a program.
+#
+# The environment (the driver sets it):
+#   WORK                   the directory of the run (the broker of the run writes its files there)
+#   NAMESRV                the address of the name server of the RocketMQ
 
 # The options of the queue, filled by mq_capture_args and mq_sink_args.
 MQ_ARGS=()
@@ -138,7 +142,10 @@ start_kafka() {
     -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
     -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
     -e KAFKA_NUM_PARTITIONS=1 \
-    "$image" >/dev/null || return 1
+    "$image" >/dev/null || {
+    echo "the Kafka did not start: the image $image could not be pulled or run" >&2
+    return 1
+  }
   STARTED_KAFKA=1
   # the broker needs a moment before it accepts a connection
   wait_for_port 127.0.0.1 "$KAFKA_PORT" 120
@@ -168,11 +175,11 @@ start_rocketmq() {
     fi
   done
 
-  mkdir -p "$MATRIX_WORK/rocketmq"
-  cat > "$MATRIX_WORK/rocketmq/namesrv.conf" <<EOF
+  mkdir -p "$WORK/rocketmq"
+  cat > "$WORK/rocketmq/namesrv.conf" <<EOF
 listenPort=$namesrv_port
 EOF
-  cat > "$MATRIX_WORK/rocketmq/broker.conf" <<EOF
+  cat > "$WORK/rocketmq/broker.conf" <<EOF
 brokerClusterName = DefaultCluster
 brokerName = broker-a
 brokerId = 0
@@ -188,13 +195,19 @@ EOF
   docker network inspect "$network" >/dev/null 2>&1 || docker network create "$network" >/dev/null
   docker run -d --name "$namesrv" --network "$network" \
     -p "$namesrv_port:$namesrv_port" \
-    -v "$MATRIX_WORK/rocketmq/namesrv.conf:/tmp/namesrv.conf:ro" \
-    "$image" nameserver -c /tmp/namesrv.conf >/dev/null || return 1
+    -v "$WORK/rocketmq/namesrv.conf:/tmp/namesrv.conf:ro" \
+    "$image" nameserver -c /tmp/namesrv.conf >/dev/null || {
+    echo "the name server of the RocketMQ did not start: the image $image could not be pulled or run" >&2
+    return 1
+  }
   docker run -d --name "$broker" --network "$network" \
     -e "NAMESRV_ADDR=$namesrv:$namesrv_port" \
     -p "$broker_port:$broker_port" -p "$((broker_port + 1)):$((broker_port + 1))" \
-    -v "$MATRIX_WORK/rocketmq/broker.conf:/tmp/broker-ci.conf:ro" \
-    "$image" broker -c /tmp/broker-ci.conf >/dev/null || return 1
+    -v "$WORK/rocketmq/broker.conf:/tmp/broker-ci.conf:ro" \
+    "$image" broker -c /tmp/broker-ci.conf >/dev/null || {
+    echo "the broker of the RocketMQ did not start: the image $image could not be pulled or run" >&2
+    return 1
+  }
   STARTED_ROCKETMQ=1
 
   # the broker has to register with the name server
