@@ -1,0 +1,471 @@
+package com.dyrnq.cdc.mq.redis;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import java.util.regex.Pattern;
+import com.dyrnq.cdc.spi.mq.MqConsumer;
+import com.dyrnq.cdc.spi.mq.MqMessage;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.StreamEntryID;
+import redis.clients.jedis.exceptions.JedisDataException;
+import redis.clients.jedis.params.XAutoClaimParams;
+import redis.clients.jedis.params.XReadGroupParams;
+import redis.clients.jedis.resps.StreamEntry;
+import redis.clients.jedis.resps.StreamPendingSummary;
+
+/**
+ * Redis Streams consumer implementation.
+ *
+ * <p>The consumption uses a consumer group, so the semantics are the ones of the Kafka
+ * implementation: the offset is committed only after the batch has been processed, and a crash
+ * in between replays the batch instead of losing it.
+ *
+ * <p>How the at-least-once semantics are built on the streams:
+ * <ul>
+ *     <li>a stream is read with {@code XREADGROUP}, which delivers the entries to the consumer
+ *         and puts them into the pending list of the group - the pending list is the
+ *         bookkeeping of "delivered but not acknowledged";</li>
+ *     <li>the entry is acknowledged ({@code XACK}) when the batch has been processed, so an
+ *         entry that is still pending after a crash is delivered again;</li>
+ *     <li>the pending entries of a consumer that died belong to it, so they are only delivered
+ *         again when another consumer claims them ({@code XAUTOCLAIM}) - the claim happens when
+ *         the subscription is refreshed;</li>
+ *     <li>the pending entries of the consumer itself are read first, so that the messages that
+ *         were not processed keep their place in front of the new ones.</li>
+ * </ul>
+ *
+ * <p>Redis has no server side subscription by a pattern, so the topics of the pattern are
+ * resolved from the registry of the topics (the sorted set the producers write into) and the
+ * subscription is refreshed periodically. A topic that is not published any more leaves the
+ * registry and its subscription is dropped, so that neither the registry nor the list of the
+ * subscribed streams grows with every table that ever existed.
+ */
+public class RedisMqConsumer implements MqConsumer {
+
+    private static final Logger LOG = Logger.getLogger(RedisMqConsumer.class.getName());
+
+    /**
+     * The id that reads the entries that were delivered to this consumer but not acknowledged.
+     */
+    private static final StreamEntryID PENDING_ID = new StreamEntryID(0, 0);
+
+    /**
+     * The id that reads the entries that were never delivered to any consumer of the group.
+     */
+    private static final StreamEntryID NEW_ID = StreamEntryID.UNRECEIVED_ENTRY;
+
+    private final JedisPool pool;
+
+    private final RedisOptions options;
+
+    private final String groupId;
+
+    private final String consumerName;
+
+    /**
+     * The pattern of the subscription, empty when the topics are subscribed one by one.
+     */
+    private volatile String pattern = "";
+
+    /**
+     * The subscribed topics, in the CDC topic space.
+     */
+    private final List<String> topics = new ArrayList<>();
+
+    /**
+     * The topics that were subscribed one by one (not by a pattern).
+     *
+     * <p>They are never dropped by the cleanup of the subscriptions: the caller asked for them
+     * explicitly, so it is not up to the registry to decide that they are gone.
+     */
+    private final Set<String> explicit = new LinkedHashSet<>();
+
+    /**
+     * The entries that have been delivered but not acknowledged yet, per stream.
+     */
+    private final Map<String, List<StreamEntryID>> toAck = new LinkedHashMap<>();
+
+    /**
+     * The last acknowledged entry of a stream, per stream.
+     */
+    private final Map<String, Long> committed = new LinkedHashMap<>();
+
+    private final Object lock = new Object();
+
+    /**
+     * @param options the options of the implementation
+     * @param groupId the consumer group
+     */
+    public RedisMqConsumer(RedisOptions options, String groupId) {
+        this(options, groupId, options.consumerName(groupId));
+    }
+
+    /**
+     * @param options  the options of the implementation
+     * @param groupId  the consumer group
+     * @param consumer the name of the consumer inside the group
+     */
+    public RedisMqConsumer(RedisOptions options, String groupId, String consumer) {
+        this.options = options;
+        this.groupId = groupId == null || groupId.isBlank() ? "cdc-sink" : groupId;
+        this.consumerName = consumer == null || consumer.isBlank() ? this.groupId : consumer;
+        this.pool = RedisClients.createPool(options);
+        LOG.info("the Redis Streams consumer is created: " + options.host() + ":" + options.port()
+                + " db=" + options.database()
+                + " tls=" + options.tls()
+                + " group=" + this.groupId
+                + " consumer=" + this.consumerName
+                + " autoOffsetReset=" + options.autoOffsetReset());
+    }
+
+    @Override
+    public void subscribe(Collection<String> topics) {
+        try (Jedis jedis = pool.getResource()) {
+            for (String topic : topics) {
+                addTopic(jedis, topic);
+                synchronized (lock) {
+                    explicit.add(topic);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void subscribeByPattern(String pattern) {
+        // The topics of the pattern are resolved from the registry of the topics, the refresh
+        // picks up the ones that appear while the sink runs
+        this.pattern = pattern == null ? "" : pattern;
+        try (Jedis jedis = pool.getResource()) {
+            resolve(jedis);
+        }
+    }
+
+    @Override
+    public List<MqMessage> poll(Duration timeout) {
+        long start = System.nanoTime();
+        List<MqMessage> out = new ArrayList<>();
+        try (Jedis jedis = pool.getResource()) {
+            // The entries that were delivered but not acknowledged come first: they are the ones
+            // of a batch that was not processed when the process died.
+            read(jedis, out, PENDING_ID);
+            if (out.isEmpty()) {
+                read(jedis, out, NEW_ID);
+            }
+        }
+        long elapsed = (System.nanoTime() - start) / 1_000_000L;
+        long remaining = (timeout == null ? 0L : timeout.toMillis()) - elapsed;
+        if (out.isEmpty() && remaining > 0) {
+            // The poll waits for the rest of its timeout, so that the caller does not spin on an
+            // empty batch.
+            try {
+                Thread.sleep(remaining);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public void commit() {
+        Map<String, List<StreamEntryID>> pending;
+        synchronized (lock) {
+            if (toAck.isEmpty()) {
+                return;
+            }
+            pending = new LinkedHashMap<>(toAck);
+            toAck.clear();
+        }
+        try (Jedis jedis = pool.getResource()) {
+            for (Map.Entry<String, List<StreamEntryID>> e : pending.entrySet()) {
+                List<StreamEntryID> ids = e.getValue();
+                long acked = jedis.xack(e.getKey(), groupId, ids.toArray(new StreamEntryID[0]));
+                StreamEntryID last = ids.get(ids.size() - 1);
+                synchronized (lock) {
+                    committed.put(e.getKey(), last.getTime());
+                }
+                if (acked < ids.size()) {
+                    // The entries that were not acknowledged have been claimed by another
+                    // consumer in the meantime: they are delivered again, which the at-least-once
+                    // semantics allow.
+                    LOG.log(
+                            Level.WARNING,
+                            "only " + acked + " of " + ids.size() + " entries could be acknowledged on " + e.getKey());
+                }
+            }
+        }
+    }
+
+    @Override
+    public void refresh() {
+        try (Jedis jedis = pool.getResource()) {
+            if (!pattern.isEmpty()) {
+                resolve(jedis);
+            }
+            cleanup(jedis);
+            claim(jedis);
+        }
+    }
+
+    @Override
+    public Map<String, Map<String, Long>> committedOffsets() {
+        Map<String, Map<String, Long>> out = new LinkedHashMap<>();
+        synchronized (lock) {
+            for (Map.Entry<String, Long> e : committed.entrySet()) {
+                out.put(options.topicOf(e.getKey()), Map.of("0", e.getValue()));
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public Collection<String> subscribedTopics() {
+        synchronized (lock) {
+            return List.copyOf(topics);
+        }
+    }
+
+    @Override
+    public void close() {
+        // The entries that have not been acknowledged are left in the pending list: they are
+        // delivered again, either by this consumer or by the one that claims them.
+        pool.close();
+    }
+
+    /**
+     * Read the entries of the subscribed streams.
+     *
+     * @param jedis the connection
+     * @param out   the messages that are read
+     * @param id    the id of the read: the pending entries or the new ones
+     */
+    private void read(Jedis jedis, List<MqMessage> out, StreamEntryID id) {
+        Map<String, StreamEntryID> streams = new LinkedHashMap<>();
+        synchronized (lock) {
+            for (String topic : topics) {
+                streams.put(options.streamKey(topic), id);
+            }
+        }
+        if (streams.isEmpty()) {
+            return;
+        }
+        XReadGroupParams params = XReadGroupParams.xReadGroupParams().count(options.maxPollRecords());
+        Map<String, List<StreamEntry>> entries;
+        try {
+            entries = jedis.xreadGroupAsMap(groupId, consumerName, params, streams);
+        } catch (JedisDataException e) {
+            // The group is gone (it was deleted, or the stream it was on was removed): it is
+            // created again, the entries of the stream are read from its beginning.
+            if (!String.valueOf(e.getMessage()).contains("NOGROUP")) {
+                throw e;
+            }
+            LOG.log(Level.WARNING, "the consumer group is gone, it is created again: " + e.getMessage());
+            for (String topic : streams.keySet()) {
+                createGroup(jedis, topic);
+            }
+            return;
+        }
+        collect(entries, out);
+    }
+
+    /**
+     * Turn the entries of the streams into messages and remember their ids, so that they are
+     * acknowledged when the batch has been processed.
+     *
+     * @param entries the entries that were read
+     * @param out     the messages
+     */
+    private void collect(Map<String, List<StreamEntry>> entries, List<MqMessage> out) {
+        if (entries == null) {
+            // nothing was delivered
+            return;
+        }
+        for (Map.Entry<String, List<StreamEntry>> e : entries.entrySet()) {
+            String streamKey = e.getKey();
+            String topic = options.topicOf(streamKey);
+            for (StreamEntry entry : e.getValue()) {
+                Map<String, String> fields = entry.getFields();
+                MqMessage message = new MqMessage();
+                message.setTopic(topic);
+                String body = fields.get(RedisMqProducer.FIELD_BODY);
+                message.setValue(body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8));
+                message.setKey(fields.get(RedisMqProducer.FIELD_KEY));
+                Map<String, String> headers = new LinkedHashMap<>();
+                for (Map.Entry<String, String> f : fields.entrySet()) {
+                    if (RedisMqProducer.FIELD_BODY.equals(f.getKey()) || RedisMqProducer.FIELD_KEY.equals(f.getKey())) {
+                        continue;
+                    }
+                    headers.put(f.getKey(), f.getValue());
+                }
+                message.setHeaders(headers);
+                out.add(message);
+
+                synchronized (lock) {
+                    toAck.computeIfAbsent(streamKey, k -> new ArrayList<>()).add(entry.getID());
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolve the topics of the pattern and subscribe to the ones that are new.
+     *
+     * @param jedis the connection
+     */
+    private void resolve(Jedis jedis) {
+        Pattern regex;
+        try {
+            regex = Pattern.compile(pattern);
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "the topic pattern is not a valid regular expression: " + pattern, e);
+            return;
+        }
+        Set<String> published = RedisRegistry.read(jedis, options.registryKey(), options.registryTtlMs());
+        for (String topic : published) {
+            if (!regex.matcher(topic).matches()) {
+                continue;
+            }
+            synchronized (lock) {
+                if (topics.contains(topic)) {
+                    continue;
+                }
+            }
+            addTopic(jedis, topic);
+        }
+    }
+
+    /**
+     * Clean the registry up and drop the subscriptions of the topics that are not published any
+     * more.
+     *
+     * <p>A topic that left the registry is not published any more, so the subscription to it is
+     * dropped: otherwise the list of the subscribed streams grows with every table that ever
+     * existed. A topic that still has entries waiting (delivered but not acknowledged) keeps its
+     * subscription - those entries still have to be delivered.
+     *
+     * @param jedis the connection
+     */
+    private void cleanup(Jedis jedis) {
+        long ttl = options.registryTtlMs();
+        if (ttl <= 0) {
+            return;
+        }
+        RedisRegistry.prune(jedis, options.registryKey(), ttl);
+        Set<String> published = RedisRegistry.read(jedis, options.registryKey(), ttl);
+        List<String> stale = new ArrayList<>();
+        synchronized (lock) {
+            for (String topic : topics) {
+                if (!explicit.contains(topic) && !published.contains(topic)) {
+                    stale.add(topic);
+                }
+            }
+        }
+        for (String topic : stale) {
+            if (pending(jedis, topic)) {
+                continue;
+            }
+            synchronized (lock) {
+                topics.remove(topic);
+            }
+            LOG.info("the topic " + topic + " is not published any more, the subscription is dropped");
+        }
+    }
+
+    /**
+     * @param jedis the connection
+     * @param topic the CDC topic
+     * @return whether the stream of the topic has entries that were not acknowledged
+     */
+    private boolean pending(Jedis jedis, String topic) {
+        try {
+            StreamPendingSummary summary = jedis.xpending(options.streamKey(topic), groupId);
+            return summary != null && summary.getTotal() > 0;
+        } catch (JedisDataException e) {
+            // the stream does not exist (any more): there is nothing pending
+            return false;
+        }
+    }
+
+    /**
+     * Subscribe to a topic: the consumer group is created on its stream.
+     *
+     * @param jedis the connection
+     * @param topic the CDC topic
+     */
+    private void addTopic(Jedis jedis, String topic) {
+        String streamKey = options.streamKey(topic);
+        createGroup(jedis, streamKey);
+        synchronized (lock) {
+            if (!topics.contains(topic)) {
+                topics.add(topic);
+            }
+        }
+    }
+
+    /**
+     * Create the consumer group on a stream, an existing group is left alone.
+     *
+     * @param jedis     the connection
+     * @param streamKey the key of the stream
+     */
+    private void createGroup(Jedis jedis, String streamKey) {
+        try {
+            jedis.xgroupCreate(streamKey, groupId, startId(), true);
+        } catch (JedisDataException e) {
+            if (!String.valueOf(e.getMessage()).contains("BUSYGROUP")) {
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Claim the entries that were delivered to a consumer that died, so that they are delivered
+     * again instead of staying in the pending list forever.
+     *
+     * @param jedis the connection
+     */
+    private void claim(Jedis jedis) {
+        long minIdle = options.claimMinIdleMs();
+        if (minIdle <= 0) {
+            return;
+        }
+        for (String topic : subscribedTopics()) {
+            String streamKey = options.streamKey(topic);
+            try {
+                jedis.xautoclaim(
+                        streamKey,
+                        groupId,
+                        consumerName,
+                        minIdle,
+                        PENDING_ID,
+                        XAutoClaimParams.xAutoClaimParams().count(options.maxPollRecords()));
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "failed to claim the pending entries of " + topic + ": " + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * @return the id the consumer group starts at
+     */
+    private StreamEntryID startId() {
+        return "latest".equalsIgnoreCase(options.autoOffsetReset()) ? StreamEntryID.XGROUP_LAST_ENTRY : PENDING_ID;
+    }
+
+    /**
+     * @return the options of the implementation
+     */
+    public RedisOptions options() {
+        return options;
+    }
+}
