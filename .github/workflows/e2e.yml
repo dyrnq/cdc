@@ -392,10 +392,15 @@ jobs:
         # the pairwise array of the combinations on a pull request, the whole matrix every night.
         # The script starts the brokers that are not there yet (the Kafka and the Elasticsearch)
         # with docker and stops them at the end.
+        id: matrix
         env:
           MATRIX_TIER: ${{ github.event_name == 'schedule' && 'full' || 'pr' }}
           MATRIX_PARALLEL: "4"
-        run: ./scripts/matrix-e2e.sh
+        run: |
+          # the output of the driver is kept: it is the reason of a failure
+          set -o pipefail
+          mkdir -p /tmp/cdc-matrix-e2e
+          ./scripts/matrix-e2e.sh 2>&1 | tee /tmp/cdc-matrix-e2e/driver.log
       - name: the report and the logs
         if: always()
         run: |
@@ -403,7 +408,14 @@ jobs:
              && ! grep -q "The end-to-end matrix" "$GITHUB_STEP_SUMMARY"; then
             cat /tmp/cdc-matrix-e2e/report.md >> "$GITHUB_STEP_SUMMARY"
           fi
-          for f in /tmp/cdc-matrix-e2e/cells/*/[0-9].log; do
+          # The reason of a failure is an annotation of the job: it can be read without the
+          # rights of the administration (the log of the job needs them).
+          if [ "${{ steps.matrix.outcome }}" = "failure" ] \
+             && [ -f /tmp/cdc-matrix-e2e/driver.log ]; then
+            echo "::error title=the matrix failed::$(tail -n 30 /tmp/cdc-matrix-e2e/driver.log | tr '\n' ' ')"
+          fi
+          for f in /tmp/cdc-matrix-e2e/cells/*.log /tmp/cdc-matrix-e2e/cells/*/*.log; do
+            [ -f "$f" ] || continue
             echo "=== $f ==="
             tail -n 40 "$f"
           done
@@ -416,6 +428,8 @@ jobs:
           name: matrix-e2e
           path: |
             /tmp/cdc-matrix-e2e/report.md
+            /tmp/cdc-matrix-e2e/driver.log
+            /tmp/cdc-matrix-e2e/cells/*.log
             /tmp/cdc-matrix-e2e/cells/*/checks.tsv
             /tmp/cdc-matrix-e2e/cells/*/*.log
           if-no-files-found: warn
