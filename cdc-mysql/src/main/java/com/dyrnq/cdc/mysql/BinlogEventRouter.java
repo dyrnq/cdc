@@ -1,0 +1,563 @@
+package com.dyrnq.cdc.mysql;
+
+import java.io.Serializable;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.model.CdcRecord;
+import com.dyrnq.cdc.model.OpType;
+import com.github.shyiko.mysql.binlog.event.DeleteRowsEventData;
+import com.github.shyiko.mysql.binlog.event.Event;
+import com.github.shyiko.mysql.binlog.event.EventData;
+import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
+import com.github.shyiko.mysql.binlog.event.EventType;
+import com.github.shyiko.mysql.binlog.event.GtidEventData;
+import com.github.shyiko.mysql.binlog.event.QueryEventData;
+import com.github.shyiko.mysql.binlog.event.RotateEventData;
+import com.github.shyiko.mysql.binlog.event.TableMapEventData;
+import com.github.shyiko.mysql.binlog.event.UpdateRowsEventData;
+import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
+import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
+
+/**
+ * Routing from a binlog event to a change record.
+ *
+ * <p>Responsibilities:
+ * <ul>
+ *     <li>recognize the transaction boundaries (GTID / BEGIN to XID / COMMIT) and flush the
+ *         records of a transaction as a whole;</li>
+ *     <li>recognize a DDL, produce an {@code op=4} record and invalidate the schema cache of the
+ *         corresponding table;</li>
+ *     <li><b>schema guard</b>: when the column count of the TABLE_MAP does not match the table
+ *         schema in the cache, invalidate and reload it; if it still does not match after the
+ *         reload, drop the event and count it,
+ *         <b>never emit misaligned data</b>.</li>
+ * </ul>
+ */
+public class BinlogEventRouter {
+
+    private static final Logger LOG = Logger.getLogger(BinlogEventRouter.class.getName());
+
+    private final MySqlSourceConfig config;
+
+    private final TableMapRegistry tableMaps;
+
+    private final TableSchemaCache schemaCache;
+
+    private final RowDecoder rowDecoder = new RowDecoder();
+
+    private final TransactionAssembler tx = new TransactionAssembler();
+
+    private final AtomicLong schemaMismatch = new AtomicLong();
+
+    private final AtomicLong skippedRows = new AtomicLong();
+
+    private final AtomicLong recordCount = new AtomicLong();
+
+    private volatile String binlogFile;
+
+    private volatile long lastPosition;
+
+    private volatile long lastEventTs;
+
+    private volatile String currentGtid = "";
+
+    /**
+     * The GTIDs of the transactions that have been committed.
+     *
+     * <p>It is the position of the GTID mode: the server sends the transactions that are not in the
+     * set, so the set is what a reconnect has to ask for.
+     */
+    private final GtidSet executedGtids = new GtidSet();
+
+    /**
+     * The GTID of the transaction that is being read.
+     *
+     * <p>It only enters {@link #executedGtids} when the transaction is committed: a transaction
+     * that was interrupted has to be read again after a reconnect.
+     */
+    private volatile String pendingGtid = "";
+
+    /**
+     * The position where the current transaction started (the GTID event, or the BEGIN when there
+     * is no GTID event).
+     *
+     * <p>It is the position a reconnect has to use when the connection breaks in the middle of a
+     * transaction: the transaction is read again from its beginning, so that it is not cut in half.
+     */
+    private volatile String txStartFile;
+
+    private volatile long txStartPosition;
+
+    public BinlogEventRouter(MySqlSourceConfig config, TableMapRegistry tableMaps, TableSchemaCache schemaCache) {
+        this.config = config;
+        this.tableMaps = tableMaps;
+        this.schemaCache = schemaCache;
+        // The GTIDs of the start set are already executed: they belong to the position from the
+        // first event on, so a reconnect asks the server for the transactions that are not in
+        // them (and the offset storage carries them too).
+        this.executedGtids.add(config.getGtidSet());
+    }
+
+    /**
+     * Routes one binlog event.
+     *
+     * @param event the binlog event
+     * @return the change records produced by that event (usually 0 or 1)
+     */
+    public List<CdcRecord> route(Event event) {
+        List<CdcRecord> out = new ArrayList<>();
+        EventHeaderV4 header = (EventHeaderV4) event.getHeader();
+        EventType type = header.getEventType();
+        // The data of the events such as TABLE_MAP is wrapped by the connector into an
+        // EventDataWrapper, the wrapper has to be peeled off first
+        EventData data = EventDeserializer.EventDataWrapper.internal(event.getData());
+        // The connector's EventHeaderV4Deserializer already multiplied the seconds of the binlog
+        // header by 1000, do not multiply again here - otherwise cdc.ts would become microseconds
+        long ts = header.getTimestamp();
+
+        switch (type) {
+            case ROTATE:
+                binlogFile = ((RotateEventData) data).getBinlogFilename();
+                break;
+            case GTID:
+                // Only tag, do not open a transaction - the reason is in the class comment of
+                // TransactionAssembler
+                currentGtid = ((GtidEventData) data).getGtid();
+                pendingGtid = currentGtid;
+                markTxStart(header);
+                break;
+            case ANONYMOUS_GTID:
+                // With gtid_mode=OFF, MySQL 8.0 also writes an "anonymous GTID" event
+                // (event type 34).
+                // The connector registers no deserializer for it, so event.getData() is null;
+                // here we only look at the event type.
+                currentGtid = "";
+                pendingGtid = "";
+                markTxStart(header);
+                break;
+            case QUERY:
+                handleQuery((QueryEventData) data, header, ts, out);
+                break;
+            case XID:
+                out.addAll(commitTransaction());
+                break;
+            case WRITE_ROWS:
+            case EXT_WRITE_ROWS:
+                handleWrite((WriteRowsEventData) data, header, ts, out);
+                break;
+            case UPDATE_ROWS:
+            case EXT_UPDATE_ROWS:
+                handleUpdate((UpdateRowsEventData) data, header, ts, out);
+                break;
+            case DELETE_ROWS:
+            case EXT_DELETE_ROWS:
+                handleDelete((DeleteRowsEventData) data, header, ts, out);
+                break;
+            default:
+                break;
+        }
+
+        lastPosition = header.getNextPosition();
+        lastEventTs = ts;
+        return out;
+    }
+
+    private void handleQuery(QueryEventData query, EventHeaderV4 header, long ts, List<CdcRecord> out) {
+        String sql = query.getSql();
+        if (sql == null) {
+            return;
+        }
+        String trimmed = sql.trim();
+        if ("BEGIN".equalsIgnoreCase(trimmed)) {
+            // Transaction start point: MySQL writes QUERY("BEGIN") for all row transactions
+            markTxStart(header);
+            out.addAll(tx.begin(currentGtid));
+            return;
+        }
+        if ("COMMIT".equalsIgnoreCase(trimmed)) {
+            out.addAll(commitTransaction());
+            return;
+        }
+        if ("ROLLBACK".equalsIgnoreCase(trimmed)) {
+            tx.rollback();
+            closeTransaction();
+            return;
+        }
+        if (!DdlDetector.isDdl(sql)) {
+            return;
+        }
+
+        String[] target = DdlDetector.targetOf(sql);
+        // When the SQL does not name the database, fall back to the current database of the
+        // session (the Query event carries db_name)
+        String db = target != null && target[0] != null ? target[0] : nullSafe(query.getDatabase());
+        String table = target == null ? "" : target[1];
+
+        // A DDL has to go through the database / table filtering as well - otherwise
+        // include-databases only filters the row events and the DDL of the other databases is
+        // still published to the MQ (this really happened: when only the demo database is
+        // captured, the CREATE DATABASE of the other databases ends up in flink.<other db>.ddl)
+        if (!acceptDdl(db, table)) {
+            return;
+        }
+
+        CdcRecord record = new CdcRecord(db, table, OpType.DDL);
+        record.setRow(new LinkedHashMap<>());
+        record.setDdl(sql);
+        record.setGtid(currentGtid);
+        record.setTs(ts);
+        record.setOffset(new BinlogOffset(binlogFile, header.getPosition(), currentGtid, ts));
+
+        if (tx.isOpen()) {
+            // The DDL is inside an explicit transaction (BEGIN; ALTER ...; COMMIT):
+            // it is committed together with the transaction
+            tx.add(record);
+        } else {
+            // A DDL is implicitly committed: for a pure DDL MySQL only writes QUERY(DDL),
+            // <b>there is no XID event after it</b>,
+            // so it has to be produced right here, it cannot be put into the transaction buffer
+            // (otherwise the commit point would never be reached and the DDL would be lost)
+            out.add(record);
+            recordCount.incrementAndGet();
+            // The transaction of the DDL is committed too: its GTID belongs to the executed ones
+            if (!pendingGtid.isEmpty()) {
+                executedGtids.add(pendingGtid);
+            }
+            closeTransaction();
+        }
+
+        // After a DDL the column set of the table may have changed, so the schema cache has to be
+        // invalidated, otherwise the rows are silently misaligned
+        if (!db.isEmpty() && !table.isEmpty()) {
+            schemaCache.invalidate(db, table);
+        }
+    }
+
+    /**
+     * The filtering rules of a DDL: a table level DDL is filtered by database + table;
+     * a database level DDL (without a target table) is filtered by database only.
+     *
+     * @param db    the database name
+     * @param table the table name, may be empty
+     * @return whether this DDL is produced
+     */
+    private boolean acceptDdl(String db, String table) {
+        if (table == null || table.isEmpty()) {
+            return config.acceptDatabase(db);
+        }
+        return config.accept(db, table);
+    }
+
+    private void handleWrite(WriteRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
+        TableMapEventData tableMap = tableMaps.find(data.getTableId());
+        if (tableMap == null) {
+            LOG.warning("WRITE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
+            skippedRows.addAndGet(data.getRows().size());
+            return;
+        }
+        for (Serializable[] row : data.getRows()) {
+            emit(tableMap, row, OpType.INSERT, header, ts, out);
+        }
+    }
+
+    private void handleUpdate(UpdateRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
+        TableMapEventData tableMap = tableMaps.find(data.getTableId());
+        if (tableMap == null) {
+            LOG.warning("UPDATE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
+            skippedRows.addAndGet(data.getRows().size());
+            return;
+        }
+        for (Map.Entry<Serializable[], Serializable[]> entry : data.getRows()) {
+            // The contract: an UPDATE only produces op=2 (the after image), it does not produce op=1
+            emit(tableMap, entry.getValue(), OpType.UPDATE_AFTER, header, ts, out);
+        }
+    }
+
+    private void handleDelete(DeleteRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
+        TableMapEventData tableMap = tableMaps.find(data.getTableId());
+        if (tableMap == null) {
+            LOG.warning("DELETE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
+            skippedRows.addAndGet(data.getRows().size());
+            return;
+        }
+        for (Serializable[] row : data.getRows()) {
+            // A DELETE carries the before image
+            emit(tableMap, row, OpType.DELETE, header, ts, out);
+        }
+    }
+
+    private void emit(
+            TableMapEventData tableMap,
+            Serializable[] row,
+            OpType op,
+            EventHeaderV4 header,
+            long ts,
+            List<CdcRecord> out) {
+        String db = tableMap.getDatabase();
+        String table = tableMap.getTable();
+        if (!config.accept(db, table)) {
+            return;
+        }
+
+        TableSchema schema = resolveSchema(db, table, tableMap);
+        if (schema == null) {
+            // The schema does not match: drop the event and count it, never emit misaligned data
+            schemaMismatch.incrementAndGet();
+            skippedRows.incrementAndGet();
+            return;
+        }
+
+        Map<String, Object> values = rowDecoder.decode(schema, tableMap, row);
+        CdcRecord record = new CdcRecord(db, table, op);
+        record.setRow(values);
+        record.setKey(buildKey(schema, values));
+        // The body only carries the values of the row, so the schema (the types and the primary
+        // key) travels in the header - the sink needs it to create the table of the destination
+        // and to address a row by the names of its primary key columns
+        record.setSchema(schema.toSchemaInfo());
+        record.setGtid(tx.gtid().isEmpty() ? currentGtid : tx.gtid());
+        record.setTs(ts);
+        record.setOffset(new BinlogOffset(binlogFile, header.getPosition(), record.getGtid(), ts));
+
+        recordCount.incrementAndGet();
+        if (!tx.isOpen()) {
+            // Fallback: when there is no QUERY("BEGIN") event (for instance a DDL such as
+            // CREATE TABLE ... SELECT that is directly followed by the row events) an implicit
+            // transaction is opened; the row events are still flushed as a whole at the XID
+            markTxStart(header);
+            out.addAll(tx.begin(currentGtid));
+        }
+        tx.add(record);
+    }
+
+    /**
+     * Marks the position where the current transaction started.
+     *
+     * <p>Only the first event of a transaction marks it: the GTID event comes before the BEGIN, so
+     * the BEGIN does not overwrite the position of the GTID event (the transaction has to be read
+     * again from its very first event, otherwise the GTID of its records would be the one of the
+     * previous transaction).
+     *
+     * @param header the header of the event that opens the transaction
+     */
+    private void markTxStart(EventHeaderV4 header) {
+        if (txStartPosition > 0) {
+            // the transaction is already marked
+            return;
+        }
+        // the file is not known before the first ROTATE event, the position is the marker
+        txStartFile = binlogFile;
+        txStartPosition = header.getPosition();
+    }
+
+    /**
+     * Commits the transaction that is being read.
+     *
+     * <p>The GTID of the transaction enters the set of the executed ones: the server must not send
+     * it again after a reconnect.
+     *
+     * @return the records of the transaction
+     */
+    private List<CdcRecord> commitTransaction() {
+        List<CdcRecord> out = tx.commit();
+        if (!pendingGtid.isEmpty()) {
+            executedGtids.add(pendingGtid);
+        }
+        closeTransaction();
+        return out;
+    }
+
+    /**
+     * Closes the transaction that is being read: its GTID is committed (or dropped) and the
+     * position of its beginning is forgotten.
+     */
+    private void closeTransaction() {
+        pendingGtid = "";
+        txStartFile = null;
+        txStartPosition = 0;
+    }
+
+    /**
+     * Gets the table schema and applies the schema guard.
+     *
+     * @param db       the database name
+     * @param table    the table name
+     * @param tableMap the TABLE_MAP definition
+     * @return the table schema, {@code null} when the schema does not match
+     */
+    private TableSchema resolveSchema(String db, String table, TableMapEventData tableMap) {
+        int binlogColumns = tableMap.getColumnTypes().length;
+        TableSchema schema;
+        try {
+            schema = schemaCache.get(db, table);
+            if (schema != null && schema.size() == binlogColumns) {
+                return schema;
+            }
+            // The schema is inconsistent (most of the time a DDL just ran):
+            // invalidate it and reload it synchronously once
+            schemaCache.invalidate(db, table);
+            schema = schemaCache.get(db, table);
+            if (schema != null && schema.size() == binlogColumns) {
+                LOG.info("table schema refreshed: " + db + "." + table + " columnCount=" + binlogColumns);
+                return schema;
+            }
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "failed to read the table schema: " + db + "." + table, e);
+            return null;
+        }
+        LOG.warning("the table schema does not match the binlog, the event was dropped: " + db + "." + table
+                + " binlogColumnCount=" + binlogColumns
+                + " jdbcColumnCount=" + (schema == null ? -1 : schema.size()));
+        return null;
+    }
+
+    /**
+     * Builds the message key.
+     *
+     * @param schema the table schema
+     * @param values the column values
+     * @return the message key
+     */
+    private String buildKey(TableSchema schema, Map<String, Object> values) {
+        switch (config.getKeyStrategy()) {
+            case NONE:
+                return null;
+            case ALL:
+                return joinValues(values.values());
+            case PK:
+            default:
+                if (schema.getPrimaryKeys().isEmpty()) {
+                    return joinValues(values.values());
+                }
+                List<Object> parts = new ArrayList<>();
+                for (String pk : schema.getPrimaryKeys()) {
+                    parts.add(values.get(pk));
+                }
+                return joinValues(parts);
+        }
+    }
+
+    private static String joinValues(java.util.Collection<Object> values) {
+        StringBuilder sb = new StringBuilder();
+        for (Object value : values) {
+            if (sb.length() > 0) {
+                sb.append('|');
+            }
+            sb.append(value == null ? "" : String.valueOf(value));
+        }
+        return sb.toString();
+    }
+
+    private static String nullSafe(String s) {
+        return s == null ? "" : s;
+    }
+
+    /**
+     * @return the current binlog file name
+     */
+    public String binlogFile() {
+        return binlogFile;
+    }
+
+    /**
+     * @return the current position (the position of the next event)
+     */
+    public long lastPosition() {
+        return lastPosition;
+    }
+
+    /**
+     * @return the timestamp of the most recent event (epoch millis)
+     */
+    public long lastEventTs() {
+        return lastEventTs;
+    }
+
+    /**
+     * @return the current GTID
+     */
+    public String currentGtid() {
+        return currentGtid;
+    }
+
+    /**
+     * The set of the GTIDs of the transactions that have been committed.
+     *
+     * <p>It is the position of the GTID mode: the server sends the transactions that are not in the
+     * set, so a reconnect asks for this set. It contains the GTIDs of the start set (the ones that
+     * were already executed when the capture started), they are executed too.
+     *
+     * @return the set in the format of MySQL, an empty string when GTID is not enabled
+     */
+    public String executedGtidSet() {
+        return executedGtids.toSetString();
+    }
+
+    /**
+     * The position to resume the stream from after a disconnection.
+     *
+     * <p>It is <b>not</b> the position the capture started from: a reconnect that goes back to the
+     * start would read the whole stream again and publish everything twice.
+     *
+     * <p>It is the position of the beginning of the transaction that was being read (so that the
+     * transaction is read again as a whole, and not cut in half), or the position of the last event
+     * that was read when no transaction was open.
+     *
+     * @return the offset, or {@code null} when nothing was read yet
+     */
+    public BinlogOffset resumeOffset() {
+        if (lastPosition <= 0) {
+            // nothing was read yet: the capture starts from the position of the configuration
+            return null;
+        }
+        String file = txStartFile != null ? txStartFile : binlogFile;
+        if (file == null || file.isBlank()) {
+            // the file is only known after the first ROTATE event; the one of the configuration is
+            // the right one until then
+            file = config.getBinlogFilename();
+        }
+        long position = txStartPosition > 0 ? txStartPosition : lastPosition;
+        return new BinlogOffset(file, position, executedGtidSet(), lastEventTs);
+    }
+
+    /**
+     * Forgets the transaction that was being read when the connection broke.
+     *
+     * <p>The records that are still buffered are dropped: the transaction is read again from its
+     * beginning after the reconnect, so they would be published twice.
+     */
+    public void resetTransaction() {
+        if (tx.isOpen()) {
+            tx.reset();
+        }
+        pendingGtid = "";
+    }
+
+    /**
+     * @return the number of events dropped because of a schema mismatch
+     */
+    public long schemaMismatch() {
+        return schemaMismatch.get();
+    }
+
+    /**
+     * @return the number of dropped rows
+     */
+    public long skippedRows() {
+        return skippedRows.get();
+    }
+
+    /**
+     * @return the total number of produced records
+     */
+    public long recordCount() {
+        return recordCount.get();
+    }
+}

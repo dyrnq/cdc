@@ -1,0 +1,159 @@
+# Default configuration of the sink side.
+#
+# Any item here can be overridden by a command-line argument, for example:
+#   --cdc.sink.mq.options.bootstrap-servers=10.0.0.9:9092 --cdc.sink.mq.group-id=cdc-sink-iceberg
+#
+# Note: Solon's own configuration keys carry no "solon." prefix (server.port, not solon.server.port).
+
+server:
+  port: 8091
+
+cdc:
+  sink:
+    mq:
+      # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
+      # other implementation of the Java SPI.
+      #
+      # No implementation is built in: they are all add-on jars, dropped into the lib/ directory of
+      # the sink (cdc-mq-kafka for Kafka, cdc-mq-redis for the Redis Streams, cdc-mq-rocketmq for
+      # RocketMQ). The type is therefore required.
+      type: ""
+      # Multiple replicas of the same consumer group are the sink's horizontal concurrency; the concurrency limit = topic partition count
+      group-id: cdc-sink
+      # PROD -> flink.<db>.<table>; TEST -> flink.test.<db>.<table>
+      env: PROD
+      # Explicit subscription; when left empty, topics are matched by topic-pattern
+      topics: []
+      topic-pattern: "^flink\\..*"
+      # The options of the implementation; the keys depend on the implementation. They are not set
+      # here on purpose: every implementation has its own defaults, and an option that an
+      # implementation does not know is ignored.
+      #
+      # The "options" namespace itself is not declared here either: an empty mapping would be
+      # read as an empty value by the configuration loader, and the keys of the namespace could
+      # not be bound any more (the option would be ignored with a warning).
+      #
+      # kafka:    bootstrap-servers  (the brokers, comma separated, default 127.0.0.1:9092)
+      #           max-poll-records   (the records of a single poll, default 500)
+      #           auto-offset-reset  (earliest or latest, default earliest)
+      #           max-poll-interval-ms
+      #           Every other option is handed over to the client of Kafka as it is: that is how
+      #           the security of the connection is configured (security.protocol, ssl.truststore.*,
+      #           sasl.mechanism, sasl.jaas.config, ...)
+      # redis:    host               (the address of the Redis, default 127.0.0.1)
+      #           port               (the port of the Redis, default 6379)
+      #           auth, username, database, timeout-ms, key-prefix
+      #           consumer-name      (the name of the consumer inside the group)
+      #           auto-offset-reset  (earliest or latest, default earliest)
+      #           max-poll-records   (the entries of a single read, default 500)
+      #           claim-min-idle-ms  (how long an unacknowledged entry waits for its claim)
+      #           maxlen             (the length of a stream at most, default 1000000; the
+      #                             trimming is approximate and may drop the entries that are
+      #                             still pending)
+      #           registry-ttl-seconds (how long a topic stays in the registry of the topics
+      #                             after its last message, default 604800, i.e. seven days)
+      #           tls                (whether the connection is encrypted, default false)
+      #           tls-ca-file        (the PEM file of the certificate of the authority, default
+      #                              the truststore of the JVM)
+      #           tls-cert-file, tls-key-file (the certificate and the private key of the
+      #                              client, for a mutual TLS)
+      #           tls-verify-hostname (whether the name of the host has to match the certificate
+      #                              of the server, default true)
+      # rocketmq: namesrv           (the name server, default 127.0.0.1:9876)
+      #           consume-from-where (earliest or latest, default earliest)
+      #           consume-thread-max (the consume threads, default 1; the order of the changes of a
+      #                             row depends on it)
+      #           pull-batch-size, max-reconsume-times, ack-timeout-ms, topic-separator
+      #           tls               (whether the connection to the broker is encrypted,
+      #                             default false)
+      #           acl-access-key, acl-secret-key (the credentials of the ACL of the broker; the
+      #                             jar that holds the hook of the ACL (rocketmq-acl) is not a
+      #                             dependency, it is dropped into the lib/ directory)
+      #           acl-hook-class    (the class of the hook of the ACL, default
+      #                             org.apache.rocketmq.acl.common.AclClientRPCHook)
+      # options:
+      #   bootstrap-servers: 127.0.0.1:9092
+      #   host: 127.0.0.1
+      #   namesrv: 127.0.0.1:9876
+    sink:
+      # The implementation of the landing: log (the changes are written to the log) or any other
+      # implementation of the Java SPI (jdbc, postgresql, es, ...).
+      #
+      # Only the log is built in; the other ones are add-on jars, dropped into the lib/ directory
+      # of the sink.
+      type: log
+      # The options of the implementation; the keys depend on the implementation. They are not set
+      # here on purpose: every implementation has its own defaults, and an option that an
+      # implementation does not know is ignored.
+      #
+      # The "options" namespace itself is not declared here either: an empty mapping would be
+      # read as an empty value by the configuration loader, and the keys of the namespace could
+      # not be bound any more (the option would be ignored with a warning).
+      #
+      # log:        log-payload (whether the row of a change is written to the log, default true)
+      #
+      # jdbc:       url             (the JDBC URL of the destination, required)
+      #             username, password (the credentials)
+      #             driver          (the class of the driver, when the automatic discovery of
+      #                              JDBC 4 does not find it)
+      #             schema          (the schema of the destination: a schema in PostgreSQL, a
+      #                              database in MySQL; the database of the source by default)
+      #             table-prefix, table-suffix (the mapping of the names of the tables)
+      #             key-columns     (the columns of the conflict target of the upsert, comma
+      #                              separated; the primary key of the source by default)
+      #             apply-ddl       (whether the DDL of the source is applied, default false)
+      #             ddl-policy      (fail or skip, what a failing DDL does, default fail)
+      #             schema-evolution (basic or none: basic adds a column that is missing, none
+      #                              wants the table to exist already, default basic)
+      #             error-policy    (fail or skip, what a row that cannot be written does,
+      #                              default fail: the batch fails and is retried)
+      #             batch-size      (the rows of one JDBC batch, default 500)
+      #             auto-create     (whether a table that does not exist is created, default true)
+      #             include-f-ts    (whether the column f_ts of the CDC is written to the
+      #                              destination, default false)
+      #             connect-timeout-ms (the timeout of the connection, default 10000)
+      #
+      # postgresql: the options of the JDBC landing, plus:
+      #             copy            (whether the rows are read with COPY, the fast path, default
+      #                              true)
+      #             copy-threshold  (the rows from which the fast path is used, default 2)
+      #
+      # es:          hosts           (the hosts of the cluster, comma separated, default
+      #                              http://127.0.0.1:9200)
+      #             username, password (the credentials)
+      #             index-pattern   (the name of the index of a table, default {db}.{table})
+      #             include-meta    (whether the metadata of the change is added to the document,
+      #                              default true)
+      #             include-f-ts    (whether the column f_ts of the CDC is written to the
+      #                              document, default false)
+      #             auto-create     (whether an index that does not exist is created, default true)
+      #             bulk-size       (the actions of one bulk request, default 500)
+      #             timeout-ms      (the timeout of a request, default 30000)
+      #             connect-timeout-ms (the timeout of the connection, default 10000)
+      #             ssl             (whether the hosts without a scheme speak HTTPS, default false)
+      #             trust-cert      (whether the certificate of the server is trusted, default false)
+      #             ca-cert         (the path of the certificate of the authority)
+      #
+      # options:
+      #   log-payload: true
+    # Timeout of a single poll (milliseconds)
+    poll-timeout-ms: 1000
+    # Base retry backoff after a processing failure (milliseconds)
+    retry-backoff-ms: 1000
+    # How often the progress of the sink is written to the log (milliseconds), 0 switches it off.
+    # The progress line tells that the sink is alive: the number of the polled and of the landed
+    # messages, the number of the commits and of the failures, and the topic of the last batch.
+    progress-log-interval-ms: 60000
+    # What to do with a message that cannot be decoded (a "poison message"): it is broken for
+    # good, so retrying it never succeeds and it would block the partition for ever.
+    #   skip  (the default): the message is logged, counted and skipped, the rest of the batch is
+    #         landed and the offset is committed, so that the partition moves on
+    #   block: the batch is retried in place, the partition waits for an operator (nothing is
+    #         lost, but the sink does not move on either)
+    poison-policy: skip
+    # The directory of the dead letter: a message that cannot be decoded is written there (one
+    # file per message), so that it is not lost when the sink skips it. Empty -> the message is
+    # only logged and counted.
+    dead-letter-dir: ./data/dead-letter
+    # Replica identifier, used only to tell replicas apart in logs; when left empty the process ID is used
+    instance-id: ""

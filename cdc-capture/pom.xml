@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.dyrnq.cdc</groupId>
+        <artifactId>cdc-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>cdc-capture</artifactId>
+    <packaging>jar</packaging>
+    <name>cdc-capture</name>
+    <description>CDC capture side: MySQL binlog -&gt; MQ (single instance, single process)</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-model</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-spi</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-mq</artifactId>
+        </dependency>
+        <!-- The implementations of the message queue are add-ons, not dependencies: the jar of the
+             implementation is dropped into the lib/ directory of the capture to enable it (the
+             option cdc.capture.mq.type names the implementation). They are on the test classpath
+             only, so that the discovery of the SPI implementations is covered by the tests of the
+             capture. -->
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-mq-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-mq-redis</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-mq-rocketmq</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-mysql</artifactId>
+        </dependency>
+        <!-- The backends of the HA mode are add-ons, not dependencies: the jar of the backend is
+             dropped into the lib/ directory of the capture to enable it (the options
+             cdc.capture.offset-store and cdc.capture.ha.elector name the backend). They are on the
+             test classpath only, so that the discovery of the SPI implementations is covered by the
+             tests of the capture. -->
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-ha-jdbc</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-ha-zookeeper</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-ha-redis</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.noear</groupId>
+            <artifactId>solon-lib</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.noear</groupId>
+            <artifactId>solon-server-jetty</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-simple</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>${project.artifactId}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <phase>package</phase>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <shadedArtifactAttached>false</shadedArtifactAttached>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.dyrnq.cdc.capture.CaptureApp</mainClass>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

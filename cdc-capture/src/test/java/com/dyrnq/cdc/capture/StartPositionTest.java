@@ -1,0 +1,161 @@
+package com.dyrnq.cdc.capture;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+
+/**
+ * The position a capture starts from.
+ *
+ * <p>The GTID mode is the interesting one: the configured set is the position of the <b>first</b>
+ * start, and the offset storage carries the position the capture has reached. The two are merged,
+ * otherwise a restart would ask the server for everything that is not in the configured set — the
+ * whole history since it would be replayed on every restart.
+ */
+class StartPositionTest {
+
+    /**
+     * @param gtidSet the configured GTID set, {@code null} for the file/pos mode
+     * @return the source configuration
+     */
+    private static MySqlSourceConfig config(String gtidSet) {
+        MySqlSourceConfig config = new MySqlSourceConfig();
+        config.setGtidSet(gtidSet);
+        return config;
+    }
+
+    /**
+     * @param file     the binlog file
+     * @param position the position
+     * @param gtid     the GTID set
+     * @return the offset of the storage
+     */
+    private static BinlogOffset stored(String file, long position, String gtid) {
+        BinlogOffset offset = new BinlogOffset(file, position, gtid, 0L);
+        return offset;
+    }
+
+    @Test
+    @DisplayName("the GTID mode without a stored offset starts from the configured set")
+    void gtidModeWithoutStoredOffset() {
+        MySqlSourceConfig config = config("uuid:1-10");
+
+        String description = CaptureService.resolveStartPosition(config, null);
+
+        assertEquals("GTID uuid:1-10", description);
+        assertEquals("uuid:1-10", config.getGtidSet());
+    }
+
+    @Test
+    @DisplayName("the GTID mode resumes from the union of the configured set and the stored one")
+    void gtidModeResumesFromTheUnion() {
+        MySqlSourceConfig config = config("uuid:1-10");
+
+        String description = CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, "uuid:1-20"));
+
+        assertEquals("uuid:1-20", config.getGtidSet(), "the capture continues where it stopped");
+        assertEquals("GTID uuid:1-20 (resume)", description);
+    }
+
+    @Test
+    @DisplayName("the union keeps the GTIDs of the other servers apart")
+    void gtidModeKeepsTheUuidsApart() {
+        MySqlSourceConfig config = config("uuid-a:1-10");
+
+        CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, "uuid-b:1-5"));
+
+        assertEquals("uuid-a:1-10,uuid-b:1-5", config.getGtidSet());
+    }
+
+    @Test
+    @DisplayName("a configured set that is ahead of the stored one wins: the operator skips ahead")
+    void theConfiguredSetWinsWhenItIsAhead() {
+        MySqlSourceConfig config = config("uuid:1-100");
+
+        CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, "uuid:1-50"));
+
+        assertEquals("uuid:1-100", config.getGtidSet());
+    }
+
+    @Test
+    @DisplayName("the GTID mode wins over the binlog file of the configuration")
+    void gtidModeWinsOverTheFile() {
+        MySqlSourceConfig config = config("uuid:1-10");
+        config.setBinlogFilename("binlog.000003");
+        config.setBinlogPosition(4);
+
+        CaptureService.resolveStartPosition(config, null);
+
+        assertEquals("uuid:1-10", config.getGtidSet());
+    }
+
+    @Test
+    @DisplayName("the binlog file of the configuration wins over the stored offset")
+    void theConfiguredFileWinsOverTheStoredOffset() {
+        MySqlSourceConfig config = config(null);
+        config.setBinlogFilename("binlog.000003");
+        config.setBinlogPosition(4);
+
+        String description = CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, ""));
+
+        assertEquals("binlog.000003:4", description);
+        assertEquals("binlog.000003", config.getBinlogFilename());
+        assertEquals(4L, config.getBinlogPosition());
+    }
+
+    @Test
+    @DisplayName("without a configuration the stored offset is resumed")
+    void resumesFromTheStoredOffset() {
+        MySqlSourceConfig config = config(null);
+
+        String description = CaptureService.resolveStartPosition(config, stored("binlog.000004", 25969, ""));
+
+        assertEquals("binlog.000004:25969 (resume)", description);
+        assertEquals("binlog.000004", config.getBinlogFilename());
+        assertEquals(25969L, config.getBinlogPosition());
+    }
+
+    @Test
+    @DisplayName("a stored GTID set switches the mode when the configuration has none")
+    void theStoredGtidSetSwitchesTheMode() {
+        MySqlSourceConfig config = config(null);
+
+        CaptureService.resolveStartPosition(config, stored("binlog.000004", 25969, "uuid:1-20"));
+
+        assertEquals("uuid:1-20", config.getGtidSet());
+    }
+
+    @Test
+    @DisplayName("without a configuration and without a stored offset there is no decision")
+    void noDecision() {
+        MySqlSourceConfig config = config(null);
+
+        assertNull(CaptureService.resolveStartPosition(config, null), "the caller asks the server");
+    }
+
+    @Test
+    @DisplayName("a malformed set does not become an empty set")
+    void aMalformedSetIsNotAnEmptySet() {
+        MySqlSourceConfig config = config("not-a-gtid");
+
+        String description = CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, ""));
+
+        assertEquals("not-a-gtid", config.getGtidSet(), "an empty set would ask the server for everything");
+        assertEquals("GTID not-a-gtid", description);
+    }
+
+    @Test
+    @DisplayName("two malformed sets are merged into something that is not empty either")
+    void twoMalformedSetsAreNotEmpty() {
+        MySqlSourceConfig config = config("not-a-gtid");
+
+        CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, "also-not"));
+
+        assertFalse(config.getGtidSet().isBlank(), "an empty set would ask the server for everything");
+    }
+}

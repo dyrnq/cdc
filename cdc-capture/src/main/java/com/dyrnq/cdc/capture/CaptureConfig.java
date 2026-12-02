@@ -1,0 +1,366 @@
+package com.dyrnq.cdc.capture;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import org.noear.solon.annotation.BindProps;
+import org.noear.solon.annotation.Configuration;
+import com.dyrnq.cdc.model.Env;
+import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.mq.MqContext;
+
+/**
+ * Configuration of the capture side.
+ *
+ * <p>Bound with prefix {@code cdc.capture}; it can be written in {@code app.yml} on the classpath
+ * and overridden with command line arguments ({@code --cdc.capture.mysql.host=...}).
+ * List-valued configuration supports both forms:
+ * <pre>{@code
+ * # app.yml
+ * cdc:
+ *   capture:
+ *     mysql:
+ *       include-databases:
+ *         - demo
+ *         - other
+ *
+ * # command line (comma separated)
+ * --cdc.capture.mysql.include-databases=demo,other
+ * }</pre>
+ */
+@Configuration
+@BindProps(prefix = "cdc.capture")
+public class CaptureConfig {
+
+    /**
+     * MySQL connection and capture parameters.
+     */
+    @Configuration
+    @BindProps(prefix = "cdc.capture.mysql")
+    public static class MySql {
+
+        /**
+         * Database address.
+         */
+        public String host = "127.0.0.1";
+
+        /**
+         * Database port.
+         */
+        public int port = 3306;
+
+        /**
+         * Account (requires the REPLICATION SLAVE and REPLICATION CLIENT privileges).
+         */
+        public String username;
+
+        /**
+         * Password.
+         */
+        public String password;
+
+        /**
+         * Replica server-id; it must differ from the other replicas on the same master and must not
+         * equal the master's server-id.
+         */
+        public long serverId = 10001L;
+
+        /**
+         * Starting binlog file name (file/pos mode). When empty the offset stored in the offset file
+         * is used; when both are empty capture starts from the "current offset".
+         */
+        public String binlogFilename;
+
+        /**
+         * Starting binlog position (file/pos mode).
+         */
+        public long binlogPosition = 4L;
+
+        /**
+         * GTID set; when non-empty GTID mode is used (binlogFilename / binlogPosition are ignored).
+         */
+        public String gtidSet;
+
+        /**
+         * Connection timeout (milliseconds).
+         */
+        public long connectTimeout = 30_000L;
+
+        /**
+         * Whether keepalive is enabled.
+         */
+        public boolean keepAlive = true;
+
+        /**
+         * Heartbeat interval (milliseconds).
+         */
+        public long heartbeatInterval = 10_000L;
+
+        /**
+         * Databases to include; empty means all of them.
+         */
+        public List<String> includeDatabases = new ArrayList<>();
+
+        /**
+         * Databases to exclude.
+         */
+        public List<String> excludeDatabases = new ArrayList<>();
+
+        /**
+         * Tables to include; both the {@code db.table} and the {@code table} form are supported,
+         * {@code *} is a wildcard.
+         */
+        public List<String> includeTables = new ArrayList<>();
+
+        /**
+         * Tables to exclude.
+         */
+        public List<String> excludeTables = new ArrayList<>();
+
+        /**
+         * Message key generation strategy: {@code PK} / {@code ALL} / {@code NONE}.
+         */
+        public String keyStrategy = "PK";
+
+        /**
+         * Extra parameters for the JDBC metadata connection.
+         */
+        public String jdbcParams =
+                "useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8";
+    }
+
+    /**
+     * MQ related configuration.
+     *
+     * <p>Only the options that are the same for every implementation are bound here; the options
+     * of an implementation are read from the namespace {@code cdc.capture.mq.options}, so that
+     * every implementation can have its own keys (see {@link #toMqContext}).
+     */
+    @Configuration
+    @BindProps(prefix = "cdc.capture.mq")
+    public static class Mq {
+
+        /**
+         * The implementation of the message queue: {@code kafka}, {@code redis} or any other
+         * implementation of the Java SPI ({@code rocketmq}, ...).
+         *
+         * <p>No implementation is built in: they are all add-on jars, they have to be put into the
+         * {@code lib/} directory of the capture. The type is therefore required.
+         */
+        public String type = "";
+
+        /**
+         * Environment, which decides the topic naming: {@code PROD} / {@code TEST}.
+         */
+        public String env = "PROD";
+    }
+
+    /**
+     * High availability related configuration.
+     *
+     * <p>When it is enabled, every replica of the same job competes for a lock (the advisory lock
+     * of a JDBC database with {@code jdbc}, the ephemeral nodes of an ensemble with the other
+     * implementations); the winner captures the stream, the others stay in standby and take over
+     * when the winner disappears.
+     */
+    @Configuration
+    @BindProps(prefix = "cdc.capture.ha")
+    public static class Ha {
+
+        /**
+         * Whether the leader election is enabled.
+         *
+         * <p>{@code null} means <b>auto</b>: the HA mode is on when an election backend is
+         * configured ({@link #elector} is not empty), because asking for an election is asking for
+         * the replicas of a job to elect one leader among them. {@code true} forces the mode on
+         * (the advisory lock of the source MySQL is used when no backend is configured), {@code
+         * false} forces it off.
+         *
+         * <p>It requires a <b>shared</b> offset storage: the standby has to see the offset of the
+         * leader it replaces, a local file would leave it with a stale (or missing) position.
+         */
+        public Boolean enabled = null;
+
+        /**
+         * The leader election: {@code jdbc} (the advisory lock of a JDBC database) or any other
+         * implementation of the SPI (zookeeper, etcd, redis, ...).
+         *
+         * <p>Empty means "no election": the HA mode is off, unless {@link #enabled} forces it on.
+         */
+        public String elector = "";
+
+        /**
+         * Name of the lock; empty means {@code cdc-capture:<host>:<port>} of the source.
+         */
+        public String lockName = "";
+
+        /**
+         * How often a standby tries to take the lock (milliseconds).
+         */
+        public long retryInterval = 5_000L;
+
+        /**
+         * How often the leader verifies that it still holds the lock (milliseconds).
+         *
+         * <p>This is also the upper bound of the window in which a leader that has lost the
+         * leadership may still deliver messages: the duplicates are removed by the idempotent
+         * upsert of the consumer.
+         */
+        public long leaseCheckInterval = 5_000L;
+
+        /**
+         * Whether the HA mode is on.
+         *
+         * <p>The election backend is the switch: configuring one ({@link #elector} is not empty)
+         * means "the replicas of this job elect one leader among them", so the mode is on. An
+         * explicit {@link #enabled} always wins.
+         *
+         * @return true when the process has to compete for the leadership
+         */
+        public boolean haEnabled() {
+            if (enabled != null) {
+                return enabled;
+            }
+            return elector != null && !elector.isBlank();
+        }
+
+        /**
+         * The election backend of the HA mode.
+         *
+         * @return the type of the election; the advisory lock of the source MySQL when no backend
+         *         is configured
+         */
+        public String effectiveElector() {
+            String type = elector == null ? null : elector.trim();
+            return type == null || type.isEmpty() ? "jdbc" : type;
+        }
+    }
+
+    /**
+     * MySQL connection and capture parameters.
+     */
+    public MySql mysql = new MySql();
+
+    /**
+     * MQ related configuration.
+     */
+    public Mq mq = new Mq();
+
+    /**
+     * High availability related configuration.
+     */
+    public Ha ha = new Ha();
+
+    /**
+     * Capacity of the bounded queue between the binlog thread and the publisher thread
+     * (unit: transaction batches).
+     *
+     * <p>The queue is bounded: when it fills up the binlog thread blocks, TCP backpressure reaches
+     * MySQL, and the binlog piles up server-side. This is deliberate:
+     * <b>slow is fine, losing data is not</b>.
+     */
+    public int queueSize = 8192;
+
+    /**
+     * Whether to persist the consumed offset (resume after a restart).
+     */
+    public boolean offsetPersist = true;
+
+    /**
+     * How often the progress of the capture is written to the log (milliseconds), {@code 0}
+     * switches the progress log off.
+     *
+     * <p>The progress line tells an operator that the capture is alive and how far behind it is:
+     * the number of the delivered and of the failed records, the size of the queue between the
+     * binlog thread and the publisher and the offset of the last delivered batch.
+     */
+    public long progressLogIntervalMs = 60_000L;
+
+    /**
+     * Offset storage: {@code file} (local file, single instance) or {@code jdbc} (a table in a JDBC
+     * database, shared by all the replicas of the same job).
+     *
+     * <p>Any other implementation of the SPI works as well (zookeeper, etcd, redis, ...): they are
+     * discovered with the Java SPI, so a jar on the classpath is enough.
+     *
+     * <p>The options of the implementation are read from {@code cdc.capture.offset-options.*}:
+     * <pre>{@code
+     * cdc:
+     *   capture:
+     *     offset-store: jdbc
+     *     offset-options:
+     *       url: jdbc:postgresql://10.0.0.9:5432/cdc
+     *       schema: cdc
+     *       table: cdc_offset
+     *       auto-create: true
+     * }</pre>
+     */
+    public String offsetStore = "file";
+
+    /**
+     * Converts to the capture kernel configuration.
+     *
+     * @return the capture kernel configuration
+     */
+    public MySqlSourceConfig toSourceConfig() {
+        MySqlSourceConfig c = new MySqlSourceConfig();
+        c.setHost(mysql.host);
+        c.setPort(mysql.port);
+        c.setUsername(mysql.username);
+        c.setPassword(mysql.password);
+        c.setServerId(mysql.serverId);
+        c.setBinlogFilename(mysql.binlogFilename);
+        c.setBinlogPosition(mysql.binlogPosition);
+        c.setGtidSet(mysql.gtidSet);
+        c.setConnectTimeout(mysql.connectTimeout);
+        c.setKeepAlive(mysql.keepAlive);
+        c.setHeartbeatInterval(mysql.heartbeatInterval);
+        c.setIncludeDatabases(toSet(mysql.includeDatabases));
+        c.setExcludeDatabases(toSet(mysql.excludeDatabases));
+        c.setIncludeTables(toSet(mysql.includeTables));
+        c.setExcludeTables(toSet(mysql.excludeTables));
+        c.setKeyStrategy(parseKeyStrategy(mysql.keyStrategy));
+        c.setJdbcParams(mysql.jdbcParams);
+        return c;
+    }
+
+    /**
+     * Converts to the context of the MQ implementation.
+     *
+     * <p>The options of the implementation are read from the namespace
+     * {@code cdc.capture.mq.options.*}; every implementation only reads the keys it knows.
+     *
+     * @param options the options of the implementation
+     * @return the context of the producer
+     */
+    public MqContext toMqContext(SpiOptions options) {
+        return new MqContext(mq.type, Env.parse(mq.env), "", List.of(), "", options);
+    }
+
+    private static Set<String> toSet(List<String> values) {
+        Set<String> set = new LinkedHashSet<>();
+        if (values == null) {
+            return set;
+        }
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                set.add(v.trim());
+            }
+        }
+        return set;
+    }
+
+    private static MySqlSourceConfig.KeyStrategy parseKeyStrategy(String value) {
+        if (value == null || value.isBlank()) {
+            return MySqlSourceConfig.KeyStrategy.PK;
+        }
+        try {
+            return MySqlSourceConfig.KeyStrategy.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MySqlSourceConfig.KeyStrategy.PK;
+        }
+    }
+}

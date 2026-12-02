@@ -1,0 +1,600 @@
+package com.dyrnq.cdc.sink;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import org.noear.solon.annotation.Component;
+import org.noear.solon.annotation.Inject;
+import org.noear.solon.core.AppContext;
+import org.noear.solon.core.Props;
+import org.noear.solon.core.bean.LifecycleBean;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.log.CdcLog;
+import com.dyrnq.cdc.spi.mq.MqConsumer;
+import com.dyrnq.cdc.spi.mq.MqFactory;
+import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.sink.SinkFactory;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.dyrnq.cdc.spi.sink.SinkWriter;
+
+/**
+ * Main service of the sink side: consume from MQ and land.
+ *
+ * <p>The landing itself is an implementation of the Java SPI ({@link SinkWriter}): the built-in
+ * one only writes the changes to the log, the others (Elasticsearch, a JDBC database, ...) are
+ * add-on jars in the {@code lib/} directory of the sink.
+ *
+ * <p>The semantics are <b>at-least-once</b>:
+ * <ol>
+ *     <li>Poll a batch of messages;</li>
+ *     <li>land the whole batch (on failure retry in place, no offset is committed while retrying);</li>
+ *     <li>commit the consumer offset only after the whole batch has been landed successfully.</li>
+ * </ol>
+ * If the process crashes in the window between "landed but not yet committed", the batch is replayed after a restart ——
+ * to achieve exactly-once, the landing side should do an idempotent upsert by primary key.
+ *
+ * <p><b>Horizontal concurrency</b>: multiple sink replicas share the same consumer group and run in parallel over the topic partitions.
+ * The partition count determines the concurrency limit (how many {@code topic-partitions} the capture side is configured with is the maximum concurrency).
+ *
+ * <p>The consumption does not start with the application: {@link #startConsuming()} is called when the
+ * application is up, that is when the server of the application is bound. An application that cannot
+ * bind its port must not take a single message.
+ */
+@Component
+public class SinkService implements LifecycleBean {
+
+    private static final Logger LOG = Logger.getLogger(SinkService.class.getName());
+
+    /**
+     * Time to wait for the consume thread to exit on shutdown (milliseconds).
+     */
+    private static final long STOP_TIMEOUT_MS = 10_000L;
+
+    /**
+     * Interval for refreshing the subscription: the topics that appeared while the sink runs are
+     * picked up (milliseconds).
+     */
+    private static final long REFRESH_INTERVAL_MS = 10_000L;
+
+    /**
+     * The namespace of the options of the message queue.
+     */
+    private static final String MQ_OPTIONS = "cdc.sink.mq.options";
+
+    /**
+     * The namespace of the options of the landing.
+     */
+    private static final String SINK_OPTIONS = "cdc.sink.sink.options";
+
+    /**
+     * Maximum granularity of a single sleep, so that shutdown is responded to promptly.
+     */
+    private static final long SLEEP_SLICE_MS = 100L;
+
+    @Inject
+    private SinkConfig config;
+
+    /**
+     * The raw configuration; the options of the SPI implementations are read from it.
+     */
+    private volatile Props props;
+
+    private final AtomicBoolean running = new AtomicBoolean();
+
+    private final AtomicBoolean paused = new AtomicBoolean();
+
+    private final AtomicLong polled = new AtomicLong();
+
+    private final AtomicLong handled = new AtomicLong();
+
+    private final AtomicLong failures = new AtomicLong();
+
+    private final AtomicLong commits = new AtomicLong();
+
+    /**
+     * The number of the batches that were landed successfully.
+     */
+    private final AtomicLong batches = new AtomicLong();
+
+    /**
+     * The moment the sink was started (epoch millis): the age of the process is in the progress
+     * line.
+     */
+    private final long startedAt = System.currentTimeMillis();
+
+    /**
+     * The decoder of the messages; it is created when the sink starts, because it needs the
+     * configuration.
+     */
+    private volatile MessageDecoder decoder;
+
+    private volatile MqConsumer consumer;
+
+    private volatile SinkWriter writer;
+
+    private volatile Thread worker;
+
+    private volatile String lastError = "";
+
+    private volatile String lastSummary = "";
+
+    /**
+     * The summary of the last landed change, <b>without</b> the marker of the log landing: the
+     * progress line must not look like a line of the log landing, or the parser of the
+     * end-to-end test would read it as a change.
+     */
+    private volatile String lastLanded = "";
+
+    /**
+     * The topic of the last batch that was polled.
+     */
+    private volatile String lastTopic = "";
+
+    private volatile long lastRescanTs;
+
+    /**
+     * The moment the last progress line was written (epoch millis).
+     */
+    private volatile long lastProgressTs = System.currentTimeMillis();
+
+    /**
+     * Solon hands the context over before {@link #start()} is called; the raw configuration is
+     * needed to read the free form options of the SPI implementations.
+     *
+     * @param ctx the context of the application
+     */
+    @Override
+    public void setAppContext(AppContext ctx) {
+        this.props = ctx == null ? null : ctx.cfg();
+    }
+
+    /**
+     * The sink consumes nothing when the application starts.
+     *
+     * <p>The consumption starts when {@link #startConsuming()} is called, that is when the server of
+     * the application is up. The order matters: a connection to the queue takes a port of the machine
+     * for its source (the kernel gives the ports of the connections to the processes that make them),
+     * and the port that the server wants could be one of them. A sink that cannot bind its port dies,
+     * and the messages that it had taken would be lost with it.
+     */
+    @Override
+    public void start() {
+        // The consumption starts when the application is started: see SinkApp.
+    }
+
+    /**
+     * Starts the consumption: the consumer is created, the topics are subscribed and the worker that
+     * lands the messages is started.
+     *
+     * <p>The method is called once, when the application is up. Calling it again does nothing.
+     */
+    public synchronized void startConsuming() {
+        if (this.consumer != null) {
+            return;
+        }
+        this.consumer = MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()));
+        this.writer = SinkFactory.createWriter(config.sink.type, config.toSinkContext(sinkOptions()));
+        this.decoder = new MessageDecoder(config);
+
+        List<String> topics = config.mq.topics;
+        try {
+            if (topics != null && !topics.isEmpty()) {
+                consumer.subscribe(topics);
+            } else {
+                // Kafka supports regex subscription on the broker side, so new topics are picked up automatically;
+                // the Redis Streams implementation resolves the topics from the registry of the topics at startup
+                // and relies on the periodic refresh below to keep up with new topics; RocketMQ resolves the topics
+                // from the name server, the refresh below picks up the ones that were created in the meantime.
+                consumer.subscribeByPattern(config.mq.topicPattern);
+            }
+        } catch (Exception e) {
+            LOG.log(Level.SEVERE, "Failed to subscribe to topics", e);
+            throw new IllegalStateException("Failed to subscribe to topics: " + e.getMessage(), e);
+        }
+
+        this.running.set(true);
+        String name = "cdc-sink-"
+                + (config.instanceId == null || config.instanceId.isBlank()
+                        ? String.valueOf(ProcessHandle.current().pid())
+                        : config.instanceId);
+        Thread t = new Thread(this::loop, name);
+        t.setDaemon(false);
+        this.worker = t;
+        t.start();
+
+        LOG.info("sink started: mq=" + config.mq.type
+                + " group=" + config.mq.groupId
+                + " env=" + config.mq.env
+                + " sink=" + config.sink.type
+                + " poisonPolicy=" + decoder.policy()
+                + " deadLetter=" + (decoder.deadLetterEnabled() ? config.deadLetterDir : "off")
+                + " instance=" + name
+                + " pollTimeoutMs=" + config.pollTimeoutMs
+                + " retryBackoffMs=" + config.retryBackoffMs
+                + " progressLogIntervalMs=" + config.progressLogIntervalMs
+                + " subscribed="
+                + (topics == null || topics.isEmpty()
+                        ? "pattern:" + config.mq.topicPattern
+                        : String.join(",", topics)));
+    }
+
+    @Override
+    public void stop() {
+        // The JDK closes the handlers of the log when the JVM shuts down, and it does it in
+        // parallel with this method: the handler is put back, otherwise the lines below would be
+        // dropped without any error.
+        CdcLog.ensureConsoleHandler();
+        LOG.info("sink is shutting down ...");
+        this.running.set(false);
+        Thread t = this.worker;
+        if (t != null) {
+            t.interrupt();
+            try {
+                t.join(STOP_TIMEOUT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        MqConsumer c = this.consumer;
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Failed to close consumer", e);
+            }
+        }
+        SinkWriter w = this.writer;
+        if (w != null) {
+            try {
+                w.flush();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Failed to flush the sink", e);
+            }
+            try {
+                w.close();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Failed to close the sink", e);
+            }
+        }
+        LOG.info("sink stopped: polled=" + polled.get()
+                + " handled=" + handled.get()
+                + " batches=" + batches.get()
+                + " commits=" + commits.get()
+                + " failures=" + failures.get()
+                + " poisoned=" + (decoder == null ? 0 : decoder.poisoned())
+                + " uptime=" + ((System.currentTimeMillis() - startedAt) / 1000L) + "s");
+    }
+
+    /**
+     * Consume loop.
+     */
+    private void loop() {
+        // A batch that has already been polled but is not fully landed yet; it is kept while paused and processed
+        // after resume
+        List<MqMessage> pending = new ArrayList<>();
+
+        while (running.get()) {
+            try {
+                logProgress();
+
+                if (paused.get()) {
+                    sleep(200L);
+                    continue;
+                }
+
+                if (pending.isEmpty()) {
+                    refreshTopics();
+                    List<MqMessage> batch = consumer.poll(Duration.ofMillis(config.pollTimeoutMs));
+                    if (batch == null || batch.isEmpty()) {
+                        continue;
+                    }
+                    pending.addAll(batch);
+                    polled.addAndGet(batch.size());
+                    this.lastTopic = topicOf(batch);
+                }
+
+                if (paused.get()) {
+                    // Paused while polling: the messages are kept first and processed after resume, nothing is lost
+                    continue;
+                }
+
+                if (!land(pending)) {
+                    // Landing failed and the sink is already shutting down: do not commit the offset, replay
+                    // after restart
+                    return;
+                }
+                pending.clear();
+
+                // The offset is committed only after the whole batch has been landed
+                consumer.commit();
+                commits.incrementAndGet();
+            } catch (Exception e) {
+                lastError = String.valueOf(e.getMessage());
+                LOG.log(Level.WARNING, "Consume loop error: " + e.getMessage(), e);
+                sleep(config.retryBackoffMs);
+            }
+        }
+    }
+
+    /**
+     * Lands a batch of messages, retrying in place on failure.
+     *
+     * <p>A message that cannot be decoded is not retried here (it is broken for good): the decoder
+     * skips it or fails the batch, depending on the policy of the poison messages. A landing that
+     * fails is retried in place, because the failure may be transient (the destination is down)
+     * and the data must not be lost.
+     *
+     * @param batch the polled messages
+     * @return {@code true} if the batch was landed; {@code false} means the sink is shutting down and the batch is abandoned
+     */
+    private boolean land(List<MqMessage> batch) {
+        int attempt = 0;
+        long firstFailureAt = 0L;
+        while (running.get()) {
+            try {
+                List<SinkRecord> records = decoder.decode(batch);
+                if (!records.isEmpty()) {
+                    writer.write(records);
+                    handled.addAndGet(records.size());
+                    batches.incrementAndGet();
+                    lastLanded = records.get(records.size() - 1).summary();
+                    lastSummary = "[SINK] " + lastLanded;
+                }
+                return true;
+            } catch (Exception e) {
+                attempt++;
+                failures.incrementAndGet();
+                lastError = String.valueOf(e.getMessage());
+                if (attempt == 1) {
+                    firstFailureAt = System.currentTimeMillis();
+                }
+                long elapsed = System.currentTimeMillis() - firstFailureAt;
+                String message = "Landing failed (retry #" + attempt + ") topic=" + topicOf(batch) + " messages="
+                        + batch.size() + " elapsed=" + elapsed + "ms: " + e.getMessage();
+                if (attempt == 1) {
+                    // The first failure carries the stack trace: the message of the exception is
+                    // often not enough to tell what went wrong (a constraint, a type, a timeout).
+                    // The retries only carry the message, a stack trace per second would drown
+                    // the log.
+                    LOG.log(Level.WARNING, message, e);
+                } else {
+                    LOG.log(Level.WARNING, message);
+                }
+                // The loop of the consumer is blocked here, so the progress line is written from
+                // here: it is the heartbeat that tells the operator that the sink is alive but
+                // stuck.
+                logProgress();
+                sleep(backoffMs(attempt));
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Writes the progress of the sink to the log.
+     *
+     * <p>It is written even when nothing happens: an idle sink and a stuck sink look the same
+     * otherwise, and the operator has no way to tell them apart without the management API.
+     *
+     * <p>The line does not carry the marker of the log landing ({@code [SINK] }), so that the
+     * parser of the end-to-end test does not read it as a change.
+     */
+    private void logProgress() {
+        long interval = config.progressLogIntervalMs;
+        if (interval <= 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastProgressTs < interval) {
+            return;
+        }
+        lastProgressTs = now;
+        MessageDecoder d = this.decoder;
+        LOG.info("sink progress: polled=" + polled.get()
+                + " handled=" + handled.get()
+                + " batches=" + batches.get()
+                + " commits=" + commits.get()
+                + " failures=" + failures.get()
+                + " poisoned=" + (d == null ? 0 : d.poisoned())
+                + " uptime=" + ((now - startedAt) / 1000L) + "s"
+                + " lastTopic=" + (lastTopic.isEmpty() ? "-" : lastTopic)
+                + " last=" + (lastLanded.isEmpty() ? "-" : lastLanded)
+                + (lastError.isEmpty() ? "" : " lastError=" + lastError));
+    }
+
+    /**
+     * @param batch the polled messages
+     * @return the topic of the first message of the batch, for the log of a failure
+     */
+    private static String topicOf(List<MqMessage> batch) {
+        return batch.isEmpty() ? "" : String.valueOf(batch.get(0).getTopic());
+    }
+
+    private long backoffMs(int attempt) {
+        long base = Math.max(1L, config.retryBackoffMs);
+        long step = Math.min(attempt, 10);
+        return Math.min(base * step, 30_000L);
+    }
+
+    /**
+     * Refreshes the subscription, so that the topics that appeared while the sink runs are
+     * consumed as well.
+     *
+     * <p>Some brokers have no server side subscription by pattern: the Redis Streams
+     * implementation reads the registry of the topics, RocketMQ asks the name server. An
+     * implementation with a server side subscription (Kafka) does nothing here.
+     */
+    private void refreshTopics() {
+        if (config.mq.topics != null && !config.mq.topics.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastRescanTs < REFRESH_INTERVAL_MS) {
+            return;
+        }
+        lastRescanTs = now;
+        try {
+            consumer.refresh();
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to refresh the topics: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Interruptible sleep.
+     *
+     * @param millis milliseconds
+     */
+    private void sleep(long millis) {
+        long deadline = System.currentTimeMillis() + millis;
+        while (running.get() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(Math.min(SLEEP_SLICE_MS, Math.max(1L, deadline - System.currentTimeMillis())));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    /**
+     * Pauses consumption (no more polling, and no offset commit).
+     */
+    public void pause() {
+        paused.set(true);
+    }
+
+    /**
+     * Resumes consumption.
+     */
+    public void resume() {
+        paused.set(false);
+    }
+
+    /**
+     * Running status.
+     *
+     * @return status snapshot
+     */
+    public Map<String, Object> status() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("running", running.get());
+        out.put("paused", paused.get());
+        out.put("instanceId", config.instanceId);
+
+        Map<String, Object> mq = new LinkedHashMap<>();
+        mq.put("type", config.mq.type);
+        mq.put("groupId", config.mq.groupId);
+        mq.put("env", config.mq.env);
+        mq.put("topics", config.mq.topics);
+        mq.put("topicPattern", config.mq.topicPattern);
+        out.put("mq", mq);
+
+        Map<String, Object> sink = new LinkedHashMap<>();
+        sink.put("type", config.sink.type);
+        out.put("sink", sink);
+
+        MqConsumer c = this.consumer;
+        out.put("subscribed", c == null ? List.of() : new ArrayList<>(c.subscribedTopics()));
+
+        Map<String, Object> counters = new LinkedHashMap<>();
+        counters.put("polled", polled.get());
+        counters.put("handled", handled.get());
+        counters.put("batches", batches.get());
+        counters.put("failures", failures.get());
+        counters.put("commits", commits.get());
+        MessageDecoder d = this.decoder;
+        counters.put("poisoned", d == null ? 0 : d.poisoned());
+        out.put("counters", counters);
+
+        out.put("last", lastSummary);
+        out.put("lastError", lastError);
+        out.put("lastPoison", d == null ? "" : d.lastPoison());
+        out.put("spi", spiStatus());
+        return out;
+    }
+
+    /**
+     * The implementations of the extension points that are on the classpath.
+     *
+     * @return the types
+     */
+    private Map<String, Object> spiStatus() {
+        Map<String, Object> spi = new LinkedHashMap<>();
+        spi.put("messageQueues", MqFactory.types());
+        spi.put("sinks", SinkFactory.types());
+        return spi;
+    }
+
+    /**
+     * Reads the consumer group offsets.
+     *
+     * <p>Every implementation exposes the offsets it committed itself (Kafka asks the broker,
+     * RocketMQ asks the broker as well); an implementation that does not persist them returns an
+     * empty map.
+     *
+     * @return topic -&gt; partition -&gt; offset
+     */
+    public Map<String, Object> offsets() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("groupId", config.mq.groupId);
+        Map<String, Object> committed = new LinkedHashMap<>();
+        try {
+            MqConsumer c = this.consumer;
+            if (c != null) {
+                for (Map.Entry<String, Map<String, Long>> e :
+                        c.committedOffsets().entrySet()) {
+                    Map<String, Object> partitions = new LinkedHashMap<>();
+                    for (Map.Entry<String, Long> p : e.getValue().entrySet()) {
+                        partitions.put(p.getKey(), p.getValue());
+                    }
+                    committed.put(e.getKey(), partitions);
+                }
+            }
+            out.put("committed", committed);
+        } catch (Exception e) {
+            out.put("committed", committed);
+            out.put("error", String.valueOf(e.getMessage()));
+        }
+        return out;
+    }
+
+    /**
+     * The options of the message queue.
+     *
+     * <p>They are read from {@code cdc.sink.mq.options.*}; every implementation only reads the
+     * keys it knows, so a configuration can carry the options of several implementations at the
+     * same time.
+     *
+     * @return the options of the implementation
+     */
+    private SpiOptions mqOptions() {
+        return SpiOptions.namespace(props, MQ_OPTIONS);
+    }
+
+    /**
+     * The options of the landing.
+     *
+     * <p>They are read from {@code cdc.sink.sink.options.*}; every implementation only reads the
+     * keys it knows, so a configuration can carry the options of several implementations at the
+     * same time.
+     *
+     * @return the options of the implementation
+     */
+    private SpiOptions sinkOptions() {
+        return SpiOptions.namespace(props, SINK_OPTIONS);
+    }
+
+    /**
+     * @return configuration
+     */
+    public SinkConfig config() {
+        return config;
+    }
+}

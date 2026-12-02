@@ -1,0 +1,188 @@
+package com.dyrnq.cdc.mysql;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.BitSet;
+import java.util.List;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.mysql.ColumnMeta.Kind;
+
+/**
+ * Unit tests of {@link ValueConverter} - they pin down the type rendering rules of the JSON contract.
+ */
+class ValueConverterTest {
+
+    private static ColumnMeta column(int jdbcType) {
+        ColumnMeta column = new ColumnMeta();
+        column.setJdbcType(jdbcType);
+        return column;
+    }
+
+    @Test
+    @DisplayName("the NULL and the absent columns are both rendered as null (the key is kept)")
+    void nulls() {
+        assertNull(ValueConverter.convert(column(Types.INTEGER), null, 0));
+        assertNull(ValueConverter.convert(column(Types.INTEGER), AbsentValue.INSTANCE, 0));
+    }
+
+    @Test
+    @DisplayName("integers: output as they are")
+    void integers() {
+        assertEquals(42, ValueConverter.convert(column(Types.INTEGER), 42, 0));
+        assertEquals(42L, ValueConverter.convert(column(Types.BIGINT), 42L, 0));
+        assertEquals((short) 7, ValueConverter.convert(column(Types.SMALLINT), (short) 7, 0));
+    }
+
+    @Test
+    @DisplayName("the unsigned integers are reinterpreted as unsigned (the connector always decodes them as signed)")
+    void unsignedIntegers() {
+        ColumnMeta tiny = column(Types.TINYINT);
+        tiny.setUnsigned(true);
+        assertEquals(255, ValueConverter.convert(tiny, -1, 0));
+
+        ColumnMeta small = column(Types.SMALLINT);
+        small.setUnsigned(true);
+        assertEquals(65535, ValueConverter.convert(small, -1, 0));
+
+        ColumnMeta integer = column(Types.INTEGER);
+        integer.setUnsigned(true);
+        assertEquals(4294967295L, ValueConverter.convert(integer, -1, 0));
+
+        ColumnMeta big = column(Types.BIGINT);
+        big.setUnsigned(true);
+        Object value = ValueConverter.convert(big, -1L, 0);
+        assertInstanceOf(BigInteger.class, value);
+        assertEquals(new BigInteger("18446744073709551615"), value);
+    }
+
+    @Test
+    @DisplayName("DECIMAL is passed through as it is (exact decimal, never converted to double)")
+    void decimal() {
+        BigDecimal amount = new BigDecimal("12345.6789");
+        assertEquals(amount, ValueConverter.convert(column(Types.DECIMAL), amount, 0));
+    }
+
+    @Test
+    @DisplayName("DATE is rendered as yyyy-MM-dd")
+    void date() {
+        java.sql.Date date = java.sql.Date.valueOf("2024-01-15");
+        assertEquals("2024-01-15", ValueConverter.convert(column(Types.DATE), date, 0));
+    }
+
+    @Test
+    @DisplayName("DATETIME: fsp=0 gives three decimals, fsp>0 gives six decimals")
+    void dateTime() {
+        LocalDateTime time = LocalDateTime.of(2024, 1, 15, 13, 45, 30, 123456000);
+        assertEquals("2024-01-15T13:45:30.123", ValueConverter.convert(column(Types.TIMESTAMP), time, 0));
+        assertEquals("2024-01-15T13:45:30.123456Z", ValueConverter.convert(column(Types.TIMESTAMP), time, 3));
+    }
+
+    @Test
+    @DisplayName("TIMESTAMP is rendered in UTC")
+    void timestamp() {
+        Instant instant = Instant.parse("2024-01-15T13:45:30.123456Z");
+        assertEquals("2024-01-15T13:45:30.123456Z", ValueConverter.convert(column(Types.TIMESTAMP), instant, 6));
+    }
+
+    @Test
+    @DisplayName("TIME is rendered as HH:mm:ss.SSSSSSZ, the minus sign is kept")
+    void time() {
+        assertEquals(
+                "13:45:30.123000Z",
+                ValueConverter.convert(column(Types.TIME), new MySqlTime(false, 13, 45, 30, 123000), 0));
+        assertEquals(
+                "-12:34:56.789000Z",
+                ValueConverter.convert(column(Types.TIME), new MySqlTime(true, 12, 34, 56, 789000), 0));
+        assertEquals(
+                "838:59:59.000000Z",
+                ValueConverter.convert(column(Types.TIME), new MySqlTime(false, 838, 59, 59, 0), 0));
+    }
+
+    @Test
+    @DisplayName("a binary column is rendered as base64, a text column is decoded as UTF-8")
+    void bytes() {
+        byte[] raw = {(byte) 0xDE, (byte) 0xAD, (byte) 0xBE, (byte) 0xEF};
+
+        ColumnMeta binary = column(Types.VARBINARY);
+        binary.setBinary(true);
+        assertEquals("3q2+7w==", ValueConverter.convert(binary, raw, 0));
+
+        ColumnMeta text = column(Types.VARCHAR);
+        text.setBinary(false);
+        assertEquals("åäö", ValueConverter.convert(text, "åäö".getBytes(java.nio.charset.StandardCharsets.UTF_8), 0));
+    }
+
+    @Test
+    @DisplayName("a BIT is rendered as the base64 of a fixed length byte array")
+    void bitSet() {
+        ColumnMeta bit = column(Types.BIT);
+        bit.setBinary(true);
+
+        BitSet bits = new BitSet();
+        bits.set(0);
+        // The high byte of meta is the expected byte count: 1 byte
+        assertEquals("AQ==", ValueConverter.convert(bit, bits, 1 << 8));
+
+        // The connector reverses the big endian integer before putting it into the BitSet,
+        // so the rendering has to flip it back:
+        // BIT(10)=512 -> 02 00 on the disk (not 00 02)
+        BitSet wide = new BitSet();
+        wide.set(9);
+        assertEquals("AgA=", ValueConverter.convert(bit, wide, 2 << 8));
+    }
+
+    @Test
+    @DisplayName("a BIT column given the raw bytes directly is rendered as base64")
+    void bitBytes() {
+        ColumnMeta bit = column(Types.BIT);
+        bit.setBinary(true);
+        assertEquals("AgA=", ValueConverter.convert(bit, new byte[] {0x02, 0x00}, 0x0102));
+    }
+
+    @Test
+    @DisplayName("DATE (LocalDate) is rendered as yyyy-MM-dd")
+    void localDate() {
+        assertEquals("2024-01-15", ValueConverter.convert(column(Types.DATE), java.time.LocalDate.of(2024, 1, 15), 0));
+    }
+
+    @Test
+    @DisplayName("an ENUM is restored into a string from its 1 based index")
+    void enumColumn() {
+        ColumnMeta column = column(Types.INTEGER);
+        column.setKind(Kind.ENUM);
+        column.setEnumValues(List.of("red", "green", "blue"));
+
+        assertEquals("red", ValueConverter.convert(column, 1, 0));
+        assertEquals("blue", ValueConverter.convert(column, 3, 0));
+        assertEquals("", ValueConverter.convert(column, 0, 0));
+        assertEquals("", ValueConverter.convert(column, 9, 0));
+    }
+
+    @Test
+    @DisplayName("a SET is restored into a comma separated string from its bit mask")
+    void setColumn() {
+        ColumnMeta column = column(Types.INTEGER);
+        column.setKind(Kind.SET);
+        column.setEnumValues(List.of("a", "b", "c"));
+
+        assertEquals("a,c", ValueConverter.convert(column, 0b101, 0));
+        assertEquals("b", ValueConverter.convert(column, 0b010, 0));
+        assertEquals("", ValueConverter.convert(column, 0, 0));
+    }
+
+    @Test
+    @DisplayName("the millisecond precision timestamp of the connector is rendered as a DATETIME")
+    void legacyTimestamp() {
+        // 1705326330123 = 2024-01-15T13:45:30.123Z
+        java.util.Date date = new java.util.Date(1705326330123L);
+        assertEquals("2024-01-15T13:45:30.123", ValueConverter.convert(column(Types.TIMESTAMP), date, 0));
+    }
+}

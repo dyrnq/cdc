@@ -1,0 +1,247 @@
+package com.dyrnq.cdc.mysql;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.util.List;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Unit tests of {@link TableSchemaCache}.
+ *
+ * <p>The pure function parts (the ENUM/SET parsing, the binary type detection) always run;
+ * the parts that need a real MySQL are skipped automatically when the local MySQL is unavailable.
+ */
+class TableSchemaCacheTest {
+
+    private static final String HOST = "127.0.0.1";
+
+    private static final int PORT = 3306;
+
+    private static final String USER = "root";
+
+    private static final String PASSWORD = "root";
+
+    private static final String DB = "cdc_test";
+
+    private static final String TABLE = "t_schema";
+
+    private static Connection admin;
+
+    @BeforeAll
+    static void setUp() {
+        try {
+            admin = DriverManager.getConnection(
+                    "jdbc:mysql://" + HOST + ":" + PORT + "/?useSSL=false&allowPublicKeyRetrieval=true",
+                    USER,
+                    PASSWORD);
+        } catch (SQLException e) {
+            admin = null;
+        }
+        if (admin == null) {
+            return;
+        }
+        try (Statement st = admin.createStatement()) {
+            st.execute("DROP DATABASE IF EXISTS " + DB);
+            st.execute("CREATE DATABASE " + DB);
+            st.execute("USE " + DB);
+            st.execute("CREATE TABLE " + TABLE + " ("
+                    + "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, "
+                    + "order_no VARCHAR(64) NOT NULL, "
+                    + "amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000, "
+                    + "qty INT NOT NULL DEFAULT 0, "
+                    + "born_at DATETIME(3) NULL, "
+                    + "pay_date DATE NULL, "
+                    + "biz_time TIME(3) NULL, "
+                    + "payload VARBINARY(64) NULL, "
+                    + "note TEXT NULL, "
+                    + "status ENUM('new','paid','done') NOT NULL DEFAULT 'new', "
+                    + "tags SET('a','b','c') NULL, "
+                    + "PRIMARY KEY(id), UNIQUE KEY uk_order_no(order_no)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        } catch (SQLException e) {
+            admin = null;
+        }
+    }
+
+    @AfterAll
+    static void tearDown() {
+        if (admin != null) {
+            try (Statement st = admin.createStatement()) {
+                st.execute("DROP DATABASE IF EXISTS " + DB);
+            } catch (SQLException ignored) {
+                // test environment cleanup, a failure does not matter
+            }
+            try {
+                admin.close();
+            } catch (SQLException ignored) {
+                // ignore
+            }
+        }
+    }
+
+    private static String url() {
+        return "jdbc:mysql://" + HOST + ":" + PORT + "/" + DB
+                + "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8";
+    }
+
+    // ------------------------------------------------------------------
+    // Pure functions
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("parses the ENUM candidate values")
+    void parseEnum() {
+        assertEquals(List.of("new", "paid", "done"), TableSchemaCache.parseEnumValues("enum('new','paid','done')"));
+    }
+
+    @Test
+    @DisplayName("parses the SET candidate values")
+    void parseSet() {
+        assertEquals(List.of("a", "b", "c"), TableSchemaCache.parseEnumValues("set('a','b','c')"));
+    }
+
+    @Test
+    @DisplayName("the escaped single quotes inside an ENUM")
+    void parseEnumEscapedQuote() {
+        assertEquals(List.of("a'b", "c"), TableSchemaCache.parseEnumValues("enum('a''b','c')"));
+        assertEquals(List.of("a'b", "c"), TableSchemaCache.parseEnumValues("enum('a\\'b','c')"));
+    }
+
+    @Test
+    @DisplayName("a non enum type returns an empty list")
+    void parseEnumNonEnum() {
+        assertTrue(TableSchemaCache.parseEnumValues("int(11)").isEmpty());
+        assertTrue(TableSchemaCache.parseEnumValues(null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("the binary type detection")
+    void binaryTypes() {
+        assertTrue(TableSchemaCache.isBinaryType(Types.BINARY));
+        assertTrue(TableSchemaCache.isBinaryType(Types.VARBINARY));
+        assertTrue(TableSchemaCache.isBinaryType(Types.LONGVARBINARY));
+        assertTrue(TableSchemaCache.isBinaryType(Types.BLOB));
+        assertTrue(TableSchemaCache.isBinaryType(Types.BIT));
+        assertFalse(TableSchemaCache.isBinaryType(Types.VARCHAR));
+        assertFalse(TableSchemaCache.isBinaryType(Types.LONGVARCHAR));
+        assertFalse(TableSchemaCache.isBinaryType(Types.DECIMAL));
+    }
+
+    @Test
+    @DisplayName("the binary detection by the type name (JSON / BIT / GEOMETRY)")
+    void binaryTypeNames() {
+        assertTrue(TableSchemaCache.isBinaryTypeName("JSON"));
+        assertTrue(TableSchemaCache.isBinaryTypeName("BIT"));
+        assertTrue(TableSchemaCache.isBinaryTypeName("geometry"));
+        assertFalse(TableSchemaCache.isBinaryTypeName("VARCHAR"));
+        assertFalse(TableSchemaCache.isBinaryTypeName(null));
+    }
+
+    // ------------------------------------------------------------------
+    // Requires a real MySQL
+    // ------------------------------------------------------------------
+
+    /**
+     * Gets the column definition by the column name.
+     *
+     * @param schema the table schema
+     * @param name   the column name
+     * @return the column definition
+     */
+    private static ColumnMeta column(TableSchema schema, String name) {
+        return schema.getColumns().stream()
+                .filter(c -> name.equals(c.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("no such column: " + name));
+    }
+
+    @Test
+    @DisplayName("reads the column names, the types and the primary key from the JDBC metadata")
+    void loadsSchema() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            TableSchema schema = cache.get(DB, TABLE);
+            assertNotNull(schema);
+            assertEquals(11, schema.size());
+            assertEquals("id", schema.column(0).getName());
+            assertEquals("order_no", schema.column(1).getName());
+            assertEquals("note", column(schema, "note").getName());
+
+            // BIGINT UNSIGNED
+            assertTrue(schema.column(0).isUnsigned());
+            assertEquals(Types.BIGINT, schema.column(0).getJdbcType());
+
+            // VARBINARY is a binary column
+            assertTrue(column(schema, "payload").isBinary());
+            assertFalse(column(schema, "order_no").isBinary());
+
+            // ENUM / SET - the candidate values can only come from the COLUMN_TYPE of
+            // information_schema
+            assertEquals(ColumnMeta.Kind.ENUM, column(schema, "status").getKind());
+            assertEquals(
+                    List.of("new", "paid", "done"), column(schema, "status").getEnumValues());
+            assertEquals(ColumnMeta.Kind.SET, column(schema, "tags").getKind());
+            assertEquals(List.of("a", "b", "c"), column(schema, "tags").getEnumValues());
+
+            // The primary key
+            assertEquals(List.of("id"), schema.getPrimaryKeys());
+            assertTrue(schema.column(0).isPrimaryKey());
+
+            // a cache hit
+            assertEquals(1, cache.size());
+            cache.get(DB, TABLE);
+            assertEquals(1, cache.size());
+        }
+    }
+
+    @Test
+    @DisplayName("an unknown table returns null")
+    void unknownTable() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            assertNull(cache.get(DB, "t_not_exists"));
+        }
+    }
+
+    @Test
+    @DisplayName("invalidating the cache after a DDL gives access to the new column")
+    void invalidateAfterDdl() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            assertEquals(11, cache.get(DB, TABLE).size());
+
+            try (Statement st = admin.createStatement()) {
+                st.execute("USE " + DB);
+                st.execute("ALTER TABLE " + TABLE + " ADD COLUMN extra VARCHAR(32) DEFAULT NULL");
+            }
+            try {
+                // the old schema is still there while the cache is not invalidated
+                assertEquals(11, cache.get(DB, TABLE).size());
+
+                cache.invalidate(DB, TABLE);
+                assertEquals(12, cache.get(DB, TABLE).size());
+            } finally {
+                try (Statement st = admin.createStatement()) {
+                    st.execute("USE " + DB);
+                    st.execute("ALTER TABLE " + TABLE + " DROP COLUMN extra");
+                }
+            }
+        }
+    }
+}

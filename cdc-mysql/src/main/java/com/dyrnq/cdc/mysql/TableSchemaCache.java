@@ -1,0 +1,440 @@
+package com.dyrnq.cdc.mysql;
+
+import java.io.Closeable;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import com.dyrnq.cdc.model.ColumnSchema;
+
+/**
+ * Table schema cache - fills in the column names / types / primary keys that the binlog
+ * does not carry, using the JDBC metadata.
+ *
+ * <p>The local MySQL runs with {@code binlog_row_metadata=MINIMAL}, so the TABLE_MAP event of
+ * the binlog only carries the binlog type and the metadata of each column, but no column names.
+ * The column names, the JDBC types, the unsigned flag and the primary key columns therefore
+ * have to come from {@code DatabaseMetaData}.
+ *
+ * <p>After a DDL, {@link #invalidate(String, String)} must be called to invalidate the cache,
+ * otherwise a newly added column is silently misaligned (see the schema guard of
+ * {@link BinlogEventRouter}).
+ */
+public class TableSchemaCache implements Closeable {
+
+    private static final Logger LOG = Logger.getLogger(TableSchemaCache.class.getName());
+
+    private final String jdbcUrl;
+
+    private final String username;
+
+    private final String password;
+
+    private final Map<String, TableSchema> cache = new ConcurrentHashMap<>();
+
+    private volatile Connection connection;
+
+    public TableSchemaCache(String jdbcUrl, String username, String password) {
+        this.jdbcUrl = jdbcUrl;
+        this.username = username;
+        this.password = password;
+    }
+
+    /**
+     * Gets the table schema, falling back to JDBC on a cache miss.
+     *
+     * @param db    the database name
+     * @param table the table name
+     * @return the table schema, {@code null} when the table does not exist
+     * @throws SQLException when the metadata query fails
+     */
+    public TableSchema get(String db, String table) throws SQLException {
+        String key = db + "." + table;
+        TableSchema schema = cache.get(key);
+        if (schema != null) {
+            return schema;
+        }
+        schema = load(db, table);
+        if (schema == null) {
+            return null;
+        }
+        cache.put(key, schema);
+        return schema;
+    }
+
+    /**
+     * Invalidates the schema cache of one table (called after a DDL).
+     *
+     * @param db    the database name
+     * @param table the table name
+     */
+    public void invalidate(String db, String table) {
+        cache.remove(db + "." + table);
+    }
+
+    /**
+     * Clears the whole cache.
+     */
+    public void invalidateAll() {
+        cache.clear();
+    }
+
+    /**
+     * @return the number of tables currently cached
+     */
+    public int size() {
+        return cache.size();
+    }
+
+    @Override
+    public void close() {
+        Connection conn = connection;
+        connection = null;
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (SQLException e) {
+                LOG.log(Level.WARNING, "failed to close the schema metadata connection", e);
+            }
+        }
+    }
+
+    private synchronized Connection connection() throws SQLException {
+        Connection conn = connection;
+        if (conn == null || conn.isClosed() || !conn.isValid(2)) {
+            conn = DriverManager.getConnection(jdbcUrl, username, password);
+            connection = conn;
+        }
+        return conn;
+    }
+
+    private TableSchema load(String db, String table) throws SQLException {
+        DatabaseMetaData meta = connection().getMetaData();
+        List<ColumnMeta> columns = readColumns(meta, db, table);
+        if (columns.isEmpty()) {
+            return null;
+        }
+        columns.sort(Comparator.comparingInt(ColumnMeta::getOrdinal));
+        List<String> primaryKeys = readPrimaryKeys(meta, db, table);
+        markPrimaryKeys(columns, primaryKeys);
+        return new TableSchema(db, table, columns, primaryKeys);
+    }
+
+    /**
+     * Writes the primary key ordinal back into the column definitions
+     * ({@code KEY_SEQ} starts at 1, 0 means it is not a primary key).
+     *
+     * @param columns     the column definitions
+     * @param primaryKeys the primary key column names, ordered by KEY_SEQ
+     */
+    private void markPrimaryKeys(List<ColumnMeta> columns, List<String> primaryKeys) {
+        for (int i = 0; i < primaryKeys.size(); i++) {
+            String name = primaryKeys.get(i);
+            for (ColumnMeta column : columns) {
+                if (name.equals(column.getName())) {
+                    column.setPkOrdinal(i + 1);
+                }
+            }
+        }
+    }
+
+    private List<ColumnMeta> readColumns(DatabaseMetaData meta, String db, String table) throws SQLException {
+        List<ColumnMeta> columns = new ArrayList<>();
+        collectColumns(meta, db, null, table, columns);
+        if (columns.isEmpty()) {
+            // A few drivers / versions are stricter about the distinction between catalog and
+            // schema, so try once more
+            collectColumns(meta, null, db, table, columns);
+        }
+        if (!columns.isEmpty()) {
+            // The JDBC getColumns() has no COLUMN_TYPE column, the candidate values of ENUM/SET
+            // and the unsigned flag all have to be filled in from information_schema
+            Map<String, ColumnDetail> details = readColumnDetails(db, table);
+            for (ColumnMeta column : columns) {
+                ColumnDetail detail = details.get(column.getName().toLowerCase(Locale.ROOT));
+                if (detail != null) {
+                    applyColumnType(column, detail.columnType());
+                    applyColumnDetail(column, detail);
+                }
+            }
+        }
+        return columns;
+    }
+
+    /**
+     * Reads the details of the columns from information_schema.
+     *
+     * <p>{@code DatabaseMetaData.getColumns()} only gives {@code TYPE_NAME} (for instance "ENUM",
+     * "INT"), not the parameterized {@code COLUMN_TYPE}
+     * (for instance "enum('new','paid')", "int(11) unsigned"); and it says nothing about the
+     * size of the column and about whether it accepts nulls - all of that is read here, in one
+     * query, so that the schema header of the capture can carry it.
+     *
+     * @param db    the database name
+     * @param table the table name
+     * @return the column name (lower case) to its details
+     */
+    private Map<String, ColumnDetail> readColumnDetails(String db, String table) throws SQLException {
+        Map<String, ColumnDetail> details = new TreeMap<>();
+        String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, "
+                + "NUMERIC_SCALE, DATETIME_PRECISION, IS_NULLABLE FROM information_schema.columns "
+                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+        try (PreparedStatement ps = connection().prepareStatement(sql)) {
+            ps.setString(1, db);
+            ps.setString(2, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    details.put(
+                            rs.getString(1).toLowerCase(Locale.ROOT),
+                            new ColumnDetail(
+                                    rs.getString(2),
+                                    rs.getLong(3),
+                                    rs.getLong(4),
+                                    rs.getLong(5),
+                                    rs.getLong(6),
+                                    !"NO".equalsIgnoreCase(rs.getString(7))));
+                }
+            }
+        }
+        return details;
+    }
+
+    /**
+     * The details of a column read from information_schema.
+     *
+     * @param columnType        the full type definition of the column
+     * @param charMaxLength     the length of a text column (0 when there is none)
+     * @param numericPrecision  the precision of a decimal column (0 when there is none)
+     * @param numericScale      the scale of a decimal column (0 when there is none)
+     * @param datetimePrecision the fractional seconds of a temporal column (0 when there are none)
+     * @param nullable          whether the column accepts nulls
+     */
+    private record ColumnDetail(
+            String columnType,
+            long charMaxLength,
+            long numericPrecision,
+            long numericScale,
+            long datetimePrecision,
+            boolean nullable) {}
+
+    private void collectColumns(
+            DatabaseMetaData meta, String catalog, String schemaPattern, String table, List<ColumnMeta> out)
+            throws SQLException {
+        try (ResultSet rs = meta.getColumns(catalog, schemaPattern, table, "%")) {
+            while (rs.next()) {
+                out.add(toColumnMeta(rs));
+            }
+        }
+    }
+
+    private ColumnMeta toColumnMeta(ResultSet rs) throws SQLException {
+        ColumnMeta column = new ColumnMeta();
+        column.setName(rs.getString("COLUMN_NAME"));
+        column.setOrdinal(rs.getInt("ORDINAL_POSITION"));
+        column.setJdbcType(rs.getInt("DATA_TYPE"));
+        column.setTypeName(rs.getString("TYPE_NAME"));
+        applyColumnType(column, column.getTypeName());
+        return column;
+    }
+
+    /**
+     * Uses the full type definition of the column to fill in the unsigned flag,
+     * the ENUM/SET candidate values and the binary flag.
+     *
+     * @param column     the column metadata
+     * @param columnType the COLUMN_TYPE (of the form {@code enum('a','b')}, {@code int(11) unsigned})
+     */
+    private void applyColumnType(ColumnMeta column, String columnType) {
+        if (columnType == null) {
+            return;
+        }
+        String lower = columnType.toLowerCase(Locale.ROOT);
+        column.setUnsigned(lower.contains("unsigned"));
+        column.setBinary(isBinaryType(column.getJdbcType()) || isBinaryTypeName(column.getTypeName()));
+        column.setEnumValues(parseEnumValues(columnType));
+        if (lower.startsWith("enum")) {
+            column.setKind(ColumnMeta.Kind.ENUM);
+        } else if (lower.startsWith("set")) {
+            column.setKind(ColumnMeta.Kind.SET);
+        }
+    }
+
+    /**
+     * Fills in the size of the column and whether it accepts nulls.
+     *
+     * <p>Only the parameters that belong to the type family of the column are taken:
+     * the {@code NUMERIC_PRECISION} of an {@code INT} is its display width (10) and not a
+     * decimal precision, and the {@code DATETIME_PRECISION} of a {@code DATE} is always 0.
+     *
+     * @param column the column metadata
+     * @param detail the details read from information_schema
+     */
+    private void applyColumnDetail(ColumnMeta column, ColumnDetail detail) {
+        column.setColumnType(detail.columnType());
+        column.setNullable(detail.nullable());
+        switch (ColumnTypes.family(column)) {
+            case ColumnSchema.CHAR:
+            case ColumnSchema.VARCHAR:
+            case ColumnSchema.TEXT:
+            case ColumnSchema.BLOB:
+                column.setLength(
+                        detail.charMaxLength() > 0
+                                ? (int) detail.charMaxLength()
+                                : ColumnTypes.parseLength(detail.columnType()));
+                break;
+            case ColumnSchema.DECIMAL:
+                column.setPrecision(
+                        detail.numericPrecision() > 0
+                                ? (int) detail.numericPrecision()
+                                : ColumnTypes.parsePrecision(detail.columnType()));
+                column.setScale(
+                        detail.numericScale() > 0
+                                ? (int) detail.numericScale()
+                                : ColumnTypes.parseScale(detail.columnType()));
+                break;
+            case ColumnSchema.DATETIME:
+            case ColumnSchema.TIME:
+                column.setFsp(
+                        detail.datetimePrecision() > 0
+                                ? (int) detail.datetimePrecision()
+                                : ColumnTypes.parseFsp(detail.columnType()));
+                break;
+            default:
+                break;
+        }
+    }
+
+    private List<String> readPrimaryKeys(DatabaseMetaData meta, String db, String table) throws SQLException {
+        Map<Short, String> keys = new TreeMap<>();
+        try (ResultSet rs = meta.getPrimaryKeys(db, null, table)) {
+            collectPrimaryKeys(rs, keys);
+        }
+        if (keys.isEmpty()) {
+            try (ResultSet rs = meta.getPrimaryKeys(null, db, table)) {
+                collectPrimaryKeys(rs, keys);
+            }
+        }
+        return new ArrayList<>(keys.values());
+    }
+
+    private void collectPrimaryKeys(ResultSet rs, Map<Short, String> keys) throws SQLException {
+        while (rs.next()) {
+            keys.put(rs.getShort("KEY_SEQ"), rs.getString("COLUMN_NAME"));
+        }
+    }
+
+    /**
+     * Whether a JDBC type is binary.
+     *
+     * @param jdbcType the JDBC type
+     * @return whether it is binary
+     */
+    static boolean isBinaryType(int jdbcType) {
+        switch (jdbcType) {
+            case java.sql.Types.BINARY:
+            case java.sql.Types.VARBINARY:
+            case java.sql.Types.LONGVARBINARY:
+            case java.sql.Types.BLOB:
+            case java.sql.Types.BIT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Whether the type reported under the column name is handled as binary.
+     *
+     * <p>A MySQL {@code JSON} column is a blob in the binlog (the connector decodes it into
+     * a {@code byte[]}) and the contract requires it to be rendered as base64; but Connector/J
+     * reports it as {@code LONGVARCHAR}, so it can only be decided by the type name.
+     *
+     * @param typeName the type name
+     * @return whether it is binary
+     */
+    static boolean isBinaryTypeName(String typeName) {
+        if (typeName == null) {
+            return false;
+        }
+        String lower = typeName.toLowerCase(Locale.ROOT);
+        return lower.equals("json") || lower.equals("bit") || lower.startsWith("geometry");
+    }
+
+    /**
+     * Parses the candidate values of an ENUM / SET.
+     *
+     * <p>The MySQL {@code COLUMN_TYPE} looks like {@code enum('a','b''c')}, {@code set('x','y')}.
+     *
+     * @param columnType the COLUMN_TYPE
+     * @return the candidate values, an empty list when it is not an enum type
+     */
+    static List<String> parseEnumValues(String columnType) {
+        List<String> values = new ArrayList<>();
+        if (columnType == null) {
+            return values;
+        }
+        String lower = columnType.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("enum") && !lower.startsWith("set")) {
+            return values;
+        }
+        int open = columnType.indexOf('(');
+        int close = columnType.lastIndexOf(')');
+        if (open < 0 || close <= open) {
+            return values;
+        }
+        String body = columnType.substring(open + 1, close);
+        StringBuilder current = new StringBuilder();
+        boolean inQuote = false;
+        // The previous candidate value is already closed (a closing quote was seen),
+        // waiting for the separator or the end
+        boolean closed = false;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (inQuote) {
+                if (c == '\\' && i + 1 < body.length()) {
+                    current.append(body.charAt(++i));
+                    continue;
+                }
+                if (c == '\'') {
+                    // MySQL uses two single quotes to represent one single quote
+                    if (i + 1 < body.length() && body.charAt(i + 1) == '\'') {
+                        current.append('\'');
+                        i++;
+                        continue;
+                    }
+                    inQuote = false;
+                    closed = true;
+                    continue;
+                }
+                current.append(c);
+                continue;
+            }
+            if (c == '\'') {
+                inQuote = true;
+                continue;
+            }
+            if (c == ',') {
+                values.add(current.toString().trim());
+                current.setLength(0);
+                closed = false;
+                continue;
+            }
+            current.append(c);
+        }
+        if (closed || current.length() > 0) {
+            values.add(current.toString().trim());
+        }
+        return values;
+    }
+}

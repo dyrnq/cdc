@@ -1,0 +1,393 @@
+package com.dyrnq.cdc.capture;
+
+import java.util.LinkedHashSet;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import com.dyrnq.cdc.model.CdcRecord;
+import com.dyrnq.cdc.model.Env;
+import com.dyrnq.cdc.mq.JsonCodec;
+import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import com.dyrnq.cdc.spi.offset.OffsetStore;
+
+/**
+ * Publisher thread: delivers the change batches from the queue to the MQ.
+ *
+ * <p><b>A failed delivery never loses data</b>: when the MQ is unstable the batch is retried with
+ * backoff until it succeeds or the process exits. While retrying, the queue fills up, the binlog
+ * thread blocks and backpressure reaches MySQL — the source binlog piles up server-side but is not lost.
+ *
+ * <p><b>The offset is only written to disk after the batch has been delivered successfully</b>:
+ * send + flush first, then save the offset. The other way round (saving the offset before sending
+ * the messages) would lose this batch for good on a crash.
+ *
+ * <p><b>Fencing</b>: in HA mode the shared offset storage rejects the write of a leader that has
+ * been replaced ({@link OffsetFencedException}). The publisher then stops immediately — it is no
+ * longer the owner of the stream, delivering more messages would duplicate the data of the new
+ * leader.
+ */
+public class CapturePublisher implements Runnable {
+
+    private static final Logger LOG = Logger.getLogger(CapturePublisher.class.getName());
+
+    /**
+     * Polling interval while paused (milliseconds).
+     */
+    private static final long PAUSE_POLL_MS = 200L;
+
+    /**
+     * Initial backoff after a failed delivery (milliseconds).
+     */
+    private static final long RETRY_BASE_MS = 500L;
+
+    /**
+     * Maximum backoff after a failed delivery (milliseconds).
+     */
+    private static final long RETRY_MAX_MS = 10_000L;
+
+    private final BlockingQueue<RecordBatch> queue;
+
+    private final MqProducer producer;
+
+    private final JsonCodec codec;
+
+    private final Env env;
+
+    private final OffsetStore offsetStore;
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    private final AtomicBoolean paused = new AtomicBoolean(false);
+
+    /**
+     * Whether the batches that are still queued have to be delivered when the thread exits.
+     *
+     * <p>{@code false} in the HA mode when the leadership is lost: the new leader replays those
+     * batches from the shared offset, delivering them here would duplicate them.
+     */
+    private volatile boolean drainOnStop = true;
+
+    /**
+     * Whether the leadership has been lost (the offset write was fenced).
+     */
+    private volatile boolean fenced;
+
+    private final AtomicLong published = new AtomicLong();
+
+    private final AtomicLong failures = new AtomicLong();
+
+    /**
+     * How often the progress is written to the log (milliseconds), {@code 0} switches it off.
+     */
+    private final long progressLogIntervalMs;
+
+    /**
+     * The moment the publisher was started (epoch millis).
+     */
+    private final long startedAt = System.currentTimeMillis();
+
+    /**
+     * The offset of the last delivered batch, for the log.
+     */
+    private volatile String lastOffsetDesc = "";
+
+    /**
+     * The moment the last progress line was written (epoch millis).
+     */
+    private volatile long lastProgressTs = System.currentTimeMillis();
+
+    private volatile Throwable lastError;
+
+    private volatile Thread thread;
+
+    public CapturePublisher(BlockingQueue<RecordBatch> queue, MqProducer producer, Env env, OffsetStore offsetStore) {
+        this(queue, producer, env, offsetStore, 0L);
+    }
+
+    public CapturePublisher(
+            BlockingQueue<RecordBatch> queue,
+            MqProducer producer,
+            Env env,
+            OffsetStore offsetStore,
+            long progressLogIntervalMs) {
+        this.queue = queue;
+        this.producer = producer;
+        this.codec = new JsonCodec();
+        this.env = env;
+        this.offsetStore = offsetStore;
+        this.progressLogIntervalMs = progressLogIntervalMs;
+    }
+
+    /**
+     * Starts the publisher thread.
+     */
+    public void start() {
+        if (!running.compareAndSet(false, true)) {
+            return;
+        }
+        Thread t = new Thread(this, "cdc-publisher");
+        t.setDaemon(false);
+        this.thread = t;
+        t.start();
+        LOG.info("Publisher thread started: queueCapacity=" + (queue.size() + queue.remainingCapacity())
+                + " progressLogIntervalMs=" + progressLogIntervalMs);
+    }
+
+    /**
+     * Stops the publisher thread: drain and flush the queue first, then exit.
+     *
+     * @param drainTimeout how long to wait for the drain (milliseconds)
+     * @param drain        whether the batches that are still queued have to be delivered
+     */
+    public void stop(long drainTimeout, boolean drain) {
+        this.drainOnStop = drain;
+        if (!running.compareAndSet(true, false)) {
+            return;
+        }
+        Thread t = this.thread;
+        if (t != null) {
+            try {
+                t.join(drainTimeout);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        this.thread = null;
+        LOG.info("Publisher thread stopped: published=" + published.get()
+                + " failures=" + failures.get()
+                + " queued=" + queue.size()
+                + " lastOffset=" + (lastOffsetDesc.isEmpty() ? "-" : lastOffsetDesc)
+                + " uptime=" + ((System.currentTimeMillis() - startedAt) / 1000L) + "s");
+    }
+
+    @Override
+    public void run() {
+        while (running.get()) {
+            logProgress();
+            if (paused.get()) {
+                // Paused: stop consuming the queue. Once the queue fills up the binlog thread
+                // blocks — that is exactly what "paused" means: nothing is sent downstream, but
+                // nothing is lost either, the source binlog piles up server-side.
+                sleepQuietly(PAUSE_POLL_MS);
+                continue;
+            }
+            RecordBatch batch;
+            try {
+                batch = queue.poll(PAUSE_POLL_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            if (batch == null) {
+                continue;
+            }
+            if (!running.get() && !drainOnStop) {
+                // The leadership was lost while the batch was waiting in the queue: the new
+                // leader replays it from the shared offset, delivering it here would deliver it
+                // twice.
+                LOG.warning("the leadership was lost, " + batch.size()
+                        + " records are not delivered (the new leader replays them)");
+                continue;
+            }
+            publishWithRetry(batch);
+        }
+        // Send the batches left in the queue before exiting (a shutdown never loses data)
+        if (drainOnStop && !fenced) {
+            drain();
+        }
+    }
+
+    private void publishWithRetry(RecordBatch batch) {
+        long backoff = RETRY_BASE_MS;
+        int attempt = 0;
+        // Always try at least once: even while the process is exiting this batch must be sent first
+        boolean first = true;
+        while (first || running.get()) {
+            first = false;
+            attempt++;
+            try {
+                for (CdcRecord record : batch.records()) {
+                    MqMessage message = codec.encode(record, env);
+                    producer.send(message);
+                }
+                producer.flush();
+                published.addAndGet(batch.size());
+                lastError = null;
+                if (batch.resumeOffset() != null) {
+                    this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
+                            + batch.resumeOffset().getPosition();
+                }
+                if (offsetStore != null) {
+                    offsetStore.save(batch.resumeOffset());
+                }
+                return;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (OffsetFencedException e) {
+                // The leadership has been taken over: this process must not deliver anything
+                // anymore, the new leader owns the stream from now on.
+                this.fenced = true;
+                this.lastError = e;
+                failures.incrementAndGet();
+                LOG.log(Level.SEVERE, "The leadership was lost, the delivery stops: " + e.getMessage(), e);
+                running.set(false);
+                return;
+            } catch (Exception e) {
+                failures.incrementAndGet();
+                lastError = e;
+                String message = "Failed to deliver to the MQ (attempt #" + attempt + "), retrying in " + backoff
+                        + "ms: records=" + batch.size() + " topics=" + topicsOf(batch) + ": " + e.getMessage();
+                if (attempt == 1) {
+                    // The first failure carries the stack trace: the message of the exception
+                    // (a timeout, a connection refused) rarely says which call failed. The
+                    // retries only carry the message, one stack trace per second would drown
+                    // the log.
+                    LOG.log(Level.WARNING, message, e);
+                } else {
+                    LOG.log(Level.WARNING, message);
+                }
+                // The loop of the publisher is blocked here, so the progress line is written from
+                // here: it is the heartbeat that tells the operator that the capture is alive but
+                // stuck (the queue grows, the failures are counted).
+                logProgress();
+                sleepQuietly(backoff);
+                backoff = Math.min(backoff * 2, RETRY_MAX_MS);
+            }
+        }
+        // The process exited before this batch could be sent: the offset was not advanced, so after
+        // a restart it is replayed from the previous offset and no data is lost
+        LOG.warning("Process exited with " + batch.size()
+                + " records not delivered (they will be replayed after a restart)");
+    }
+
+    /**
+     * The topics of a batch, for the log of a failure.
+     *
+     * <p>A batch usually holds the records of one transaction, so it has one topic; a batch
+     * that spans several topics (a transaction that touches several tables) has several.
+     *
+     * @param batch the batch
+     * @return the topics, comma separated
+     */
+    private String topicsOf(RecordBatch batch) {
+        LinkedHashSet<String> topics = new LinkedHashSet<>();
+        for (CdcRecord record : batch.records()) {
+            topics.add(codec.topicOf(record, env));
+        }
+        return topics.isEmpty() ? "-" : String.join(",", topics);
+    }
+
+    private void drain() {
+        RecordBatch batch;
+        while ((batch = queue.poll()) != null) {
+            try {
+                for (CdcRecord record : batch.records()) {
+                    producer.send(codec.encode(record, env));
+                }
+                producer.flush();
+                published.addAndGet(batch.size());
+                if (offsetStore != null) {
+                    offsetStore.save(batch.resumeOffset());
+                }
+            } catch (OffsetFencedException e) {
+                this.fenced = true;
+                LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
+                return;
+            } catch (Exception e) {
+                LOG.log(
+                        Level.WARNING,
+                        "Failed to deliver while draining the queue during shutdown: " + e.getMessage(),
+                        e);
+            }
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Writes the progress of the publisher to the log.
+     *
+     * <p>The size of the queue is the interesting number: it is the distance between the binlog
+     * thread and the MQ. A queue that grows means that the MQ is slower than the source; a queue
+     * that stays empty means that the capture is waiting for the source.
+     */
+    private void logProgress() {
+        if (progressLogIntervalMs <= 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastProgressTs < progressLogIntervalMs) {
+            return;
+        }
+        lastProgressTs = now;
+        LOG.info("publisher progress: published=" + published.get()
+                + " failures=" + failures.get()
+                + " queued=" + queue.size() + "/" + (queue.size() + queue.remainingCapacity())
+                + " lastOffset=" + (lastOffsetDesc.isEmpty() ? "-" : lastOffsetDesc)
+                + " uptime=" + ((now - startedAt) / 1000L) + "s");
+    }
+
+    /**
+     * Pauses delivery (no data is lost, it is just not sent downstream).
+     */
+    public void pause() {
+        paused.set(true);
+    }
+
+    /**
+     * Resumes delivery.
+     */
+    public void resume() {
+        paused.set(false);
+    }
+
+    /**
+     * @return whether delivery is paused
+     */
+    public boolean isPaused() {
+        return paused.get();
+    }
+
+    /**
+     * @return the number of records delivered successfully
+     */
+    public long publishedCount() {
+        return published.get();
+    }
+
+    /**
+     * @return the number of delivery failures
+     */
+    public long failureCount() {
+        return failures.get();
+    }
+
+    /**
+     * @return the most recent delivery exception
+     */
+    public Throwable lastError() {
+        return lastError;
+    }
+
+    /**
+     * Whether the offset write was fenced, i.e. the leadership has been taken over by another
+     * process.
+     *
+     * @return whether the publisher has been fenced
+     */
+    public boolean isFenced() {
+        return fenced;
+    }
+}

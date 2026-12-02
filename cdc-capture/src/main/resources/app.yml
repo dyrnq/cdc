@@ -1,0 +1,179 @@
+# Default configuration of the capture side.
+#
+# Any item here can be overridden by a command line argument, for example:
+#   --cdc.capture.mysql.host=10.0.0.9 --cdc.capture.mq.type=kafka
+#
+# Note: Solon's own configuration keys carry no "solon." prefix (server.port, not solon.server.port).
+
+server:
+  port: 8090
+
+cdc:
+  capture:
+    mysql:
+      host: 127.0.0.1
+      port: 3306
+      username: cdc
+      password: cdc123
+      # replica server-id: must differ from the other replicas on the same master and must not
+      # equal the master's server-id
+      server-id: 10001
+      # Start offset: when left empty it means "prefer resuming from the offset file; if there is
+      # no offset file, start from the current offset"
+      # binlog-filename: mysql-bin.000003
+      # binlog-position: 4
+      # The GTID set: when it is not empty the capture switches to the GTID mode. It is the
+      # position of the first start: the GTIDs that the capture executes are added to it, and
+      # the set of the offset storage is merged into it on every start.
+      # gtid-set: ""
+      # The databases to include, comma separated; empty means all of them. It is a plain string
+      # and not a list on purpose: a list is read as an indexed value by the configuration loader,
+      # and the binding of it is not reliable (a warning is logged and the value is ignored).
+      include-databases: demo
+      # include-tables:
+      #   - demo.t_order
+      key-strategy: PK
+      # The schema of the table (the columns and the primary key) is published in the
+      # "cdc.schema" header of every message; the body stays byte for byte the same. It is not
+      # configurable: a landing needs it to build the table of its destination and to know the
+      # conflict target of its upsert.
+      jdbc-params: useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8
+    mq:
+      # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
+      # other implementation of the Java SPI.
+      #
+      # No implementation is built in: they are all add-on jars, dropped into the lib/ directory of
+      # the capture (cdc-mq-kafka for Kafka, cdc-mq-redis for the Redis Streams, cdc-mq-rocketmq
+      # for RocketMQ). The type is therefore required.
+      type: ""
+      # PROD -> flink.<db>.<table>; TEST -> flink.test.<db>.<table>
+      env: PROD
+      # The options of the implementation; the keys depend on the implementation. They are not set
+      # here on purpose: every implementation has its own defaults, and an option that an
+      # implementation does not know is ignored.
+      #
+      # The "options" namespace itself is not declared here either: an empty mapping would be
+      # read as an empty value by the configuration loader, and the keys of the namespace could
+      # not be bound any more (the option would be ignored with a warning).
+      #
+      # kafka:    bootstrap-servers  (the brokers, comma separated, default 127.0.0.1:9092)
+      #           client-id         (the client id of the producer, default cdc-capture)
+      #           topic-partitions  (the partitions of a topic that is created automatically; the
+      #                             partition count decides how far the sink can parallelize, since
+      #                             within one consumer group a partition has only one consumer)
+      #           replication-factor, acks, idempotence, max-in-flight, linger-ms, batch-size,
+      #           max-request-size, buffer-memory, compression-type
+      #           Every other option is handed over to the client of Kafka as it is: that is how
+      #           the security of the connection is configured (security.protocol, ssl.truststore.*,
+      #           sasl.mechanism, sasl.jaas.config, ...)
+      # redis:    host              (the address of the Redis, default 127.0.0.1)
+      #           port              (the port of the Redis, default 6379)
+      #           auth, username, database, timeout-ms, key-prefix
+      #           consumer-name, auto-offset-reset, max-poll-records, claim-min-idle-ms
+      #           maxlen            (the length of a stream at most, default 1000000; the
+      #                             trimming is approximate and may drop the entries that are
+      #                             still pending)
+      #           registry-ttl-seconds (how long a topic stays in the registry of the topics
+      #                             after its last message, default 604800, i.e. seven days)
+      #           tls               (whether the connection is encrypted, default false)
+      #           tls-ca-file       (the PEM file of the certificate of the authority, default
+      #                             the truststore of the JVM)
+      #           tls-cert-file, tls-key-file (the certificate and the private key of the
+      #                             client, for a mutual TLS)
+      #           tls-verify-hostname (whether the name of the host has to match the certificate
+      #                             of the server, default true)
+      # rocketmq: namesrv           (the name server, default 127.0.0.1:9876)
+      #           producer-group, client-id, send-timeout-ms, retry-times, topic-separator
+      #           tls               (whether the connection to the broker is encrypted,
+      #                             default false)
+      #           acl-access-key, acl-secret-key (the credentials of the ACL of the broker; the
+      #                             jar that holds the hook of the ACL (rocketmq-acl) is not a
+      #                             dependency, it is dropped into the lib/ directory)
+      #           acl-hook-class    (the class of the hook of the ACL, default
+      #                             org.apache.rocketmq.acl.common.AclClientRPCHook)
+      # options:
+      #   bootstrap-servers: 127.0.0.1:9092
+      #   topic-partitions: 4
+      #   namesrv: 127.0.0.1:9876
+    # Capacity of the bounded queue between the binlog thread and the publisher thread
+    # (unit: transaction batches)
+    queue-size: 8192
+    # How often the progress of the capture is written to the log (milliseconds), 0 switches it
+    # off. The progress line tells that the capture is alive: the number of the delivered and of
+    # the failed records, the size of the queue and the offset of the last delivered batch.
+    progress-log-interval-ms: 60000
+    # Offset persistence: after a restart, resume from the position of the last successful delivery
+    offset-persist: true
+    # Offset storage: file (local file, single instance, built in), jdbc (a table of a JDBC
+    # database), zookeeper (a znode of an ensemble) or redis (a hash of a Redis); the last three
+    # are shared by all the replicas of the same job and are required by the HA mode. They are not
+    # built in: they are add-on jars, dropped into the lib/ directory of the capture (cdc-ha-jdbc
+    # for jdbc, cdc-ha-zookeeper for zookeeper, cdc-ha-redis for redis). Any other implementation
+    # of the Java SPI works as well (etcd, ...).
+    offset-store: file
+    # The options of the offset storage; the keys depend on the implementation. They are not set
+    # here on purpose: every implementation has its own defaults, and an option that an
+    # implementation does not know is ignored.
+    # file:      path        (the path of the offset file, default ./data/cdc-offset.json)
+    # jdbc:      url         (the JDBC URL of the database, default the source MySQL)
+    #            username    (the account, default the account of the source)
+    #            password    (the password of the account, default the password of the source)
+    #            driver      (the JDBC driver to load, e.g. org.postgresql.Driver)
+    #            schema      (the schema of the offset table, default cdc)
+    #            table       (the name of the offset table, default cdc_offset)
+    #            auto-create (whether the table is created when it does not exist, default true)
+    # zookeeper: path        (the path of the znode, default /cdc/<host>:<port>/offset)
+    #            connect     (the connection string of the ensemble, default 127.0.0.1:2181)
+    #            username    (the user of the digest authentication, default empty)
+    #            auth        (the password of the user, default empty)
+    #            acl         (the ACL of the nodes, e.g. auth:cdc:cdrwa, default derived from the
+    #                         credential; without a credential the nodes are open to everyone)
+    #            tls         (whether the connection is encrypted, default false)
+    #            tls-ca-file, tls-cert-file, tls-key-file, tls-verify-hostname
+    # redis:     key         (the key of the hash, default cdc:offset:<host>:<port>)
+    #            host, port, auth, username, database, timeout-ms, key-prefix
+    #            tls         (whether the connection is encrypted, default false)
+    #            tls-ca-file, tls-cert-file, tls-key-file, tls-verify-hostname
+    # offset-options:
+    #   path: ./data/cdc-offset.json
+    #   url: jdbc:postgresql://10.0.0.9:5432/cdc
+    #   schema: cdc
+    #   table: cdc_offset
+    #   auto-create: true
+    # High availability: the replicas of the same job compete for a lock, the winner captures the
+    # stream, the others wait in standby and take over when it dies.
+    #
+    # The HA mode is enabled as soon as a leader election is configured (the elector below is not
+    # empty): asking for an election is asking for the replicas of the same job to elect one leader
+    # among them. Uncomment "enabled" to force the mode on ("true") or off ("false").
+    #
+    # It requires a shared offset storage (the standby has to see the offset of the leader).
+    ha:
+      # enabled: true
+      # The leader election: jdbc (the advisory lock of a JDBC database), zookeeper (the ephemeral
+      # nodes), redis (a lock with a lease) or any other implementation of the Java SPI (etcd,
+      # ...). Like the shared offset storages, the elections are add-on jars: they have to be put
+      # into the lib/ directory of the capture (cdc-ha-jdbc for jdbc, cdc-ha-zookeeper for
+      # zookeeper, cdc-ha-redis for redis).
+      # Empty -> the HA mode is off
+      # elector: jdbc
+      # Empty -> "cdc-capture:<host>:<port>" of the source MySQL
+      lock-name: ""
+      # The options of the leader election; the keys depend on the implementation.
+      # options:
+      #   url: jdbc:postgresql://10.0.0.9:5432/cdc
+      #   connect: 127.0.0.1:2181
+      #   session-timeout-ms: 10000
+      #   username: cdc
+      #   auth: the-password-of-the-user
+      #   acl: auth:cdc:cdrwa
+      #   host: 127.0.0.1
+      #   port: 6379
+      #   lease-ms: 10000
+      #   tls: true
+      #   tls-ca-file: /etc/cdc/ca.pem
+      # How often a standby tries to take the lock (ms)
+      retry-interval: 5000
+      # How often the leader verifies that it still holds the lock (ms); this is also the upper
+      # bound of the window in which a replaced leader may still deliver messages
+      lease-check-interval: 5000

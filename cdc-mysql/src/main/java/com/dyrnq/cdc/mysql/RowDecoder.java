@@ -1,0 +1,38 @@
+package com.dyrnq.cdc.mysql;
+
+import java.io.Serializable;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import com.github.shyiko.mysql.binlog.event.TableMapEventData;
+
+/**
+ * Mapping from a row array to column names / column values.
+ *
+ * <p>The row array has already been aligned to the "table column index" by
+ * {@link PreciseWriteRowsDeserializer} and friends (the absent columns are padded with
+ * {@link AbsentValue#INSTANCE}); here we only bind by column name and convert the values.
+ */
+public class RowDecoder {
+
+    /**
+     * Decodes one row.
+     *
+     * @param schema  table schema
+     * @param tableMap the TABLE_MAP definition of that table (provides the binlog metadata of each column)
+     * @param row     the row array aligned by column index
+     * @return column name to JSON value, the key order equals the table column order
+     */
+    public Map<String, Object> decode(TableSchema schema, TableMapEventData tableMap, Serializable[] row) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        List<ColumnMeta> columns = schema.getColumns();
+        int[] metas = tableMap == null ? null : tableMap.getColumnMetadata();
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnMeta column = columns.get(i);
+            Object raw = row != null && i < row.length ? row[i] : null;
+            int meta = metas != null && i < metas.length ? metas[i] : 0;
+            values.put(column.getName(), ValueConverter.convert(column, raw, meta));
+        }
+        return values;
+    }
+}

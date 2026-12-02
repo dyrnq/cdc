@@ -1,0 +1,874 @@
+package com.dyrnq.cdc.capture;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import org.noear.solon.annotation.Component;
+import org.noear.solon.annotation.Inject;
+import org.noear.solon.core.AppContext;
+import org.noear.solon.core.Props;
+import org.noear.solon.core.bean.LifecycleBean;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.model.CdcRecord;
+import com.dyrnq.cdc.model.Env;
+import com.dyrnq.cdc.mysql.GtidSet;
+import com.dyrnq.cdc.mysql.MySqlBinlogSource;
+import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+import com.dyrnq.cdc.mysql.TableSchema;
+import com.dyrnq.cdc.mysql.TableSchemaCache;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.ha.LeaderElector;
+import com.dyrnq.cdc.spi.ha.LeaderElectorContext;
+import com.dyrnq.cdc.spi.ha.LeaderElectorFactory;
+import com.dyrnq.cdc.spi.log.CdcLog;
+import com.dyrnq.cdc.spi.mq.MqFactory;
+import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreContext;
+import com.dyrnq.cdc.spi.offset.OffsetStoreFactory;
+
+/**
+ * Main service of the capture side: wires binlog capture, offset resume and MQ delivery together.
+ *
+ * <p>Threading model:
+ * <pre>
+ * binlog thread ──(bounded queue)──▶ publisher thread ──▶ MQ producer
+ * </pre>
+ *
+ * <p>The queue is bounded: when it fills up the binlog thread blocks, TCP backpressure reaches
+ * MySQL, and the source binlog piles up server-side — <b>slow is fine, losing data is not</b>.
+ *
+ * <p><b>Deployment modes</b>:
+ * <ul>
+ *     <li><b>single instance</b> (default): the process captures the stream right away, the offset
+ *         is kept in a local file;</li>
+ *     <li><b>HA</b> ({@code cdc.capture.ha.elector=zookeeper}, or any other election backend):
+ *         several replicas of the same job compete for a lock. The winner captures the stream, the
+ *         others stay in standby; when the winner disappears, one of them takes over at the offset
+ *         of the shared storage. The mode is on as soon as an election backend is configured (it
+ *         can be forced with {@code cdc.capture.ha.enabled}), and the offset storage has to be
+ *         <b>shared</b> in this mode (e.g. {@code cdc.capture.offset-store=jdbc}), otherwise the
+ *         new leader would not know where the stream stopped.</li>
+ * </ul>
+ *
+ * <p><b>Extension points</b>: the message queue, the offset storage and the leader election are
+ * Java SPI implementations (see {@code cdc-spi}), so a queue for RocketMQ or a storage for
+ * ZooKeeper, etcd or Redis is added by dropping a jar into the classpath.
+ *
+ * <p>The capture does not start with the application: {@link #startCapture()} is called when the
+ * application is up, that is when the server of the application is bound. An application that cannot
+ * bind its port must not read a single change.
+ */
+@Component
+public class CaptureService implements LifecycleBean {
+
+    private static final Logger LOG = Logger.getLogger(CaptureService.class.getName());
+
+    /**
+     * Time to wait for the publisher thread to drain the queue during shutdown (milliseconds).
+     */
+    private static final long DRAIN_TIMEOUT_MS = 15_000L;
+
+    /**
+     * The namespace of the options of the offset storage.
+     */
+    private static final String OFFSET_OPTIONS = "cdc.capture.offset-options";
+
+    /**
+     * The namespace of the options of the leader election.
+     */
+    private static final String HA_OPTIONS = "cdc.capture.ha.options";
+
+    /**
+     * The namespace of the options of the message queue.
+     */
+    private static final String MQ_OPTIONS = "cdc.capture.mq.options";
+
+    @Inject
+    private CaptureConfig config;
+
+    /**
+     * The raw configuration; the options of the SPI implementations are read from it.
+     */
+    private volatile Props props;
+
+    private final AtomicLong enqueued = new AtomicLong();
+
+    private final AtomicLong batches = new AtomicLong();
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    private volatile BlockingQueue<RecordBatch> queue;
+
+    private volatile TableSchemaCache schemaCache;
+
+    private volatile MySqlBinlogSource source;
+
+    private volatile MqProducer producer;
+
+    private volatile CapturePublisher publisher;
+
+    private volatile OffsetStore offsetStore;
+
+    private volatile LeaderElector election;
+
+    private volatile Thread haThread;
+
+    private volatile BinlogOffset lastOffset;
+
+    private volatile String startOffsetDesc = "";
+
+    private volatile String sourceId = "";
+
+    private volatile String lockName = "";
+
+    private volatile boolean leader = false;
+
+    private volatile Env env;
+
+    /**
+     * Solon hands the context over before {@link #start()} is called; the raw configuration is
+     * needed to read the free form options of the SPI implementations.
+     *
+     * @param ctx the context of the application
+     */
+    @Override
+    public void setAppContext(AppContext ctx) {
+        this.props = ctx == null ? null : ctx.cfg();
+    }
+
+    /**
+     * The capture reads nothing when the application starts.
+     *
+     * <p>The capture starts when {@link #startCapture()} is called, that is when the server of the
+     * application is up. The order matters: the connection to the source takes a port of the machine
+     * for its source (the kernel gives the ports of the connections to the processes that make them),
+     * and the port that the server wants could be one of them. A capture that cannot bind its port
+     * dies, and the changes that it had published would be published again by the next one.
+     */
+    @Override
+    public void start() {
+        // The capture starts when the application is started: see CaptureApp.
+    }
+
+    /**
+     * Starts the capture: the source is connected, the offset is resolved and the changes are
+     * published to the queue.
+     *
+     * <p>The method is called once, when the application is up. Calling it again does nothing.
+     */
+    public synchronized void startCapture() {
+        if (this.running.get()) {
+            return;
+        }
+        MySqlSourceConfig sourceConfig = config.toSourceConfig();
+        this.env = Env.parse(config.mq.env);
+        this.sourceId = sourceConfig.getHost() + ":" + sourceConfig.getPort();
+        this.lockName = resolveLockName();
+        this.running.set(true);
+
+        this.schemaCache =
+                new TableSchemaCache(sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+
+        if (config.ha.haEnabled()) {
+            if (config.ha.enabled == null) {
+                LOG.info("The HA mode is enabled: the leader election '" + config.ha.effectiveElector()
+                        + "' is configured, so the replicas of this job elect one leader among them");
+            }
+            startHaMode(sourceConfig);
+        } else {
+            this.offsetStore = config.offsetPersist ? createOffsetStore(sourceConfig) : null;
+            resolveStartPosition(sourceConfig);
+            startPipeline(sourceConfig);
+        }
+    }
+
+    /**
+     * Starts the HA mode: the process does not capture anything until it wins the election.
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void startHaMode(MySqlSourceConfig sourceConfig) {
+        if (!config.offsetPersist) {
+            throw new IllegalStateException("The HA mode requires offset-persist=true: without a stored"
+                    + " offset a new leader would not know where the stream stopped");
+        }
+        this.offsetStore = newOffsetStore(sourceConfig);
+        if (!this.offsetStore.shared()) {
+            OffsetStore store = this.offsetStore;
+            this.offsetStore = null;
+            store.close();
+            throw new IllegalStateException("The HA mode requires a shared offset storage: the standby has to"
+                    + " see the offset of the leader it replaces, the storage '" + store.type() + "' is local to"
+                    + " one process. Set cdc.capture.offset-store to jdbc or zookeeper");
+        }
+        this.election = LeaderElectorFactory.create(
+                config.ha.effectiveElector(),
+                new LeaderElectorContext(
+                        sourceId,
+                        lockName,
+                        sourceConfig.jdbcUrl(),
+                        sourceConfig.getUsername(),
+                        sourceConfig.getPassword(),
+                        SpiOptions.namespace(props, HA_OPTIONS)));
+        if (sourceConfig.getBinlogFilename() != null
+                && !sourceConfig.getBinlogFilename().isBlank()) {
+            LOG.warning("The binlog-filename is configured (" + sourceConfig.getBinlogFilename()
+                    + "): it wins over the shared offset, so the failover would start from a fixed"
+                    + " position instead of the position of the previous leader");
+        }
+        if (sourceConfig.getGtidSet() != null && !sourceConfig.getGtidSet().isBlank()) {
+            LOG.info("The gtid-set is configured (" + sourceConfig.getGtidSet()
+                    + "): it is the position of the first start, the capture adds the GTIDs it"
+                    + " executes to it, so the failover resumes at the shared offset");
+        }
+        Thread t = new Thread(this::haLoop, "cdc-ha");
+        t.setDaemon(false);
+        this.haThread = t;
+        t.start();
+        LOG.info("capture started in HA mode: lock=" + lockName + " source=" + sourceId + " offsetStore="
+                + this.offsetStore.type() + " elector=" + config.ha.effectiveElector());
+    }
+
+    /**
+     * The election loop: take the lock, capture, verify the lock, repeat.
+     */
+    private void haLoop() {
+        while (running.get()) {
+            try {
+                if (election.isLeader()) {
+                    CapturePublisher p = this.publisher;
+                    if (p != null && p.isFenced()) {
+                        LOG.severe("The offset write was fenced: another leader has taken over");
+                        becomeStandby();
+                        continue;
+                    }
+                    if (!election.verify()) {
+                        LOG.warning("The leadership was lost, going back to standby");
+                        becomeStandby();
+                        continue;
+                    }
+                    sleepQuietly(config.ha.leaseCheckInterval);
+                } else if (election.tryAcquire()) {
+                    becomeLeader();
+                } else {
+                    sleepQuietly(config.ha.retryInterval);
+                }
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Error in the election loop: " + e.getMessage(), e);
+                sleepQuietly(config.ha.retryInterval);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Takes over the capture after winning the election.
+     */
+    private void becomeLeader() {
+        if (!running.get()) {
+            election.release();
+            return;
+        }
+        try {
+            long epoch = offsetStore.beginTerm();
+            MySqlSourceConfig sourceConfig = config.toSourceConfig();
+            resolveStartPosition(sourceConfig);
+            this.leader = true;
+            startPipeline(sourceConfig);
+            LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
+                    + startOffsetDesc);
+        } catch (Exception e) {
+            LOG.log(Level.SEVERE, "Failed to take over the capture: " + e.getMessage(), e);
+            this.leader = false;
+            election.release();
+        }
+    }
+
+    /**
+     * Gives the capture up (the lock was lost): the queued batches are dropped, the new leader
+     * replays them from the shared offset.
+     */
+    private void becomeStandby() {
+        this.leader = false;
+        stopPipeline(false);
+        clearQueue();
+        election.release();
+        LOG.info("Back to standby");
+    }
+
+    /**
+     * Creates the offset storage and starts the capture pipeline (binlog thread + publisher).
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void startPipeline(MySqlSourceConfig sourceConfig) {
+        if (!running.get()) {
+            return;
+        }
+        try {
+            this.producer = MqFactory.createProducer(config.mq.type, config.toMqContext(mqOptions()));
+        } catch (RuntimeException e) {
+            LOG.log(Level.SEVERE, "Failed to create the MQ producer", e);
+            throw e;
+        }
+
+        // Every leadership term gets its own queue: the batches of a term that lost the
+        // leadership must not be delivered by the term that took over. They belong to the
+        // position of the previous term, so delivering them would move the offset of the new
+        // term backwards - and the write would be rejected by the fencing of the epoch.
+        this.queue = new ArrayBlockingQueue<>(Math.max(16, config.queueSize));
+
+        this.publisher = new CapturePublisher(queue, producer, env, offsetStore, config.progressLogIntervalMs);
+        this.publisher.start();
+
+        this.source = new MySqlBinlogSource(
+                sourceConfig, schemaCache, this::onRecords, new MySqlBinlogSource.StateListener() {
+                    @Override
+                    public void onConnected() {
+                        LOG.info("binlog connected");
+                    }
+
+                    @Override
+                    public void onDisconnected(Throwable cause) {
+                        LOG.log(
+                                Level.WARNING,
+                                "binlog disconnected: " + (cause == null ? "unknown" : cause.getMessage()),
+                                cause);
+                    }
+                });
+        this.source.start();
+
+        LOG.info("capture started: " + sourceConfig.getHost() + ":" + sourceConfig.getPort()
+                + " serverId=" + sourceConfig.getServerId()
+                + " mq=" + config.mq.type + " env=" + env
+                + " offsetStore=" + (offsetStore == null ? "none" : offsetStore.type())
+                + " start offset=" + startOffsetDesc
+                + " queueSize=" + config.queueSize
+                + " keyStrategy=" + sourceConfig.getKeyStrategy()
+                + " filter=" + describeFilter(sourceConfig));
+    }
+
+    /**
+     * Renders the filter of the capture for the log.
+     *
+     * <p>The filter is the part of the configuration that is the easiest to get wrong: a capture
+     * that reads nothing looks exactly like a capture that has nothing to read.
+     *
+     * @param sourceConfig the source configuration
+     * @return the filter, for the log
+     */
+    private static String describeFilter(MySqlSourceConfig sourceConfig) {
+        StringBuilder sb = new StringBuilder(80);
+        sb.append("databases=")
+                .append(
+                        sourceConfig.getIncludeDatabases().isEmpty()
+                                ? "all"
+                                : String.join(",", sourceConfig.getIncludeDatabases()));
+        if (!sourceConfig.getExcludeDatabases().isEmpty()) {
+            sb.append(" except=").append(String.join(",", sourceConfig.getExcludeDatabases()));
+        }
+        if (!sourceConfig.getIncludeTables().isEmpty()) {
+            sb.append(" tables=").append(String.join(",", sourceConfig.getIncludeTables()));
+        }
+        if (!sourceConfig.getExcludeTables().isEmpty()) {
+            sb.append(" exceptTables=").append(String.join(",", sourceConfig.getExcludeTables()));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Stops the capture pipeline.
+     *
+     * @param drain whether the batches that are still queued have to be delivered; {@code false}
+     *              discards them (the next leader replays them from the shared offset)
+     */
+    private void stopPipeline(boolean drain) {
+        MySqlBinlogSource s = this.source;
+        if (s != null) {
+            this.source = null;
+            s.stop();
+        }
+        CapturePublisher p = this.publisher;
+        if (p != null) {
+            this.publisher = null;
+            p.stop(DRAIN_TIMEOUT_MS, drain);
+        }
+        MqProducer prod = this.producer;
+        if (prod != null) {
+            this.producer = null;
+            try {
+                prod.flush();
+                prod.close();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Failed to close the MQ producer", e);
+            }
+        }
+    }
+
+    @Override
+    public void stop() {
+        // The JDK closes the handlers of the log when the JVM shuts down, and it does it in
+        // parallel with this method: the handler is put back, otherwise the lines below would be
+        // dropped without any error.
+        CdcLog.ensureConsoleHandler();
+        LOG.info("capture is shutting down ...");
+        this.running.set(false);
+        // The role and the publisher are taken over before the pipeline is stopped: the pipeline
+        // drops the reference to the publisher, and the shutdown line needs its counters.
+        boolean wasLeader = this.leader;
+        this.leader = false;
+        CapturePublisher p = this.publisher;
+        Thread t = this.haThread;
+        if (t != null) {
+            this.haThread = null;
+            t.interrupt();
+            try {
+                t.join(10_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        stopPipeline(true);
+        LeaderElector e = this.election;
+        if (e != null) {
+            this.election = null;
+            e.close();
+        }
+        OffsetStore store = this.offsetStore;
+        if (store != null) {
+            this.offsetStore = null;
+            store.close();
+        }
+        TableSchemaCache cache = this.schemaCache;
+        if (cache != null) {
+            cache.close();
+        }
+        LOG.info("capture stopped: published=" + (p == null ? 0 : p.publishedCount())
+                + " publishFailures=" + (p == null ? 0 : p.failureCount())
+                + " enqueued=" + enqueued.get()
+                + " batches=" + batches.get()
+                + " role=" + (config.ha.haEnabled() ? (wasLeader ? "leader" : "standby") : "standalone"));
+    }
+
+    /**
+     * Creates the offset storage of the single instance mode.
+     *
+     * @param sourceConfig the source configuration
+     * @return the storage
+     */
+    private OffsetStore createOffsetStore(MySqlSourceConfig sourceConfig) {
+        OffsetStore store = newOffsetStore(sourceConfig);
+        // there is only one writer, so the term is started right away
+        store.beginTerm();
+        return store;
+    }
+
+    /**
+     * Creates the offset storage of the configured type.
+     *
+     * <p>The implementation is looked up with the Java SPI, so a jar on the classpath (zookeeper,
+     * etcd, redis, ...) contributes its own implementation. The options of the implementation come
+     * from {@code cdc.capture.offset-options.*}.
+     *
+     * @param sourceConfig the source configuration
+     * @return the storage
+     */
+    private OffsetStore newOffsetStore(MySqlSourceConfig sourceConfig) {
+        OffsetStoreContext context = new OffsetStoreContext(
+                sourceId,
+                sourceConfig.jdbcUrl(),
+                sourceConfig.getUsername(),
+                sourceConfig.getPassword(),
+                SpiOptions.namespace(props, OFFSET_OPTIONS));
+        return OffsetStoreFactory.create(config.offsetStore, context);
+    }
+
+    /**
+     * The options of the message queue.
+     *
+     * <p>They are read from {@code cdc.capture.mq.options.*}; every implementation only reads the
+     * keys it knows, so a configuration can carry the options of several implementations at the
+     * same time.
+     *
+     * @return the options of the implementation
+     */
+    private SpiOptions mqOptions() {
+        return SpiOptions.namespace(props, MQ_OPTIONS);
+    }
+
+    /**
+     * @return the name of the lock
+     */
+    private String resolveLockName() {
+        if (config.ha.lockName != null && !config.ha.lockName.isBlank()) {
+            return config.ha.lockName.trim();
+        }
+        return "cdc-capture:" + config.mysql.host + ":" + config.mysql.port;
+    }
+
+    /**
+     * Callback of the binlog thread: puts the records of one transaction into the queue as a
+     * whole batch.
+     *
+     * @param records the change records
+     */
+    private void onRecords(List<CdcRecord> records) {
+        BlockingQueue<RecordBatch> q = this.queue;
+        if (q == null || records == null || records.isEmpty()) {
+            return;
+        }
+        RecordBatch batch = new RecordBatch(records, currentResumeOffset());
+        try {
+            // put rather than offer: blocks when the queue is full, which creates backpressure
+            q.put(batch);
+            enqueued.addAndGet(records.size());
+            batches.incrementAndGet();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Computes the resume offset "after this batch".
+     *
+     * <p>It uses the router's {@code lastPosition} (the next position of the last event), so that a
+     * restart does not replay the whole transaction.
+     *
+     * <p>The GTID is the <b>set</b> of the GTIDs of the transactions that have been committed (not
+     * the GTID of the last one): a set is what the server expects when it is asked to send the
+     * transactions that are not in it.
+     *
+     * @return the resume offset
+     */
+    private BinlogOffset currentResumeOffset() {
+        MySqlBinlogSource s = this.source;
+        if (s == null) {
+            return null;
+        }
+        String file = s.router().binlogFile();
+        if (file == null || file.isBlank()) {
+            file = config.mysql.binlogFilename;
+        }
+        BinlogOffset offset = new BinlogOffset(
+                file,
+                s.router().lastPosition(),
+                s.router().executedGtidSet(),
+                s.router().lastEventTs());
+        this.lastOffset = offset;
+        return offset;
+    }
+
+    /**
+     * Decides which offset to start capturing from.
+     *
+     * <p>The decision is the one of {@link #resolveStartPosition(MySqlSourceConfig, BinlogOffset)},
+     * the case that is left open (nothing configured, nothing stored) asks the server for its
+     * current offset ("start from now").
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void resolveStartPosition(MySqlSourceConfig sourceConfig) {
+        String description = resolveStartPosition(sourceConfig, loadStoredOffset());
+        if (description != null) {
+            this.startOffsetDesc = description;
+            return;
+        }
+        BinlogOffset now = currentServerOffset(sourceConfig);
+        if (now != null) {
+            sourceConfig.setBinlogFilename(now.getFile());
+            sourceConfig.setBinlogPosition(now.getPosition());
+            this.startOffsetDesc = now.getFile() + ":" + now.getPosition() + " (current offset)";
+        } else {
+            this.startOffsetDesc = "unknown (MySQL will decide once the connection is established)";
+        }
+    }
+
+    /**
+     * Decides which offset to start capturing from.
+     *
+     * <p>Priority:
+     * <ol>
+     *     <li>GTID explicitly given in the configuration → GTID mode: the position is the set of
+     *         the executed GTIDs, the configured set merged with the one of the offset storage;</li>
+     *     <li>binlog file name explicitly given in the configuration → use it;</li>
+     *     <li>the offset storage contains an offset → resume;</li>
+     *     <li>neither is present → {@code null}, the caller asks the server for the current offset
+     *         ("start from now").</li>
+     * </ol>
+     *
+     * <p>The GTID mode is the only one that <b>merges</b> the two positions: the configured set is
+     * the position of the <i>first</i> start, and the stored set is the position the capture has
+     * reached. Without the merge a restart would ask the server for every transaction that is not
+     * in the configured set — the whole history since it would be replayed on every restart, and a
+     * takeover of the HA mode would ignore the shared offset (and could even move it backwards).
+     *
+     * @param sourceConfig the source configuration (it is updated with the resolved position)
+     * @param saved        the offset of the storage, {@code null} when there is none
+     * @return the description of the position for the log, {@code null} when there is no decision
+     */
+    static String resolveStartPosition(MySqlSourceConfig sourceConfig, BinlogOffset saved) {
+        if (sourceConfig.getGtidSet() != null && !sourceConfig.getGtidSet().isBlank()) {
+            String configured = sourceConfig.getGtidSet();
+            String set = mergeGtidSets(configured, saved);
+            sourceConfig.setGtidSet(set);
+            if (!set.equals(configured)) {
+                // the stored set has moved the position forward
+                return "GTID " + set + " (resume)";
+            }
+            return "GTID " + set;
+        }
+        if (sourceConfig.getBinlogFilename() != null
+                && !sourceConfig.getBinlogFilename().isBlank()) {
+            return sourceConfig.getBinlogFilename() + ":" + sourceConfig.getBinlogPosition();
+        }
+        if (saved != null && saved.isValid()) {
+            sourceConfig.setBinlogFilename(saved.getFile());
+            sourceConfig.setBinlogPosition(saved.getPosition());
+            if (saved.getGtid() != null && !saved.getGtid().isBlank()) {
+                // the capture ran in the GTID mode before: the mode follows the stored position
+                sourceConfig.setGtidSet(saved.getGtid());
+            }
+            return saved.getFile() + ":" + saved.getPosition() + " (resume)";
+        }
+        return null;
+    }
+
+    /**
+     * Merges the configured GTID set with the one of the offset storage.
+     *
+     * <p>The result is the <b>union</b>: what one of the two says is done, is done. So nothing
+     * that has been published is published twice, and an operator who raises the configured set
+     * still skips what is in it.
+     *
+     * @param configured the configured set
+     * @param saved      the offset of the storage, {@code null} when there is none
+     * @return the merged set, in the format of MySQL
+     */
+    static String mergeGtidSets(String configured, BinlogOffset saved) {
+        if (saved == null || saved.getGtid() == null || saved.getGtid().isBlank()) {
+            return configured;
+        }
+        GtidSet set = new GtidSet();
+        set.add(configured);
+        set.add(saved.getGtid());
+        String merged = set.toSetString();
+        if (merged.isEmpty()) {
+            // a set that cannot be parsed must not become an empty set: an empty set would ask
+            // the server for everything
+            return configured;
+        }
+        return merged;
+    }
+
+    /**
+     * Reads the offset of the storage.
+     *
+     * @return the offset, {@code null} when there is no storage or no offset in it
+     */
+    private BinlogOffset loadStoredOffset() {
+        if (offsetStore == null) {
+            return null;
+        }
+        return offsetStore.load();
+    }
+
+    /**
+     * Asks the server for the current binlog offset.
+     *
+     * @param sourceConfig the capture configuration
+     * @return the current offset, or {@code null} when it cannot be obtained
+     */
+    private BinlogOffset currentServerOffset(MySqlSourceConfig sourceConfig) {
+        try (Connection conn = DriverManager.getConnection(
+                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                Statement st = conn.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SHOW MASTER STATUS")) {
+                if (rs.next()) {
+                    BinlogOffset offset = new BinlogOffset(rs.getString("File"), rs.getLong("Position"));
+                    return offset;
+                }
+            }
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "Failed to read the current binlog offset: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * Pauses delivery (no data is lost, it is just not sent downstream).
+     */
+    public void pause() {
+        CapturePublisher p = this.publisher;
+        if (p != null) {
+            p.pause();
+        }
+    }
+
+    /**
+     * Resumes delivery.
+     */
+    public void resume() {
+        CapturePublisher p = this.publisher;
+        if (p != null) {
+            p.resume();
+        }
+    }
+
+    /**
+     * Invalidates the whole table schema cache, so that the next table read reloads the schema
+     * from the JDBC metadata.
+     */
+    public void reloadSchema() {
+        MySqlBinlogSource s = this.source;
+        if (s != null) {
+            s.invalidateSchema();
+        }
+    }
+
+    /**
+     * Looks up the table schema.
+     *
+     * @param db    database name
+     * @param table table name
+     * @return the table schema, or {@code null} when the table does not exist
+     * @throws SQLException if the metadata query fails
+     */
+    public TableSchema schema(String db, String table) throws SQLException {
+        TableSchemaCache cache = this.schemaCache;
+        if (cache == null) {
+            return null;
+        }
+        return cache.get(db, table);
+    }
+
+    /**
+     * Running status.
+     *
+     * @return a status snapshot
+     */
+    public Map<String, Object> status() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        MySqlBinlogSource s = this.source;
+        CapturePublisher p = this.publisher;
+
+        out.put("running", s != null && s.isRunning());
+        out.put("connected", s != null && s.isConnected());
+        out.put("paused", p != null && p.isPaused());
+        out.put("startOffset", startOffsetDesc);
+
+        Map<String, Object> binlog = new LinkedHashMap<>();
+        if (s != null) {
+            binlog.put("file", s.router().binlogFile());
+            binlog.put("position", s.router().lastPosition());
+            binlog.put("gtid", s.router().currentGtid());
+            binlog.put("eventTs", s.router().lastEventTs());
+            binlog.put("records", s.router().recordCount());
+        }
+        out.put("binlog", binlog);
+
+        Map<String, Object> schema = new LinkedHashMap<>();
+        if (s != null) {
+            schema.put("mismatch", s.router().schemaMismatch());
+            schema.put("skipped", s.router().skippedRows());
+        }
+        TableSchemaCache cache = this.schemaCache;
+        schema.put("cached", cache == null ? 0 : cache.size());
+        out.put("schema", schema);
+
+        Map<String, Object> mq = new LinkedHashMap<>();
+        mq.put("type", config.mq.type);
+        mq.put("env", config.mq.env);
+        out.put("mq", mq);
+
+        Map<String, Object> queue = new LinkedHashMap<>();
+        BlockingQueue<RecordBatch> q = this.queue;
+        queue.put("size", q == null ? 0 : q.size());
+        queue.put("capacity", config.queueSize);
+        queue.put("batches", batches.get());
+        queue.put("records", enqueued.get());
+        out.put("queue", queue);
+
+        if (p != null) {
+            out.put("published", p.publishedCount());
+            out.put("publishFailures", p.failureCount());
+        }
+        BinlogOffset offset = this.lastOffset;
+        if (offset != null) {
+            out.put("lastOffset", offset.toString());
+        }
+        out.put("ha", haStatus());
+        out.put("spi", spiStatus());
+        return out;
+    }
+
+    /**
+     * The implementations of the extension points that are on the classpath.
+     *
+     * @return the types
+     */
+    private Map<String, Object> spiStatus() {
+        Map<String, Object> spi = new LinkedHashMap<>();
+        spi.put("offsetStores", OffsetStoreFactory.types());
+        spi.put("leaderElectors", LeaderElectorFactory.types());
+        spi.put("messageQueues", MqFactory.types());
+        return spi;
+    }
+
+    /**
+     * The HA state of this process.
+     *
+     * @return the state
+     */
+    private Map<String, Object> haStatus() {
+        Map<String, Object> ha = new LinkedHashMap<>();
+        boolean enabled = config.ha.haEnabled();
+        ha.put("enabled", enabled);
+        // without the election there is no role: the process is the only one that captures
+        ha.put("role", !enabled ? "standalone" : (this.leader ? "leader" : "standby"));
+        ha.put("sourceId", sourceId);
+        ha.put("lockName", this.lockName);
+        ha.put("elector", enabled ? config.ha.effectiveElector() : "none");
+        // true when the mode was derived from the configured election instead of being forced
+        ha.put("auto", config.ha.enabled == null);
+        OffsetStore store = this.offsetStore;
+        ha.put("offsetStore", store == null ? "none" : store.type());
+        ha.put("epoch", store == null ? 0L : store.epoch());
+        return ha;
+    }
+
+    /**
+     * @return the configuration
+     */
+    public CaptureConfig config() {
+        return config;
+    }
+
+    private void clearQueue() {
+        BlockingQueue<RecordBatch> q = this.queue;
+        if (q != null) {
+            q.clear();
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+#
+# The launcher of the capture.
+#
+# The capture itself is the fat jar (cdc-capture.jar). The backends of the HA mode are separate
+# jars (cdc-ha-jdbc, cdc-ha-zookeeper, ...), and so are the implementations of the message queue
+# (cdc-mq-kafka, cdc-mq-redis, cdc-mq-rocketmq, ...): they are add-ons, dropped into the lib/
+# directory next to the jar to enable them. The launcher puts that directory on the classpath.
+#
+#   ./bin/cdc-capture --cdc.capture.mysql.host=10.0.0.9
+#
+# The environment:
+#   CDC_JAR    the fat jar of the capture (default: the target/ directory next to the script)
+#   CDC_LIB    the directory of the add-ons (default: the lib/ directory of the application, the
+#              one next to the bin/ directory)
+#   JAVA_OPTS  the options of the JVM
+#   TZ         the time zone of the process (-Duser.timezone)
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+JAR=${CDC_JAR:-}
+if [ -z "$JAR" ]; then
+  if [ -f "$HERE/../target/cdc-capture.jar" ]; then
+    JAR="$HERE/../target/cdc-capture.jar"
+  elif [ -f "$HERE/../cdc-capture.jar" ]; then
+    JAR="$HERE/../cdc-capture.jar"
+  fi
+fi
+if [ ! -f "$JAR" ]; then
+  echo "the capture jar is missing, build it with './mvnw package'" >&2
+  exit 1
+fi
+
+LIB=${CDC_LIB:-}
+if [ -z "$LIB" ]; then
+  # The lib/ directory of the application: it is next to the bin/ directory, not next to the jar
+  # (the jar is the one of the build, and that directory is emptied by 'mvn clean').
+  LIB="$HERE/../lib"
+fi
+
+# The wildcard is expanded by the JVM, not by the shell: the quotes keep the shell from globbing
+# it, the JVM puts every jar of the directory on the classpath.
+exec java ${JAVA_OPTS:-} ${TZ:+-Duser.timezone=$TZ} \
+  -cp "$JAR:$LIB/*" com.dyrnq.cdc.capture.CaptureApp "$@"
