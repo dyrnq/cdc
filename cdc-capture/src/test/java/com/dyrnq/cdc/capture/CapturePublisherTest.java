@@ -1,8 +1,12 @@
 package com.dyrnq.cdc.capture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -51,11 +55,22 @@ class CapturePublisherTest {
     }
 
     private static RecordBatch batch() {
+        return batch(200L, "A001");
+    }
+
+    /**
+     * A batch that resumes at the given position.
+     *
+     * @param position the position of the resume offset
+     * @param orderNo  the value of the order_no column (it tells the batches apart)
+     * @return the batch
+     */
+    private static RecordBatch batch(long position, String orderNo) {
         CdcRecord record = new CdcRecord("demo", "t_order", OpType.INSERT);
         record.getRow().put("id", 1L);
-        record.getRow().put("order_no", "A001");
+        record.getRow().put("order_no", orderNo);
         record.setOffset(new BinlogOffset("mysql-bin.000001", 100L));
-        return new RecordBatch(List.of(record), new BinlogOffset("mysql-bin.000001", 200L));
+        return new RecordBatch(List.of(record), new BinlogOffset("mysql-bin.000001", position));
     }
 
     @Test
@@ -134,6 +149,69 @@ class CapturePublisherTest {
         }
     }
 
+    @Test
+    @DisplayName("the drain stops at the first failure: the offset of the next batch is not saved")
+    void theDrainStopsAtTheFirstFailure() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        ContentFailingProducer producer = new ContentFailingProducer("A001");
+        FakeOffsetStore store = new FakeOffsetStore();
+
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        // the publisher does not consume the queue: the batches wait for the drain of the
+        // shutdown
+        publisher.pause();
+        publisher.start();
+        try {
+            queue.put(batch(100L, "A001"));
+            queue.put(batch(200L, "A002"));
+
+            // the shutdown drains the queue: the delivery of the first batch fails
+            publisher.stop(2_000L, true);
+
+            assertEquals(1, producer.flushes.get(), "the drain did not try to deliver the first batch");
+            assertTrue(
+                    producer.sentValues.stream().noneMatch(v -> v.contains("A002")),
+                    "a batch was delivered although the batch before it had failed");
+            assertEquals(0, store.saveAttempts.get(), "the offset moved past the batch that failed");
+            assertNull(store.saved, "the offset of a batch that was not delivered was stored");
+        } finally {
+            publisher.stop(2_000L, true);
+        }
+    }
+
+    @Test
+    @DisplayName("the shutdown that interrupts the retries does not deliver the queued batches")
+    void theShutdownThatInterruptsTheRetriesDoesNotDeliverTheQueuedBatches() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        ContentFailingProducer producer = new ContentFailingProducer("A001");
+        FakeOffsetStore store = new FakeOffsetStore();
+
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            // the first batch is delivered and fails: the publisher retries it
+            queue.put(batch(100L, "A001"));
+            assertTrue(await(() -> producer.flushes.get() >= 1), "the publisher did not try to deliver the batch");
+
+            // a second batch waits in the queue
+            queue.put(batch(200L, "A002"));
+
+            // the shutdown interrupts the retries of the first batch
+            publisher.stop(2_000L, true);
+            assertTrue(await(() -> publisherThread() == null), "the publisher did not stop");
+
+            // the first batch was not delivered: the offset must not move past it, so the second
+            // batch must not be delivered either (it is replayed by the next leader)
+            assertTrue(
+                    producer.sentValues.stream().noneMatch(v -> v.contains("A002")),
+                    "a batch was delivered although the batch before it had not been delivered");
+            assertEquals(0, store.saveAttempts.get(), "the offset moved past the batch that was not delivered");
+            assertNull(store.saved, "the offset of a batch that was not delivered was stored");
+        } finally {
+            publisher.stop(2_000L, true);
+        }
+    }
+
     /**
      * The thread of the publisher.
      *
@@ -199,6 +277,47 @@ class CapturePublisherTest {
 
         @Override
         public void flush() {}
+
+        @Override
+        public void close() {}
+    }
+
+    /**
+     * A producer whose delivery fails for the records of one batch (the order_no of the record).
+     *
+     * <p>The failure is decided by the content of the message, so the test does not depend on the
+     * number of retries: the batch that fails always fails, the other one always succeeds.
+     */
+    private static class ContentFailingProducer implements MqProducer {
+
+        private final String failingOrderNo;
+
+        private final AtomicInteger sends = new AtomicInteger();
+
+        private final AtomicInteger flushes = new AtomicInteger();
+
+        private final List<String> sentValues = Collections.synchronizedList(new ArrayList<>());
+
+        private volatile String lastValue = "";
+
+        ContentFailingProducer(String failingOrderNo) {
+            this.failingOrderNo = failingOrderNo;
+        }
+
+        @Override
+        public void send(MqMessage message) {
+            sends.incrementAndGet();
+            lastValue = new String(message.getValue(), StandardCharsets.UTF_8);
+            sentValues.add(lastValue);
+        }
+
+        @Override
+        public void flush() {
+            flushes.incrementAndGet();
+            if (lastValue.contains(failingOrderNo)) {
+                throw new IllegalStateException("simulated failure of the batch " + failingOrderNo);
+            }
+        }
 
         @Override
         public void close() {}

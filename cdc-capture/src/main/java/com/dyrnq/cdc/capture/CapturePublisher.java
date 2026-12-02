@@ -26,6 +26,11 @@ import com.dyrnq.cdc.spi.offset.OffsetStore;
  * send + flush first, then save the offset. The other way round (saving the offset before sending
  * the messages) would lose this batch for good on a crash.
  *
+ * <p><b>The offset never moves past a batch that was not delivered</b>: when a batch is given up
+ * (a failed delivery during the shutdown) the drain stops there and the batches that are still
+ * queued are not delivered either. They are replayed by the next leader from the offset that is
+ * stored, so nothing is lost.
+ *
  * <p><b>Fencing</b>: in HA mode the shared offset storage rejects the write of a leader that has
  * been replaced ({@link OffsetFencedException}). The publisher then stops immediately — it is no
  * longer the owner of the stream, delivering more messages would duplicate the data of the new
@@ -76,6 +81,16 @@ public class CapturePublisher implements Runnable {
      * Whether the leadership has been lost (the offset write was fenced).
      */
     private volatile boolean fenced;
+
+    /**
+     * Whether a batch was given up without being delivered.
+     *
+     * <p>A batch that was polled from the queue and not delivered must not be followed by the
+     * delivery of a later batch: the offset of the later batch would be persisted and the
+     * undelivered batch could never be replayed. The drain is skipped when this is set — the
+     * batches that are still queued are replayed by the next leader from the stored offset.
+     */
+    private volatile boolean undelivered;
 
     private final AtomicLong published = new AtomicLong();
 
@@ -197,8 +212,13 @@ public class CapturePublisher implements Runnable {
             publishWithRetry(batch);
         }
         // Send the batches left in the queue before exiting (a shutdown never loses data)
-        if (drainOnStop && !fenced) {
+        if (drainOnStop && !fenced && !undelivered) {
             drain();
+        } else if (undelivered) {
+            // A batch was given up before it was delivered: the offset stays behind it, so the
+            // batches that are still queued are replayed by the next leader.
+            LOG.warning("the batches that are still queued are not delivered: a batch was given up"
+                    + " before it was delivered (they are replayed after a restart)");
         }
     }
 
@@ -228,6 +248,8 @@ public class CapturePublisher implements Runnable {
                 return;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                // The batch was not delivered: the offset must not move past it
+                this.undelivered = true;
                 return;
             } catch (OffsetFencedException e) {
                 // The leadership has been taken over: this process must not deliver anything
@@ -261,7 +283,10 @@ public class CapturePublisher implements Runnable {
             }
         }
         // The process exited before this batch could be sent: the offset was not advanced, so after
-        // a restart it is replayed from the previous offset and no data is lost
+        // a restart it is replayed from the previous offset and no data is lost. The batches that
+        // are still queued must not be delivered either: their offset is behind this one, and
+        // saving it would skip this batch for good.
+        this.undelivered = true;
         LOG.warning("Process exited with " + batch.size()
                 + " records not delivered (they will be replayed after a restart)");
     }
@@ -292,6 +317,10 @@ public class CapturePublisher implements Runnable {
                 }
                 producer.flush();
                 published.addAndGet(batch.size());
+                if (batch.resumeOffset() != null) {
+                    this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
+                            + batch.resumeOffset().getPosition();
+                }
                 if (offsetStore != null) {
                     offsetStore.save(batch.resumeOffset());
                 }
@@ -300,10 +329,18 @@ public class CapturePublisher implements Runnable {
                 LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
                 return;
             } catch (Exception e) {
+                // The drain stops here: this batch was not delivered, so the offset must not move
+                // past it. Delivering the batches that are still queued would save their offset
+                // and this batch could never be replayed — the data would be lost for good.
+                this.undelivered = true;
+                failures.incrementAndGet();
                 LOG.log(
                         Level.WARNING,
-                        "Failed to deliver while draining the queue during shutdown: " + e.getMessage(),
+                        "Failed to deliver while draining the queue during shutdown: " + e.getMessage()
+                                + " (the drain stops here: the offset stays behind this batch, it is replayed"
+                                + " after a restart)",
                         e);
+                return;
             }
         }
     }
