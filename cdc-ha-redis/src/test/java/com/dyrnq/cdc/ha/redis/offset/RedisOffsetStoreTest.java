@@ -1,0 +1,223 @@
+package com.dyrnq.cdc.ha.redis.offset;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.ha.redis.RedisClients;
+import com.dyrnq.cdc.ha.redis.RedisOptions;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.JedisPoolConfig;
+
+/**
+ * Tests of {@link RedisOffsetStore}, the shared offset storage of Redis.
+ *
+ * <p>They need a real Redis; when the local one is unavailable the tests are skipped.
+ */
+class RedisOffsetStoreTest {
+
+    private static final String HOST = "127.0.0.1";
+
+    private static final int PORT = 6379;
+
+    private static final String SOURCE_ID = "ha-test:3306";
+
+    /**
+     * A prefix of its own, so that the test does not touch the offset of a running capture.
+     */
+    private static String prefix;
+
+    private static boolean available;
+
+    @BeforeAll
+    static void setUp() {
+        available = reachable();
+        prefix = "cdc-test:" + UUID.randomUUID().toString().substring(0, 8) + ":";
+    }
+
+    @BeforeEach
+    void removeTheOffset() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.del(prefix + "cdc:offset:" + SOURCE_ID);
+        }
+    }
+
+    @AfterAll
+    static void tearDown() {
+        if (!available) {
+            return;
+        }
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.del(prefix + "cdc:offset:" + SOURCE_ID);
+        }
+    }
+
+    private static RedisOffsetStore store() {
+        RedisOptions options = RedisOptions.from(
+                SpiOptions.of(Map.of("host", HOST, "port", String.valueOf(PORT), "key-prefix", prefix)));
+        return new RedisOffsetStore(
+                RedisClients.createPool(options), options.key("cdc:offset:" + SOURCE_ID), SOURCE_ID);
+    }
+
+    @Test
+    @DisplayName("there is no offset before anything has been saved")
+    void loadWithoutHash() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            assertNull(store.load());
+        }
+    }
+
+    @Test
+    @DisplayName("the offset survives a round trip")
+    void saveAndLoad() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            store.beginTerm();
+            store.save(new BinlogOffset("mysql-bin.000007", 45678L, "uuid:1-10", 1700000000000L));
+
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded);
+            assertEquals("mysql-bin.000007", loaded.getFile());
+            assertEquals(45678L, loaded.getPosition());
+            assertEquals("uuid:1-10", loaded.getGtid());
+            assertEquals(1700000000000L, loaded.getEventTs());
+        }
+    }
+
+    @Test
+    @DisplayName("every term gets its own epoch")
+    void beginTermBumpsTheEpoch() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            assertEquals(1L, store.beginTerm());
+            assertEquals(2L, store.beginTerm());
+            assertEquals(3L, store.beginTerm());
+            assertEquals(3L, store.epoch());
+        }
+    }
+
+    @Test
+    @DisplayName("the offset survives the start of a new term")
+    void beginTermKeepsTheOffset() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            store.beginTerm();
+            store.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // the new leader takes the term: the position of the previous one has to survive it,
+            // otherwise the new leader would start from the current position of the server
+            assertEquals(2L, store.beginTerm());
+
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded, "the offset was cleared by the new term");
+            assertEquals("mysql-bin.000007", loaded.getFile());
+            assertEquals(45678L, loaded.getPosition());
+        }
+    }
+
+    @Test
+    @DisplayName("a leader that has been replaced cannot overwrite the offset")
+    void staleEpochIsFenced() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore old = store();
+                RedisOffsetStore current = store()) {
+            old.beginTerm();
+            // the other leader takes over: the epoch moves on
+            assertEquals(2L, current.beginTerm());
+
+            OffsetFencedException e = assertThrows(
+                    OffsetFencedException.class, () -> old.save(new BinlogOffset("mysql-bin.000009", 999L)));
+            assertTrue(e.getMessage().contains("taken over"));
+
+            // the current leader still writes
+            current.save(new BinlogOffset("mysql-bin.000009", 999L));
+            BinlogOffset loaded = current.load();
+            assertNotNull(loaded);
+            assertEquals(999L, loaded.getPosition());
+        }
+    }
+
+    @Test
+    @DisplayName("saving before the term has started is a programming error")
+    void saveWithoutTerm() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            assertThrows(IllegalStateException.class, () -> store.save(new BinlogOffset("mysql-bin.000001", 100L)));
+        }
+    }
+
+    @Test
+    @DisplayName("the storage is shared between the replicas")
+    void isShared() {
+        try (RedisOffsetStore store = store()) {
+            assertTrue(store.shared());
+            assertEquals("redis", store.type());
+        }
+    }
+
+    @Test
+    @DisplayName("a storage that cannot be read fails loudly instead of pretending there is no offset")
+    void loadFailsLoudly() {
+        RedisOptions unreachable =
+                RedisOptions.from(SpiOptions.of(Map.of("host", "127.0.0.1", "port", "1", "timeout-ms", "500")));
+        try (RedisOffsetStore store =
+                new RedisOffsetStore(RedisClients.createPool(unreachable), "cdc:offset:unreachable", "unreachable")) {
+            assertThrows(IllegalStateException.class, store::load);
+        }
+    }
+
+    @Test
+    @DisplayName("the offset is not written when it is not usable")
+    void anUnusableOffsetIsIgnored() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            store.beginTerm();
+            store.save(null);
+            store.save(new BinlogOffset("", 0L));
+            assertNull(store.load());
+        }
+    }
+
+    private static JedisPool pool() {
+        JedisPoolConfig config = new JedisPoolConfig();
+        config.setMaxTotal(4);
+        return new JedisPool(config, HOST, PORT);
+    }
+
+    private static boolean reachable() {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(HOST, PORT), 500);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+}

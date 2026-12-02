@@ -1,0 +1,109 @@
+package com.dyrnq.cdc.ha.jdbc.dialect;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+
+/**
+ * The dialect of a JDBC database: everything the shared offset storage and the leader election need
+ * that is <b>not</b> standard SQL.
+ *
+ * <p>Most of the SQL of the two implementations is portable ({@code SELECT ... WHERE source_id = ?},
+ * {@code UPDATE ... WHERE source_id = ? AND epoch = ?}). What is not portable is:
+ *
+ * <ul>
+ *     <li>the DDL — MySQL has {@code CREATE DATABASE} and {@code ENGINE=InnoDB}, PostgreSQL has
+ *         {@code CREATE SCHEMA} and no engine;
+ *     <li>the "insert the row when it does not exist yet" — MySQL has {@code INSERT IGNORE},
+ *         PostgreSQL has {@code ON CONFLICT DO NOTHING};
+ *     <li>the <b>advisory lock</b> — the mechanism of the leader election. MySQL has
+ *         {@code GET_LOCK}, PostgreSQL has {@code pg_try_advisory_lock}. Both are scoped to the
+ *         session (the lock dies with the connection), which is exactly the lease semantics a
+ *         failover needs.
+ * </ul>
+ *
+ * <p>The dialect is not chosen in the configuration: it is detected from the database itself (see
+ * {@link JdbcDialects}), so the same configuration works with every database and a new one only
+ * needs a new dialect.
+ */
+public interface JdbcDialect {
+
+    /**
+     * @return the name of the database, e.g. {@code mysql}
+     */
+    String name();
+
+    /**
+     * Quotes an identifier (a schema or a table name).
+     *
+     * @param identifier the identifier; it has been validated before it gets here
+     * @return the quoted identifier
+     */
+    String quote(String identifier);
+
+    /**
+     * Builds the fully qualified name of the offset table.
+     *
+     * @param schema the schema, may be empty (the table is then in the default schema of the
+     *                connection)
+     * @param table  the name of the table
+     * @return the qualified name, quoted
+     */
+    String qualifiedName(String schema, String table);
+
+    /**
+     * The statement that creates the schema when it does not exist yet.
+     *
+     * @param schema the name of the schema
+     * @return the statement
+     */
+    String createSchemaSql(String schema);
+
+    /**
+     * The statement that creates the offset table when it does not exist yet.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @return the statement
+     */
+    String createTableSql(String qualifiedTable);
+
+    /**
+     * The statement that inserts the empty row of a source when it does not exist yet.
+     *
+     * <p>The single parameter of the statement is the identity of the source; the other columns
+     * are their defaults.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @return the statement
+     */
+    String insertIfAbsentSql(String qualifiedTable);
+
+    /**
+     * Tries to take the lock, without waiting.
+     *
+     * @param connection the connection the lock is taken on; it has to stay open for the whole
+     *                   leadership term
+     * @param lockName   the name of the lock
+     * @return {@code true} when this session holds the lock now
+     * @throws SQLException when the database cannot be reached
+     */
+    boolean tryAcquire(Connection connection, String lockName) throws SQLException;
+
+    /**
+     * Checks that the lock is still held by <b>this</b> session.
+     *
+     * @param connection the connection the lock was taken on
+     * @param lockName   the name of the lock
+     * @return {@code true} when this session still holds the lock
+     * @throws SQLException when the database cannot be reached
+     */
+    boolean verify(Connection connection, String lockName) throws SQLException;
+
+    /**
+     * Gives the lock back, so that a standby can take it over immediately.
+     *
+     * @param connection the connection the lock was taken on
+     * @param lockName   the name of the lock
+     * @throws SQLException when the database cannot be reached
+     */
+    void releaseLock(Connection connection, String lockName) throws SQLException;
+}

@@ -1,0 +1,207 @@
+package com.dyrnq.cdc.ha.zookeeper.offset;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import org.apache.curator.framework.CuratorFramework;
+import org.apache.zookeeper.data.ACL;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
+import com.dyrnq.cdc.ha.zookeeper.ZkClients;
+import com.dyrnq.cdc.ha.zookeeper.ZkOptions;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+
+/**
+ * Tests of {@link ZkOffsetStore}, the shared offset storage of ZooKeeper.
+ *
+ * <p>They need a real ZooKeeper; when the local one is unavailable the tests are skipped.
+ */
+class ZkOffsetStoreTest {
+
+    private static final String CONNECT = "127.0.0.1:2181";
+
+    private static final String SOURCE_ID = "ha-test:3306";
+
+    /**
+     * A path of its own, so that the test does not touch the offset of a running capture.
+     */
+    private static final String TEST_PATH = "/cdc-test/offset/ha-test:3306/offset";
+
+    private static CuratorFramework admin;
+
+    @BeforeAll
+    static void setUp() {
+        try {
+            admin = ZkClients.create(ZkOptions.from(SpiOptions.of(Map.of("connect", CONNECT))));
+            if (!admin.blockUntilConnected(5, TimeUnit.SECONDS)) {
+                admin = null;
+            }
+        } catch (Exception e) {
+            admin = null;
+        }
+    }
+
+    @BeforeEach
+    void removeTheNode() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+        try {
+            admin.delete().deletingChildrenIfNeeded().forPath(TEST_PATH);
+        } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
+            // there was nothing to remove
+        }
+    }
+
+    @AfterAll
+    static void tearDown() {
+        if (admin != null) {
+            try {
+                admin.delete().deletingChildrenIfNeeded().forPath("/cdc-test");
+            } catch (Exception ignored) {
+                // test environment cleanup, a failure does not matter
+            }
+            admin.close();
+        }
+    }
+
+    private static ZkOffsetStore store() {
+        ZkOptions options = ZkOptions.from(SpiOptions.of(Map.of("connect", CONNECT)));
+        List<ACL> acl = ZkAcls.of(options);
+        return new ZkOffsetStore(ZkClients.create(options, acl), TEST_PATH, SOURCE_ID, acl);
+    }
+
+    @Test
+    @DisplayName("there is no offset before anything has been saved")
+    void loadWithoutNode() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            assertNull(store.load());
+        }
+    }
+
+    @Test
+    @DisplayName("the offset survives a round trip")
+    void saveAndLoad() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            store.beginTerm();
+            BinlogOffset offset = new BinlogOffset("mysql-bin.000007", 45678L, "uuid:1-10", 1700000000000L);
+            store.save(offset);
+
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded);
+            assertEquals("mysql-bin.000007", loaded.getFile());
+            assertEquals(45678L, loaded.getPosition());
+            assertEquals("uuid:1-10", loaded.getGtid());
+            assertEquals(1700000000000L, loaded.getEventTs());
+        }
+    }
+
+    @Test
+    @DisplayName("every term gets its own epoch")
+    void beginTermBumpsTheEpoch() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            assertEquals(1L, store.beginTerm());
+            assertEquals(2L, store.beginTerm());
+            assertEquals(3L, store.beginTerm());
+            assertEquals(3L, store.epoch());
+        }
+    }
+
+    @Test
+    @DisplayName("the offset survives the start of a new term")
+    void beginTermKeepsTheOffset() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            store.beginTerm();
+            store.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // the new leader takes the term: the position of the previous one has to survive it,
+            // otherwise the new leader would start from the current position of the server
+            assertEquals(2L, store.beginTerm());
+
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded, "the offset was cleared by the new term");
+            assertEquals("mysql-bin.000007", loaded.getFile());
+            assertEquals(45678L, loaded.getPosition());
+        }
+    }
+
+    @Test
+    @DisplayName("a leader that has been replaced cannot overwrite the offset")
+    void staleEpochIsFenced() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore old = store();
+                ZkOffsetStore current = store()) {
+            old.beginTerm();
+            // the other leader takes over: the epoch moves on
+            long newEpoch = current.beginTerm();
+            assertEquals(2L, newEpoch);
+
+            OffsetFencedException e = assertThrows(
+                    OffsetFencedException.class, () -> old.save(new BinlogOffset("mysql-bin.000009", 999L)));
+            assertTrue(e.getMessage().contains("taken over"));
+
+            // the current leader still writes
+            current.save(new BinlogOffset("mysql-bin.000009", 999L));
+            BinlogOffset loaded = current.load();
+            assertNotNull(loaded);
+            assertEquals(999L, loaded.getPosition());
+        }
+    }
+
+    @Test
+    @DisplayName("saving before the term has started is a programming error")
+    void saveWithoutTerm() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            assertThrows(IllegalStateException.class, () -> store.save(new BinlogOffset("mysql-bin.000001", 100L)));
+        }
+    }
+
+    @Test
+    @DisplayName("the storage is shared between the replicas")
+    void isShared() {
+        try (ZkOffsetStore store = store()) {
+            assertTrue(store.shared());
+            assertEquals("zookeeper", store.type());
+        }
+    }
+
+    @Test
+    @DisplayName("a storage that cannot be read fails loudly instead of pretending there is no offset")
+    void loadFailsLoudly() {
+        ZkOptions unreachable = ZkOptions.from(SpiOptions.of(Map.of(
+                "connect",
+                "127.0.0.1:1",
+                "connection-timeout-ms",
+                "500",
+                "retry-base-ms",
+                "100",
+                "retry-max-attempts",
+                "1")));
+        List<ACL> acl = ZkAcls.of(unreachable);
+        try (ZkOffsetStore store = new ZkOffsetStore(ZkClients.create(unreachable, acl), TEST_PATH, SOURCE_ID, acl)) {
+            assertThrows(IllegalStateException.class, store::load);
+        }
+    }
+}
