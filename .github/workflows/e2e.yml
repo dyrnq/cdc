@@ -78,6 +78,7 @@ jobs:
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the chaos test
+        id: chaos
         env:
           E2E_DURATION_SECONDS: ${{ inputs.duration || '600' }}
         run: ./scripts/e2e-chaos.sh
@@ -87,10 +88,30 @@ jobs:
           if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f /tmp/cdc-e2e-chaos/report.md ]; then
             cat /tmp/cdc-e2e-chaos/report.md >> "$GITHUB_STEP_SUMMARY"
           fi
+          # The reason of a failure is an annotation of the job: it can be read without the
+          # rights of the administration (the log of the job needs them).
+          if [ "${{ steps.chaos.outcome }}" = "failure" ]; then
+            reason=$(sed -n '/### The problems/,$p' /tmp/cdc-e2e-chaos/report.md 2>/dev/null | tr '\n' ' ')
+            [ -n "$reason" ] || reason=$(tail -n 20 /tmp/cdc-e2e-chaos/*.log 2>/dev/null | tr '\n' ' ')
+            echo "::error title=the chaos end-to-end test failed::$reason"
+          fi
           for f in /tmp/cdc-e2e-chaos/*.log; do
             echo "=== $f ==="
             tail -n 60 "$f"
           done
+      - name: the artifact of the run
+        # The summary of the job goes away with the run: the report and the logs are kept, so
+        # that a run can be looked at later
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-e2e
+          path: |
+            /tmp/cdc-e2e-chaos/report.md
+            /tmp/cdc-e2e-chaos/stats.env
+            /tmp/cdc-e2e-chaos/*.log
+          if-no-files-found: warn
+          retention-days: 14
 
   ha-backends:
     name: the HA backends
@@ -243,6 +264,7 @@ jobs:
         # the capture reads the binlog of MySQL and writes the messages to the Redis, the two
         # sinks read the stream with their own consumer group and land the messages: the rows of
         # the source are compared with the rows of the MySQL and the PostgreSQL destinations
+        id: sink
         run: ./scripts/sink-e2e.sh
       - name: the report and the logs
         # the script appends the report to the summary of the job itself; it is appended here
@@ -252,6 +274,13 @@ jobs:
           if [ -f /tmp/cdc-sink-e2e/report.md ] \
              && ! grep -q "The end-to-end test of the landings" "$GITHUB_STEP_SUMMARY"; then
             cat /tmp/cdc-sink-e2e/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The reason of a failure is an annotation of the job: it can be read without the
+          # rights of the administration (the log of the job needs them).
+          if [ "${{ steps.sink.outcome }}" = "failure" ]; then
+            reason=$(sed -n '/### The problems/,$p' /tmp/cdc-sink-e2e/report.md 2>/dev/null | tr '\n' ' ')
+            [ -n "$reason" ] || reason=$(tail -n 20 /tmp/cdc-sink-e2e/*.log 2>/dev/null | tr '\n' ' ')
+            echo "::error title=the end-to-end test of the landings failed::$reason"
           fi
           for f in /tmp/cdc-sink-e2e/*.log; do
             echo "=== $f ==="
