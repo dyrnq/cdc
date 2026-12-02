@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+#
+# The helpers of the end-to-end matrix.
+#
+# The three axes of the product (the message queue, the HA mode and the landing of the sink) are
+# crossed with each other: every combination of them is a cell of the matrix, and every cell is
+# verified the same way. This file holds what every cell needs: the output, the JSON of the
+# control plane, the clients of the databases and the fixture of the source.
+#
+# The file is sourced, it is not a program: it defines the functions and reads the environment.
+#
+# The environment (the driver sets it):
+#   MYSQL_HOST, MYSQL_PORT, MYSQL_ROOT_USER, MYSQL_ROOT_PASSWORD   the source MySQL
+#   PG_HOST, PG_PORT, PG_USER, PG_PASSWORD, PG_DATABASE            the destination PostgreSQL
+#   PG_CONTAINER                     the container of the PostgreSQL (when psql is not installed)
+#   CDC_USER, CDC_PASSWORD           the account of the capture
+#   CELL_DIR                         the directory of the cell (the logs, the checks, the snapshots)
+#   CHECKS                           the file of the checks of the cell
+
+# The columns of the table of the test: the key of the row first, then the compared columns.
+# The TSV of the source and of the destination have this shape:
+#   id <TAB> id <TAB> order_no <TAB> amount <TAB> qty <TAB> note
+# The first column is the key of the message (the primary key of the row), the second one is the
+# column "id" itself: the report of the chaos test uses the same shape.
+MATRIX_COLUMNS="id,order_no,amount,qty,note"
+
+# ---------------------------------------------------------------------------
+# the output
+# ---------------------------------------------------------------------------
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+
+# The result of a check of the cell: it goes into the file of the checks, the report of the cell
+# and the report of the matrix read it.
+record() {
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "$CHECKS" 2>/dev/null || true
+}
+
+# A check that passed and a check that failed. A failed check does not stop the cell: the rest of
+# the checks say more about the failure than the first one does.
+pass() { printf '\033[1;32m  PASS\033[0m %s\n' "$1"; record ok "$1" "${2:-}"; }
+fail() {
+  printf '\033[1;31m  FAIL\033[0m %s\n' "$1"
+  record failed "$1" "${2:-}"
+  CELL_FAILED=1
+  # the detail of the failure is the one the report of the matrix shows
+  CELL_DETAIL="${2:-$1}"
+}
+
+# ---------------------------------------------------------------------------
+# the control plane
+# ---------------------------------------------------------------------------
+
+# The value of a field of the JSON of an endpoint: json_get <url> <path>
+# (the path is dotted, e.g. counters.handled; an empty string when the endpoint is unreachable).
+json_get() {
+  { curl -s --max-time 3 "$1" 2>/dev/null || true; } | python3 -c '
+import json, sys
+path = sys.argv[1].split(".")
+try:
+    value = json.load(sys.stdin)
+except Exception:
+    print("")
+    sys.exit(0)
+for part in path:
+    if isinstance(value, dict):
+        value = value.get(part)
+    else:
+        value = None
+    if value is None:
+        break
+if isinstance(value, (dict, list)):
+    print(json.dumps(value))
+elif value is None:
+    print("")
+else:
+    print(value)
+' "$2" 2>/dev/null || true
+}
+
+# Whether a TCP port accepts a connection: port_open <host> <port>
+port_open() {
+  python3 - "$1" "$2" <<'PY'
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), 2).close()
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# Waits until a port accepts a connection: wait_for_port <host> <port> <timeout>
+wait_for_port() {
+  local deadline=$(( $(date +%s) + $3 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    port_open "$1" "$2" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until a port is free: wait_for_port_free <host> <port> <timeout>
+#
+# A process that is dying still holds its port for a moment, and a cell that starts while the
+# previous one is still shutting down cannot bind it.
+wait_for_port_free() {
+  local deadline=$(( $(date +%s) + $3 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    port_open "$1" "$2" || return 0
+    sleep 1
+  done
+  return 1
+}
+
+# The free ports of a cell: free_ports <number>
+#
+# The kernel gives the ports that nobody holds: a cell must not fight with another one (of the
+# run or of a run that is still shutting down) for a port. The sockets are held open until the
+# ports are all known, so that the kernel does not give the same one twice.
+free_ports() {
+  python3 - "$1" <<'PY'
+import socket, sys
+
+sockets = []
+ports = []
+for _ in range(int(sys.argv[1])):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("0.0.0.0", 0))
+    sockets.append(sock)
+    ports.append(sock.getsockname()[1])
+for sock in sockets:
+    sock.close()
+print(" ".join(str(port) for port in ports))
+PY
+}
+
+# ---------------------------------------------------------------------------
+# the clients of the databases
+# ---------------------------------------------------------------------------
+
+# The client of MySQL: the password is in the environment, so that the client does not warn about
+# it on the command line.
+mysql_root() {
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" "$@"
+}
+
+# The client of PostgreSQL: the binary of the host when it is installed, the one of the container
+# otherwise (the image of PostgreSQL always carries it).
+psql_root() {
+  if command -v psql >/dev/null 2>&1; then
+    PGPASSWORD="$PG_PASSWORD" psql -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" \
+      -U "$PG_USER" -d "$PG_DATABASE" "$@"
+  else
+    docker exec -i -e PGPASSWORD="$PG_PASSWORD" "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 \
+      -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" "$@"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# the fixture of the source
+# ---------------------------------------------------------------------------
+
+# Creates the database of the cell and the table of the test.
+#
+# The database is the one of the cell: the capture of a cell only includes the database of its
+# own cell, so the cells that run at the same time do not see the tables of each other.
+prepare_source() {
+  mysql_root <<SQL
+CREATE DATABASE IF NOT EXISTS $DB;
+DROP TABLE IF EXISTS $DB.$TABLE;
+CREATE TABLE $DB.$TABLE (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  order_no VARCHAR(64) NOT NULL,
+  amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000,
+  qty INT NOT NULL DEFAULT 0,
+  note VARCHAR(64) NULL,
+  PRIMARY KEY(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+SQL
+}
+
+# The account of the capture: it reads the binlog and it writes the shared offset of the HA mode.
+prepare_account() {
+  mysql_root <<SQL
+CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
+GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
+SQL
+  # the schema of the shared offset tables of the jdbc backend
+  mysql_root -e "CREATE DATABASE IF NOT EXISTS cdc;"
+  mysql_root -e "GRANT SELECT, INSERT, UPDATE ON cdc.* TO '$CDC_USER'@'%';" 2>/dev/null || true
+  mysql_root -e "FLUSH PRIVILEGES;"
+}
+
+# Creates the table of the shared offset of the jdbc backend of the HA mode.
+#
+# The capture does not create it (the option "auto-create" is off): the account of the capture
+# may not have the right to create a table, and the table of the cell belongs to the cell.
+prepare_offset_table() {
+  mysql_root <<SQL
+CREATE DATABASE IF NOT EXISTS cdc;
+DROP TABLE IF EXISTS cdc.$OFFSET_TABLE;
+CREATE TABLE cdc.$OFFSET_TABLE (
+  source_id       VARCHAR(191) NOT NULL,
+  binlog_file     VARCHAR(255) NOT NULL DEFAULT '',
+  binlog_position BIGINT       NOT NULL DEFAULT 0,
+  gtid            VARCHAR(4096) NOT NULL DEFAULT '',
+  event_ts        BIGINT       NOT NULL DEFAULT 0,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+SQL
+  mysql_root -e "GRANT SELECT, INSERT, UPDATE ON cdc.* TO '$CDC_USER'@'%';" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# the rows
+# ---------------------------------------------------------------------------
+
+# The rows of the table of the source, in the format of the report.
+source_rows() {
+  mysql_root -N -B "$DB" -e "
+    SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
+    FROM $TABLE ORDER BY id;"
+}

@@ -1,0 +1,967 @@
+#!/usr/bin/env bash
+#
+# The end-to-end matrix of the product.
+#
+# The product has three axes that can be combined:
+#
+#   the message queue   redis | kafka | rocketmq
+#   the HA mode         none | jdbc | zookeeper | redis
+#   the landing         log | jdbc | postgresql | es
+#
+# Every combination of them is a cell of the matrix, and every cell is verified the same way:
+# the rows of the source land in the destination (row by row, the values byte for byte), and the
+# HA mode hands the stream over to the other replica when the leader dies (the epoch moves on and
+# the new leader resumes from the shared offset).
+#
+#   MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # 8 cells, the key combinations
+#   MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # 16 cells, the pairwise array
+#   MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # 48 cells, the whole matrix
+#   MATRIX_CELLS=redis/jdbc/jdbc,redis/none/log ./scripts/matrix-e2e.sh   # these cells only
+#
+# The cells are isolated from each other: every cell has its own database of the source, its own
+# table of the shared offset, its own lock, its own keys of the Redis, its own path of ZooKeeper,
+# its own consumer group, its own destination and its own ports. The cells can therefore run at
+# the same time.
+#
+# A markdown report of the run (a table per landing, the queue on the rows and the HA mode on the
+# columns) is rendered at the end: $WORK/report.md. It is appended to the summary of the job when
+# the CI runs it (the variable GITHUB_STEP_SUMMARY).
+#
+# It needs: a running MySQL on 127.0.0.1:3306 (root/root), a Redis on 127.0.0.1:6379, the built
+# capture and sink jars, the built add-on jars (the implementations of the queue, the backends of
+# the HA mode and the landings), the mysql and the psql clients, curl and python3. The cells of
+# PostgreSQL need a PostgreSQL, the cells of ZooKeeper a ZooKeeper, the cells of Elasticsearch an
+# Elasticsearch (the script starts one with docker when there is none).
+#
+# The environment:
+#   MYSQL_HOST, MYSQL_PORT         the source MySQL (default 127.0.0.1:3306)
+#   MYSQL_ROOT_USER, MYSQL_ROOT_PASSWORD   the account of the source
+#   CDC_USER, CDC_PASSWORD         the account of the capture
+#   PG_HOST, PG_PORT               the destination PostgreSQL (default 127.0.0.1:5432)
+#   PG_USER, PG_PASSWORD, PG_DATABASE      the account of the destination
+#   PG_CONTAINER                   the container of the PostgreSQL, used when the psql client is
+#                                  not installed on the host
+#   REDIS_HOST, REDIS_PORT         the Redis of the queue (default 127.0.0.1:6379)
+#   MATRIX_ES_URL                  the cluster of Elasticsearch (default http://127.0.0.1:9200)
+#   MATRIX_TIER                    smoke | pr | full (default pr)
+#   MATRIX_CELLS                   the cells of the run, comma separated (overrides the tier)
+#   MATRIX_PARALLEL                the cells that run at the same time (default 1)
+#   MATRIX_WORK                    the directory of the run (default /tmp/cdc-matrix-e2e)
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/matrix-common.sh
+. "$ROOT/scripts/lib/matrix-common.sh"
+# shellcheck source=scripts/lib/matrix-mq.sh
+. "$ROOT/scripts/lib/matrix-mq.sh"
+# shellcheck source=scripts/lib/matrix-ha.sh
+. "$ROOT/scripts/lib/matrix-ha.sh"
+# shellcheck source=scripts/lib/matrix-sink.sh
+. "$ROOT/scripts/lib/matrix-sink.sh"
+
+CAPTURE_JAR="$ROOT/cdc-capture/target/cdc-capture.jar"
+SINK_JAR="$ROOT/cdc-sink/target/cdc-sink.jar"
+CAPTURE_LAUNCHER="$ROOT/cdc-capture/bin/cdc-capture"
+SINK_LAUNCHER="$ROOT/cdc-sink/bin/cdc-sink"
+REPORT="$ROOT/scripts/matrix-e2e-report.py"
+# the verifier of the log landing: it rebuilds the state that the sink landed out of its log
+LOG_REPORT="$ROOT/scripts/e2e-report.py"
+
+WORK=${MATRIX_WORK:-/tmp/cdc-matrix-e2e}
+CELLS_DIR="$WORK/cells"
+
+MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
+MYSQL_PORT=${MYSQL_PORT:-3306}
+MYSQL_ROOT_USER=${MYSQL_ROOT_USER:-root}
+MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-root}
+CDC_USER=${CDC_USER:-cdc}
+CDC_PASSWORD=${CDC_PASSWORD:-cdc123}
+
+PG_HOST=${PG_HOST:-127.0.0.1}
+PG_PORT=${PG_PORT:-5432}
+PG_USER=${PG_USER:-postgres}
+PG_PASSWORD=${PG_PASSWORD:-postgres}
+PG_DATABASE=${PG_DATABASE:-postgres}
+PG_CONTAINER=${PG_CONTAINER:-locks-postgres}
+
+REDIS_HOST=${REDIS_HOST:-127.0.0.1}
+REDIS_PORT=${REDIS_PORT:-6379}
+REDIS_USERNAME=${REDIS_USERNAME:-}
+REDIS_AUTH=${REDIS_AUTH:-}
+REDIS_DB=${REDIS_DB:-0}
+REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
+
+# the brokers of the queue
+# The port of the Kafka of the run: it is not the default one (9092), because that port is often
+# taken by something else on a development machine.
+KAFKA_PORT=${KAFKA_PORT:-19092}
+KAFKA_BROKERS=${KAFKA_BROKERS:-"127.0.0.1:$KAFKA_PORT"}
+NAMESRV=${NAMESRV:-127.0.0.1:9876}
+ZK_CONNECT=${ZK_CONNECT:-127.0.0.1:2181}
+# the cluster of the destination of the cells of Elasticsearch
+MATRIX_ES_URL=${MATRIX_ES_URL:-http://127.0.0.1:9200}
+
+# the tier of the run and the way the cells are run
+MATRIX_TIER=${MATRIX_TIER:-pr}
+MATRIX_PARALLEL=${MATRIX_PARALLEL:-1}
+MATRIX_CELLS=${MATRIX_CELLS:-}
+
+# the ports of the cells: every cell has its own, so that the cells can run at the same time
+MATRIX_CAPTURE_PORT_BASE=${MATRIX_CAPTURE_PORT_BASE:-8200}
+MATRIX_SINK_PORT_BASE=${MATRIX_SINK_PORT_BASE:-8400}
+MATRIX_SERVER_ID_BASE=${MATRIX_SERVER_ID_BASE:-20000}
+
+# the axes of the matrix
+MQ_AXIS=(redis kafka rocketmq)
+HA_AXIS=(none jdbc zookeeper redis)
+SINK_AXIS=(log jdbc postgresql es)
+
+# the brokers that the run started
+STARTED_KAFKA=0
+STARTED_ROCKETMQ=0
+STARTED_ES=0
+
+# ---------------------------------------------------------------------------
+# the cells of the tiers
+# ---------------------------------------------------------------------------
+
+# The cells of a tier: tier_cells <tier>
+#
+#   smoke  8 cells: every level of every axis is there, and the key combinations too (the HA
+#          mode with a real landing, the Kafka with a landing, the Elasticsearch)
+#   pr     16 cells: the pairwise array. Every pair of levels of two axes is in one cell: the
+#          queue of a cell is the one of the two other axes (mq = (ha + sink) mod 3), so that
+#          the 12 pairs of the queue and of the HA mode, the 12 pairs of the queue and of the
+#          landing and the 16 pairs of the HA mode and of the landing are all covered
+#   full   48 cells: the whole matrix
+tier_cells() {
+  case "$1" in
+    smoke)
+      cat <<'EOF'
+redis/none/log
+redis/jdbc/jdbc
+kafka/none/postgresql
+kafka/redis/es
+rocketmq/jdbc/log
+rocketmq/zookeeper/jdbc
+redis/zookeeper/es
+kafka/redis/jdbc
+EOF
+      ;;
+    pr)
+      local h s
+      for h in 0 1 2 3; do
+        for s in 0 1 2 3; do
+          printf '%s/%s/%s\n' "${MQ_AXIS[$(( (h + s) % 3 ))]}" "${HA_AXIS[$h]}" "${SINK_AXIS[$s]}"
+        done
+      done
+      ;;
+    full)
+      local mq ha sink
+      for mq in "${MQ_AXIS[@]}"; do
+        for ha in "${HA_AXIS[@]}"; do
+          for sink in "${SINK_AXIS[@]}"; do
+            printf '%s/%s/%s\n' "$mq" "$ha" "$sink"
+          done
+        done
+      done
+      ;;
+    *)
+      echo "unknown tier: $1 (smoke, pr or full)" >&2
+      return 1
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# the helpers of a cell
+# ---------------------------------------------------------------------------
+
+# The number of the messages the capture published: published_count <port>
+published_count() {
+  local count
+  count=$(json_get "localhost:$1/status" published)
+  [ -n "$count" ] || count=0
+  echo "$count"
+}
+
+# The number of the messages the sink handled: handled_count <port>
+handled_count() {
+  local count
+  count=$(json_get "localhost:$1/status" counters.handled)
+  [ -n "$count" ] || count=0
+  echo "$count"
+}
+
+# Waits until the capture is connected to MySQL: wait_for_connected <port> <timeout> [log]
+#
+# A capture that cannot bind its port is gone: waiting for it to connect would wait for nothing.
+wait_for_connected() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(json_get "localhost:$1/status" connected)" = "True" ] && return 0
+    if [ -n "${3:-}" ] && grep -q "Failed to bind" "$3" 2>/dev/null; then
+      return 1
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The reason why a capture did not come up: capture_failure_reason <log> <where>
+capture_failure_reason() {
+  if grep -q "Failed to bind" "$1" 2>/dev/null; then
+    echo "the capture could not bind its port"
+  else
+    echo "the capture is not connected to $2"
+  fi
+}
+
+# Waits until the replica is the leader: wait_for_leader <port> <timeout>
+wait_for_leader() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(ha_role "$1")" = "leader" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until the epoch of the shared offset moved on: wait_for_epoch <ha> <epoch> <timeout>
+wait_for_epoch() {
+  local deadline=$(( $(date +%s) + $3 )) epoch
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    epoch=$(ha_shared_epoch "$1")
+    if [ -n "$epoch" ] && [ "$epoch" -gt "$2" ] 2>/dev/null; then
+      echo "$epoch"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The number of the messages the capture published: the counters of the two replicas are added
+# up (the one that was killed keeps the count it had reached).
+published_total() {
+  local total=0 count
+  for port in "$CAPTURE_PORT_A" "$CAPTURE_PORT_B"; do
+    count=$(published_count "$port")
+    total=$(( total + count ))
+  done
+  echo "$total"
+}
+
+# Waits until the capture published everything: the counter of the workload does not move anymore.
+# The number of the messages comes out.
+wait_for_published_stable() {
+  local deadline=$(( $(date +%s) + 90 )) last=-1 stable=0 count
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    count=$(published_total)
+    if [ "$count" = "$last" ]; then
+      stable=$(( stable + 1 ))
+      if [ "$stable" -ge 3 ]; then
+        echo "$count"
+        return 0
+      fi
+    else
+      stable=0
+      last="$count"
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Waits until the sink consumed everything and its counter does not move anymore:
+# wait_for_drain <port> <expected> <timeout>
+wait_for_drain() {
+  local deadline=$(( $(date +%s) + $3 )) last=-1 stable=0 count
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    count=$(handled_count "$1")
+    if [ "$count" = "$last" ] && [ "$count" -ge "$2" ]; then
+      stable=$(( stable + 1 ))
+      [ "$stable" -ge 3 ] && return 0
+    else
+      stable=0
+      last="$count"
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# a cell
+# ---------------------------------------------------------------------------
+
+# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <index>
+#
+# The cell runs in a subshell: its variables, its processes and its trap belong to it alone.
+run_cell() {
+  local mq="$1" ha="$2" sink="$3" idx="$4"
+  local cell="${mq}_${ha}_${sink}"
+  local started
+  started=$(date +%s)
+
+  CELL_FAILED=0
+  CELL_DETAIL=""
+  CELL_DIR="$CELLS_DIR/$cell"
+  CHECKS="$CELL_DIR/checks.tsv"
+  rm -rf "$CELL_DIR"
+  mkdir -p "$CELL_DIR"
+
+  # ---------------------------------------------------------------------------
+  # the identity of the cell: everything it touches belongs to it alone
+  # ---------------------------------------------------------------------------
+  # The database of the source (the capture includes only this one, so the cells that run at the
+  # same time do not see the tables of each other).
+  DB="mx_${mq}_${ha}_${sink}"
+  TABLE="t_order"
+  # The destination: a database of MySQL, a schema of PostgreSQL or the index of Elasticsearch.
+  # It is not the database of the source: the fixture of the cell empties it.
+  DEST="mxd_${mq}_${ha}_${sink}"
+  # The prefix of the keys of the Redis (the queue and the HA mode of the Redis).
+  CELL_PREFIX="mx-${mq}-${ha}-${sink}:"
+  # The table of the shared offset of the jdbc backend.
+  OFFSET_TABLE="cdc_offset_${mq}_${ha}_${sink}"
+  # The name of the lock of the election.
+  LOCK_NAME="cdc-mx-${mq}-${ha}-${sink}"
+  SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
+  # The paths of the zookeeper backend.
+  ZK_ROOT="/cdc-mx/${mq}-${ha}-${sink}"
+  ZK_OFFSET_PATH="$ZK_ROOT/offset"
+  ZK_ELECTION_PATH="$ZK_ROOT/election"
+  # The keys of the Redis of the HA mode.
+  REDIS_OFFSET_KEY="${CELL_PREFIX}cdc:offset:${SOURCE_ID}"
+  REDIS_LOCK_KEY="${CELL_PREFIX}cdc:lock:${LOCK_NAME}"
+  # The JDBC URLs of the destinations.
+  MYSQL_DEST_URL="jdbc:mysql://${MYSQL_HOST}:${MYSQL_PORT}/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8"
+  PG_DEST_URL="jdbc:postgresql://${PG_HOST}:${PG_PORT}/${PG_DATABASE}"
+  # The ports of the cell: the ones of the base of the run when they are free, the ones of the
+  # kernel otherwise. A cell that takes a port that is still held fights with the process that
+  # holds it, and the application does not come up.
+  local -a ports=()
+  local port
+  for port in $(( MATRIX_CAPTURE_PORT_BASE + 2 * idx )) \
+              $(( MATRIX_CAPTURE_PORT_BASE + 2 * idx + 1 )) \
+              $(( MATRIX_SINK_PORT_BASE + idx )); do
+    if ! port_open 127.0.0.1 "$port"; then
+      ports+=("$port")
+    fi
+  done
+  if [ "${#ports[@]}" -lt 3 ]; then
+    # Some of the ports of the base are taken: the kernel gives the missing ones.
+    local -a extra=()
+    read -r -a extra <<< "$(free_ports $(( 3 - ${#ports[@]} )))"
+    ports+=("${extra[@]}")
+  fi
+  CAPTURE_PORT_A="${ports[0]}"
+  CAPTURE_PORT_B="${ports[1]}"
+  SINK_PORT="${ports[2]}"
+  # The replica ids of the cell.
+  SERVER_ID_A=$(( MATRIX_SERVER_ID_BASE + 2 * idx ))
+  SERVER_ID_B=$(( MATRIX_SERVER_ID_BASE + 2 * idx + 1 ))
+
+  CAPTURE_PID_A=""
+  CAPTURE_PID_B=""
+  SINK_PID=""
+  TAKEOVER_LATENCY=0
+
+  # The processes of the cell are killed when it ends, and a cell that stops early is reported as
+  # a failure instead of disappearing from the matrix.
+  cell_cleanup() {
+    local rc=$?
+    kill -9 "$CAPTURE_PID_A" "$CAPTURE_PID_B" "$SINK_PID" 2>/dev/null || true
+    if [ "$rc" != "0" ] && [ ! -f "$CELLS_DIR/$cell.tsv" ]; then
+      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the cell stopped with the exit code $rc"
+    fi
+  }
+  trap cell_cleanup EXIT
+
+  # ---------------------------------------------------------------------------
+  # 1. the fixture
+  # ---------------------------------------------------------------------------
+  log "the fixture of the cell $cell"
+  prepare_source
+  prepare_account
+  ha_prepare "$ha"
+  if [ "$ha" = "jdbc" ]; then
+    # The table of the shared offset is created by the test: the account of the capture may not
+    # have the right to create a table.
+    prepare_offset_table
+  fi
+  sink_prepare "$sink"
+
+  # ---------------------------------------------------------------------------
+  # 2. the add-on jars
+  # ---------------------------------------------------------------------------
+  # No implementation of the queue, no backend of the HA mode and no landing is built into the
+  # applications: the jars are dropped into the lib/ directory, the launcher puts that directory
+  # on the classpath.
+  LIB_CAPTURE="$CELL_DIR/lib-capture"
+  LIB_SINK="$CELL_DIR/lib-sink"
+  mkdir -p "$LIB_CAPTURE" "$LIB_SINK"
+  cp "$(mq_jar "$mq")" "$LIB_CAPTURE/"
+  cp "$(mq_jar "$mq")" "$LIB_SINK/"
+  local jar
+  jar=$(ha_jar "$ha")
+  if [ -n "$jar" ]; then
+    cp "$jar" "$LIB_CAPTURE/"
+  fi
+  jar=$(sink_jar "$sink")
+  if [ -n "$jar" ]; then
+    cp "$jar" "$LIB_SINK/"
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 3. the capture
+  # ---------------------------------------------------------------------------
+  mq_capture_args "$mq"
+  ha_capture_args "$ha"
+
+  # The arguments of a replica of the capture: the queue, the HA mode and the takeover.
+  capture_args() {
+    CAPTURE_ARGS=(
+      --server.port="$1"
+      --cdc.capture.mysql.host="$MYSQL_HOST"
+      --cdc.capture.mysql.port="$MYSQL_PORT"
+      --cdc.capture.mysql.username="$CDC_USER"
+      --cdc.capture.mysql.password="$CDC_PASSWORD"
+      --cdc.capture.mysql.server-id="$2"
+      --cdc.capture.mysql.include-databases="$DB"
+      --cdc.capture.mq.env=PROD
+    )
+    CAPTURE_ARGS+=("${MQ_ARGS[@]}")
+    CAPTURE_ARGS+=("${HA_ARGS[@]}")
+    if [ "$ha" != "none" ]; then
+      # A fast takeover: the standby retries every second and the leader checks its lease every
+      # two seconds.
+      CAPTURE_ARGS+=(--cdc.capture.ha.retry-interval=1000 --cdc.capture.ha.lease-check-interval=2000)
+    fi
+  }
+
+  log "the capture of the cell $cell (mq=$mq, ha=$ha)"
+  # The ports of the cell have to be free: a process that is dying still holds its port.
+  local port
+  for port in "$CAPTURE_PORT_A" "$CAPTURE_PORT_B" "$SINK_PORT"; do
+    if ! wait_for_port_free 127.0.0.1 "$port" 60; then
+      fail "the port $port is not free" "something is still listening on the port $port"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the port $port is not free"
+      return 1
+    fi
+  done
+
+  # Starts a replica of the capture and waits for its control plane.
+  #
+  # A replica that cannot bind its port does not come up: the application stops when its server
+  # does not come up. The port is asked of the kernel again and the replica is started again,
+  # and the log of the attempt that failed is kept.
+  #
+  # The port that the replica uses and its process are in STARTED_CAPTURE_PORT and
+  # STARTED_CAPTURE_PID: the port can change when the replica is started again.
+  STARTED_CAPTURE_PORT=""
+  STARTED_CAPTURE_PID=""
+  start_capture() {
+    local port="$1" server_id="$2" log_file="$3" attempt pid
+    for attempt in 1 2 3; do
+      capture_args "$port" "$server_id"
+      CDC_JAR="$CAPTURE_JAR" CDC_LIB="$LIB_CAPTURE" "$CAPTURE_LAUNCHER" "${CAPTURE_ARGS[@]}" \
+        > "$log_file" 2>&1 &
+      pid=$!
+      disown 2>/dev/null || true
+
+      local deadline=$(( $(date +%s) + 30 ))
+      while [ "$(date +%s)" -lt "$deadline" ]; do
+        if port_open 127.0.0.1 "$port"; then
+          STARTED_CAPTURE_PORT="$port"
+          STARTED_CAPTURE_PID="$pid"
+          return 0
+        fi
+        # The replica that did not bind its port is gone: there is no point in waiting for it.
+        grep -q "Failed to bind" "$log_file" 2>/dev/null && break
+        sleep 1
+      done
+      if port_open 127.0.0.1 "$port"; then
+        STARTED_CAPTURE_PORT="$port"
+        STARTED_CAPTURE_PID="$pid"
+        return 0
+      fi
+
+      kill -9 "$pid" 2>/dev/null || true
+      if grep -q "Failed to bind" "$log_file" 2>/dev/null; then
+        cp "$log_file" "$log_file.attempt-$attempt"
+        info "the capture could not bind the port $port, another port is tried"
+        port=$(free_ports 1)
+        continue
+      fi
+      return 1
+    done
+    return 1
+  }
+
+  if ! start_capture "$CAPTURE_PORT_A" "$SERVER_ID_A" "$CELL_DIR/capture-a.log"; then
+    fail "the capture did not come up" \
+         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
+    tail -20 "$CELL_DIR/capture-a.log" >&2 || true
+    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not come up"
+    return 1
+  fi
+  CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
+  CAPTURE_PID_A="$STARTED_CAPTURE_PID"
+
+  if ! wait_for_connected "$CAPTURE_PORT_A" 90 "$CELL_DIR/capture-a.log"; then
+    fail "the capture did not connect to MySQL" \
+         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
+    tail -20 "$CELL_DIR/capture-a.log" >&2 || true
+    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not connect to MySQL"
+    return 1
+  fi
+  pass "the capture is connected to $MYSQL_HOST:$MYSQL_PORT"
+
+  if [ "$ha" != "none" ]; then
+    # The second replica competes for the lock.
+    if ! start_capture "$CAPTURE_PORT_B" "$SERVER_ID_B" "$CELL_DIR/capture-b.log"; then
+      fail "the second replica did not come up" \
+           "$(capture_failure_reason "$CELL_DIR/capture-b.log" "$MYSQL_HOST:$MYSQL_PORT")"
+      tail -20 "$CELL_DIR/capture-b.log" >&2 || true
+      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the second replica did not come up"
+      return 1
+    fi
+    CAPTURE_PORT_B="$STARTED_CAPTURE_PORT"
+    CAPTURE_PID_B="$STARTED_CAPTURE_PID"
+
+    # Exactly one of the replicas is the leader.
+    local deadline=$(( $(date +%s) + 90 )) settled=0 role_a role_b
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      role_a=$(ha_role "$CAPTURE_PORT_A")
+      role_b=$(ha_role "$CAPTURE_PORT_B")
+      if { [ "$role_a" = "leader" ] && [ "$role_b" = "standby" ]; } \
+         || { [ "$role_a" = "standby" ] && [ "$role_b" = "leader" ]; }; then
+        settled=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$settled" = "1" ]; then
+      pass "exactly one of the replicas is the leader"
+    else
+      fail "the election did not settle" "the roles are $role_a/$role_b"
+    fi
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 4. the workload, the first phase
+  # ---------------------------------------------------------------------------
+  log "the rows of the first phase"
+  mysql_root "$DB" -e "
+    INSERT INTO $TABLE(order_no, amount, qty, note) VALUES
+      ('MX-1',1.0000,1,'n1'),
+      ('MX-2',2.0000,2,NULL),
+      ('MX-3',3.0000,3,'n3'),
+      ('MX-4',4.0000,4,'n4'),
+      ('MX-5',5.0000,5,'n5');"
+
+  local leader_port
+  if [ "$ha" = "none" ] || [ "$(ha_role "$CAPTURE_PORT_A")" = "leader" ]; then
+    leader_port="$CAPTURE_PORT_A"
+  else
+    leader_port="$CAPTURE_PORT_B"
+  fi
+
+  if wait_for_published "$leader_port" 5 60; then
+    pass "the capture published the 5 rows of the first phase"
+  else
+    fail "the capture did not publish the 5 rows of the first phase" \
+         "the capture published $(published_count "$leader_port") rows"
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 5. the failover
+  # ---------------------------------------------------------------------------
+  local failover=0
+  if [ "$ha" != "none" ]; then
+    log "the leader of the cell $cell is killed (SIGKILL)"
+    local leader_pid standby_port epoch_before position_before
+    if [ "$(ha_role "$CAPTURE_PORT_A")" = "leader" ]; then
+      leader_pid="$CAPTURE_PID_A"
+      standby_port="$CAPTURE_PORT_B"
+    else
+      leader_pid="$CAPTURE_PID_B"
+      standby_port="$CAPTURE_PORT_A"
+    fi
+    epoch_before=$(ha_shared_epoch "$ha")
+    position_before=$(ha_shared_position "$ha")
+    # a shared offset that is not there yet means that the first term did not bump the epoch
+    [ -n "$epoch_before" ] || epoch_before=0
+    info "the shared offset is at $position_before, the epoch is $epoch_before"
+    local kill_at
+    kill_at=$(date +%s)
+    kill -9 "$leader_pid" 2>/dev/null || true
+
+    if wait_for_leader "$standby_port" 90; then
+      pass "the standby took over"
+      failover=1
+      TAKEOVER_LATENCY=$(( $(date +%s) - kill_at ))
+      info "the takeover took ${TAKEOVER_LATENCY}s"
+    else
+      fail "the standby did not take over within 90s" \
+           "the roles are $(ha_role "$CAPTURE_PORT_A")/$(ha_role "$CAPTURE_PORT_B")"
+    fi
+
+    # The fencing token of the shared offset moved on.
+    local epoch_after
+    epoch_after=$(wait_for_epoch "$ha" "$epoch_before" 60) || epoch_after=$(ha_shared_epoch "$ha")
+    if [ -n "$epoch_after" ] && [ "$epoch_after" -gt "$epoch_before" ] 2>/dev/null; then
+      pass "the fencing token moved on ($epoch_before -> $epoch_after)"
+    else
+      fail "the fencing token did not move on ($epoch_before -> $epoch_after)" \
+           "the epoch of the shared offset is $epoch_after"
+    fi
+
+    # The new leader resumes from the shared offset.
+    local start_offset
+    start_offset=$(json_get "localhost:$standby_port/status" startOffset)
+    if [ -z "$position_before" ]; then
+      fail "the shared offset is empty" "the leader did not write the shared offset"
+    else
+      case "$start_offset" in
+        *"$position_before (resume)"*)
+          pass "the new leader resumed from the shared offset" ;;
+        *)
+          fail "the new leader did not resume from the shared offset" \
+               "the new leader starts at $start_offset, the shared offset was at $position_before" ;;
+      esac
+    fi
+
+    leader_port="$standby_port"
+    printf 'takeover\tthe replica on the port %s took over\n' "$standby_port" > "$CELL_DIR/chaos.log"
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 6. the workload, the second phase
+  # ---------------------------------------------------------------------------
+  log "the rows of the second phase"
+  mysql_root "$DB" -e "
+    INSERT INTO $TABLE(order_no, amount, qty, note) VALUES
+      ('MX-6',6.0000,6,'n6'),
+      ('MX-7',7.0000,7,'n7'),
+      ('MX-8',8.0000,8,'n8');
+    UPDATE $TABLE SET amount=99.0000 WHERE order_no='MX-2';
+    DELETE FROM $TABLE WHERE order_no='MX-3';"
+
+  # The workload is over: the capture published everything.
+  #
+  # The number of the messages is the number of the workload (5 rows + 3 rows + 1 update + 1
+  # deletion), not the counter of the capture: the replica that was killed took its count with
+  # it, and the new leader may deliver the messages of the first phase again.
+  local expected=10
+  wait_for_published_stable >/dev/null || true
+  info "the capture published $(published_total) messages (the workload is $expected)"
+
+  # ---------------------------------------------------------------------------
+  # 7. the sink
+  # ---------------------------------------------------------------------------
+  # The sink starts after the workload: the topic of the cell exists already, so the sink finds
+  # it at once (the RocketMQ needs the route of the broker, the Kafka the metadata of the topic).
+  log "the sink of the cell $cell (sink=$sink)"
+  mq_sink_args "$mq"
+  sink_args "$sink"
+
+  # Starts the sink of the cell and waits for its control plane.
+  #
+  # A sink that cannot bind its port does not come up: the application stops when its server
+  # does not come up. The port is asked of the kernel again and the sink is started again, and
+  # the log of the attempt that failed is kept.
+  start_sink() {
+    local attempt
+    for attempt in 1 2 3; do
+      local sink_args_all=(
+        --server.port="$SINK_PORT"
+        --cdc.sink.mq.env=PROD
+        --cdc.sink.mq.group-id="mx-${mq}-${ha}-${sink}"
+        "--cdc.sink.mq.topic-pattern=$(mq_topic_pattern)"
+        --cdc.sink.instance-id="mx-${mq}-${ha}-${sink}"
+        --cdc.sink.dead-letter-dir="$CELL_DIR/dead-letter"
+      )
+      sink_args_all+=("${MQ_ARGS[@]}")
+      sink_args_all+=("${SINK_ARGS[@]}")
+
+      CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_SINK" "$SINK_LAUNCHER" "${sink_args_all[@]}" \
+        > "$CELL_DIR/sink.log" 2>&1 &
+      SINK_PID=$!
+      disown 2>/dev/null || true
+
+      local deadline=$(( $(date +%s) + 60 ))
+      while [ "$(date +%s)" -lt "$deadline" ]; do
+        port_open 127.0.0.1 "$SINK_PORT" && return 0
+        # The sink that did not bind its port is gone: there is no point in waiting for it.
+        grep -q "Failed to bind" "$CELL_DIR/sink.log" 2>/dev/null && break
+        sleep 1
+      done
+      # The sink is up but its control plane does not answer: it is left alone, the drain that
+      # follows says what is wrong.
+      port_open 127.0.0.1 "$SINK_PORT" && return 0
+
+      kill -9 "$SINK_PID" 2>/dev/null || true
+      SINK_PID=""
+      if grep -q "Failed to bind" "$CELL_DIR/sink.log" 2>/dev/null; then
+        cp "$CELL_DIR/sink.log" "$CELL_DIR/sink-attempt-$attempt.log"
+        info "the sink could not bind the port $SINK_PORT, another port is tried"
+        SINK_PORT=$(free_ports 1)
+        continue
+      fi
+      return 1
+    done
+    return 1
+  }
+
+  if ! start_sink; then
+    fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT"
+    tail -20 "$CELL_DIR/sink.log" >&2 || true
+    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the sink did not come up"
+    return 1
+  fi
+
+  if wait_for_drain "$SINK_PORT" "$expected" 240; then
+    pass "the sink consumed everything ($(handled_count "$SINK_PORT") messages)"
+  else
+    fail "the sink did not consume everything" \
+         "the sink handled $(handled_count "$SINK_PORT") messages of the $expected of the workload"
+    # The state of the machine is kept: the port of the sink and the processes that hold it.
+    ss -ltnp > "$CELL_DIR/listeners.txt" 2>&1 || true
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 8. the verification
+  # ---------------------------------------------------------------------------
+  log "the rows of the source and of the destination"
+  source_rows > "$CELL_DIR/source.tsv"
+
+  if [ "$sink" = "log" ]; then
+    # The log landing: the state that the sink landed is rebuilt out of its log.
+    local report_args=(
+      --sink-log "$CELL_DIR/sink.log"
+      --source-tsv "$CELL_DIR/source.tsv"
+      --columns "$MATRIX_COLUMNS"
+      --capture-status "$CELL_DIR/capture-status.json"
+      --sink-status "$CELL_DIR/sink-status.json"
+      --stats "$CELL_DIR/stats.env"
+      --out "$CELL_DIR/report.md"
+      # a failover is expected only when the cell had one
+      --failover-required "$([ "$failover" = "1" ] && echo yes || echo no)"
+    )
+    if [ "$failover" = "1" ]; then
+      report_args+=(--chaos-log "$CELL_DIR/chaos.log")
+    fi
+    curl -s --max-time 5 "localhost:$leader_port/status" > "$CELL_DIR/capture-status.json" 2>/dev/null || true
+    curl -s --max-time 5 "localhost:$SINK_PORT/status" > "$CELL_DIR/sink-status.json" 2>/dev/null || true
+    {
+      echo "duration=$(( $(date +%s) - started ))"
+      echo "failovers=$failover"
+      echo "inserted=8"
+      echo "updated=1"
+      echo "deleted=1"
+      echo "schema_changes=0"
+      echo "leader_kills=$failover"
+      echo "takeover_latency=${TAKEOVER_LATENCY:-0}"
+      echo "takeover_min=${TAKEOVER_LATENCY:-0}"
+      echo "takeover_max=${TAKEOVER_LATENCY:-0}"
+    } > "$CELL_DIR/stats.env"
+
+    if python3 "$LOG_REPORT" "${report_args[@]}" > "$CELL_DIR/verify.log" 2>&1; then
+      pass "the rows the sink landed are the rows of the source"
+    else
+      fail "the rows the sink landed are not the rows of the source" \
+           "$(grep -i 'the verification failed' "$CELL_DIR/verify.log" | head -1)"
+      tail -20 "$CELL_DIR/verify.log" >&2 || true
+    fi
+  else
+    sink_dest_rows "$sink" > "$CELL_DIR/dest.tsv"
+    if diff -q "$CELL_DIR/source.tsv" "$CELL_DIR/dest.tsv" >/dev/null 2>&1; then
+      pass "the rows of the destination are the rows of the source ($(grep -c . "$CELL_DIR/source.tsv") rows)"
+    else
+      fail "the rows of the destination are not the rows of the source" \
+           "the source holds $(grep -c . "$CELL_DIR/source.tsv") rows, the destination holds $(grep -c . "$CELL_DIR/dest.tsv") rows"
+      diff -u "$CELL_DIR/source.tsv" "$CELL_DIR/dest.tsv" >&2 || true
+    fi
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 9. the result
+  # ---------------------------------------------------------------------------
+  cell_result "$cell" "$mq" "$ha" "$sink" "$started" ""
+  return 0
+}
+
+# Waits until the capture published at least <want> messages:
+# wait_for_published <port> <want> <timeout>
+wait_for_published() {
+  local deadline=$(( $(date +%s) + $3 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(published_count "$1")" -ge "$2" ] 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# The result of the cell, in the file the report reads:
+# cell_result <cell> <mq> <ha> <sink> <start> <detail>
+cell_result() {
+  local cell="$1" mq="$2" ha="$3" sink="$4" started="$5" detail="$6"
+  local status="ok" seconds=$(( $(date +%s) - started ))
+  [ "$CELL_FAILED" = "1" ] && status="failed"
+  [ -n "$detail" ] || detail="${CELL_DETAIL:-}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$cell" "$mq" "$ha" "$sink" "$status" "$seconds" "$detail" > "$CELLS_DIR/$cell.tsv"
+}
+
+# ---------------------------------------------------------------------------
+# the run
+# ---------------------------------------------------------------------------
+
+# The cells of the run: the ones of the environment, or the ones of the tier
+run_cells() {
+  if [ -n "$MATRIX_CELLS" ]; then
+    printf '%s\n' "$MATRIX_CELLS" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' || true
+  else
+    tier_cells "$MATRIX_TIER"
+  fi
+}
+
+# The preconditions of the run: preconditions <cells...>
+preconditions() {
+  local cell mq ha sink
+  local need_pg=0 need_zk=0 need_es=0 need_redis=0 need_kafka=0 need_rocketmq=0
+  for cell in "$@"; do
+    IFS=/ read -r mq ha sink <<< "$cell"
+    case "$sink" in postgresql) need_pg=1 ;; es) need_es=1 ;; esac
+    case "$ha" in zookeeper) need_zk=1 ;; esac
+    case "$mq" in redis) need_redis=1 ;; kafka) need_kafka=1 ;; rocketmq) need_rocketmq=1 ;; esac
+  done
+
+  [ -f "$CAPTURE_JAR" ] || { echo "the capture jar is missing, run './mvnw clean package' first" >&2; exit 1; }
+  [ -f "$SINK_JAR" ] || { echo "the sink jar is missing, run './mvnw clean package' first" >&2; exit 1; }
+  [ -f "$REPORT" ] || { echo "the report script is missing: $REPORT" >&2; exit 1; }
+  command -v curl >/dev/null || { echo "curl is missing" >&2; exit 1; }
+  command -v python3 >/dev/null || { echo "python3 is missing" >&2; exit 1; }
+  command -v mysql >/dev/null || { echo "the mysql client is missing" >&2; exit 1; }
+  mysql_root -e "SELECT 1" >/dev/null || { echo "MySQL is not reachable on $MYSQL_HOST:$MYSQL_PORT" >&2; exit 1; }
+
+  # The jars of the add-ons that the cells need.
+  local jar
+  for mq in "${MQ_AXIS[@]}"; do
+    jar=$(mq_jar "$mq")
+    [ -f "$jar" ] || { echo "the add-on of the queue $mq is missing: $jar, run './mvnw clean install' first" >&2; exit 1; }
+  done
+  for ha in "${HA_AXIS[@]}"; do
+    jar=$(ha_jar "$ha")
+    [ -z "$jar" ] && continue
+    [ -f "$jar" ] || { echo "the backend of the HA mode $ha is missing: $jar, run './mvnw clean install' first" >&2; exit 1; }
+  done
+  for sink in "${SINK_AXIS[@]}"; do
+    jar=$(sink_jar "$sink")
+    [ -z "$jar" ] && continue
+    [ -f "$jar" ] || { echo "the landing $sink is missing: $jar, run './mvnw clean install' first" >&2; exit 1; }
+  done
+
+  if [ "$need_redis" = "1" ]; then
+    python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
+      --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" ping >/dev/null 2>&1 \
+      || { echo "the Redis is not reachable on $REDIS_HOST:$REDIS_PORT" >&2; exit 1; }
+  fi
+  if [ "$need_pg" = "1" ]; then
+    # The client of PostgreSQL is either on the machine or in the container of the database.
+    if ! command -v psql >/dev/null 2>&1; then
+      if ! command -v docker >/dev/null 2>&1 \
+         || ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$PG_CONTAINER"; then
+        echo "the psql client is missing (and the container $PG_CONTAINER is not there)" >&2
+        exit 1
+      fi
+    fi
+    psql_root -c "SELECT 1" >/dev/null \
+      || { echo "the PostgreSQL is not reachable on $PG_HOST:$PG_PORT" >&2; exit 1; }
+  fi
+  if [ "$need_zk" = "1" ]; then
+    zk_cli ls / >/dev/null 2>&1 \
+      || { echo "the ZooKeeper is not reachable on $ZK_CONNECT" >&2; exit 1; }
+  fi
+  if [ "$need_kafka" = "1" ]; then
+    mq_prepare_broker kafka || { echo "the Kafka is not there" >&2; exit 1; }
+  fi
+  if [ "$need_rocketmq" = "1" ]; then
+    mq_prepare_broker rocketmq || { echo "the RocketMQ is not there" >&2; exit 1; }
+  fi
+  if [ "$need_es" = "1" ]; then
+    es_prepare || { echo "the Elasticsearch is not there" >&2; exit 1; }
+  fi
+  info "the preconditions are met"
+}
+
+# ---------------------------------------------------------------------------
+# 0. the run
+# ---------------------------------------------------------------------------
+CELLS=()
+while IFS= read -r line; do
+  [ -n "$line" ] && CELLS+=("$line")
+done < <(run_cells)
+
+[ "${#CELLS[@]}" -gt 0 ] || { echo "there is no cell to run" >&2; exit 1; }
+
+log "the matrix: ${#CELLS[@]} cells (the tier is $MATRIX_TIER, $MATRIX_PARALLEL at a time)"
+preconditions "${CELLS[@]}"
+
+rm -rf "$CELLS_DIR"
+mkdir -p "$CELLS_DIR"
+
+FAILED=0
+idx=0
+running=0
+for cell in "${CELLS[@]}"; do
+  IFS=/ read -r mq ha sink <<< "$cell"
+  log "the cell $cell"
+  (
+    run_cell "$mq" "$ha" "$sink" "$idx"
+  ) > "$CELLS_DIR/$idx.log" 2>&1 &
+  idx=$(( idx + 1 ))
+  running=$(( running + 1 ))
+  if [ "$running" -ge "$MATRIX_PARALLEL" ]; then
+    wait -n || true
+    running=$(( running - 1 ))
+  fi
+done
+wait || true
+
+# ---------------------------------------------------------------------------
+# the report
+# ---------------------------------------------------------------------------
+log "the report"
+REPORT_ARGS=(
+  --cells "$CELLS_DIR"
+  --out "$WORK/report.md"
+)
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  REPORT_ARGS+=(--summary "$GITHUB_STEP_SUMMARY")
+fi
+python3 "$REPORT" "${REPORT_ARGS[@]}" || FAILED=1
+
+# The cells that failed are shown.
+while IFS=$'\t' read -r cell mq ha sink status seconds detail; do
+  if [ "$status" = "failed" ]; then
+    printf '\033[1;31m  FAIL\033[0m %s (%s)\n' "$cell" "$detail"
+    FAILED=1
+  fi
+done < <(cat "$CELLS_DIR"/*.tsv 2>/dev/null || true)
+
+# The brokers that the run started are stopped.
+stop_kafka
+stop_rocketmq
+stop_es
+
+echo
+if [ "$FAILED" = "0" ]; then
+  printf '\033[1;32mthe end-to-end matrix passed\033[0m (%s cells)\n' "${#CELLS[@]}"
+else
+  printf '\033[1;31mthe end-to-end matrix FAILED\033[0m (the logs are in %s)\n' "$WORK"
+fi
+exit "$FAILED"

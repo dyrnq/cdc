@@ -1,0 +1,775 @@
+#!/usr/bin/env bash
+#
+# End-to-end verification of the HA mode of cdc-capture.
+#
+#   ./scripts/ha-e2e.sh                                     # jdbc: the named lock and the shared table
+#   JDBC_URL=jdbc:postgresql://127.0.0.1:5432/postgres \
+#     JDBC_USER=postgres JDBC_PASSWORD=postgres ./scripts/ha-e2e.sh   # jdbc: the advisory lock of PostgreSQL
+#   OFFSET_STORE=zookeeper ELECTOR=zookeeper ./scripts/ha-e2e.sh   # zookeeper: the ephemeral nodes
+#   OFFSET_STORE=redis ELECTOR=redis ./scripts/ha-e2e.sh           # redis: the hash and the lease
+#
+# The zookeeper combination can use the digest authentication of the ensemble:
+#   OFFSET_STORE=zookeeper ELECTOR=zookeeper ZK_USERNAME=cdc ZK_AUTH=secret \
+#     ./scripts/ha-e2e.sh                # zookeeper: the nodes belong to the user of the credential
+#
+# What it verifies:
+#   1. two replicas of the same job compete for the lock of the source MySQL, exactly one of
+#      them captures the stream;
+#   2. the leader writes its offset into the shared storage;
+#   3. when the leader dies (SIGKILL, i.e. without any cleanup) the standby takes over, resumes
+#      from the shared offset and continues the stream;
+#   4. when the leader is stopped gracefully (SIGTERM) the standby takes over within a second;
+#   5. no row is lost and no row is delivered out of order across the failover.
+#
+# The combination of the offset storage and of the leader election is chosen with the environment:
+#   OFFSET_STORE  jdbc | zookeeper | redis   (the storage of the offset, default jdbc)
+#   ELECTOR       jdbc | zookeeper | redis   (the leader election, default jdbc)
+#
+# The zookeeper combination protects its nodes with the digest authentication when a credential is
+# given (ZK_USERNAME and ZK_AUTH); without it the nodes are open to everyone.
+#
+# The jdbc backend coordinates through the database of its JDBC URL; the URL decides whether it is
+# MySQL or PostgreSQL. Without a URL it uses the source MySQL.
+#
+# The HA mode is never switched on explicitly: the configured leader election turns it on, which is
+# what the deployments do.
+#
+# The shared storages and the elections are not built into the capture: they are add-on jars. The
+# script installs the ones of the chosen combination into the lib/ directory of the capture, which
+# is what the launcher puts on the classpath.
+#
+# The messages are published into a Redis stream (the Redis Streams implementation of the message
+# queue, which is an add-on jar as well: no implementation of the queue is built in), so the script
+# needs a Redis as well.
+#
+# It needs: a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on 127.0.0.1:6379, the
+# built capture jar, the built backend jars and the built cdc-mq-redis jar, curl and jq-free
+# python3 for the JSON parsing. The
+# zookeeper combination also needs a ZooKeeper (the CLI of the ensemble, either on the PATH or
+# inside the container of ZK_CONTAINER), the PostgreSQL combination a PostgreSQL (the container of
+# PG_CONTAINER).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+JAR="$ROOT/cdc-capture/target/cdc-capture.jar"
+LAUNCHER="$ROOT/cdc-capture/bin/cdc-capture"
+REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
+# the implementation of the message queue is an add-on jar too: no implementation of the queue is
+# built into the capture
+MQ_JAR="$ROOT/cdc-mq-redis/target/cdc-mq-redis.jar"
+WORK=${WORK:-/tmp/cdc-ha-e2e}
+# the backends of the HA mode are add-on jars: they are put into the lib/ directory of the capture
+LIB_DIR="$WORK/lib"
+
+MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
+MYSQL_PORT=${MYSQL_PORT:-3306}
+MYSQL_ROOT_USER=${MYSQL_ROOT_USER:-root}
+MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-root}
+CDC_USER=${CDC_USER:-cdc}
+CDC_PASSWORD=${CDC_PASSWORD:-cdc123}
+
+PORT_A=${PORT_A:-8090}
+PORT_B=${PORT_B:-8091}
+SERVER_ID_A=${SERVER_ID_A:-10001}
+SERVER_ID_B=${SERVER_ID_B:-10002}
+
+# the implementations of the SPI that are used
+OFFSET_STORE=${OFFSET_STORE:-jdbc}
+ELECTOR=${ELECTOR:-jdbc}
+
+# the Redis that holds the messages (the stream of the topic) and, in the redis combination, the
+# shared offset and the lock of the election
+REDIS_HOST=${REDIS_HOST:-127.0.0.1}
+REDIS_PORT=${REDIS_PORT:-6379}
+REDIS_USERNAME=${REDIS_USERNAME:-}
+REDIS_AUTH=${REDIS_AUTH:-}
+REDIS_DB=${REDIS_DB:-0}
+# the prefix of the keys of this run: it isolates the runs that share one Redis
+REDIS_PREFIX=${REDIS_PREFIX:-"cdc-ha-e2e-$$-$(date +%s):"}
+# the topic the capture publishes into
+TOPIC=${TOPIC:-flink.demo.t_order}
+MQ_STREAM_KEY="${REDIS_PREFIX}${TOPIC}"
+TOPIC_REGISTRY_KEY="${REDIS_PREFIX}cdc:topics"
+
+# the database the JDBC backend coordinates through: the source MySQL by default, another one
+# (PostgreSQL, ...) when the URL is given
+JDBC_URL=${JDBC_URL:-}
+JDBC_USER=${JDBC_USER:-}
+JDBC_PASSWORD=${JDBC_PASSWORD:-}
+
+# the container of the PostgreSQL of the local machine
+PG_CONTAINER=${PG_CONTAINER:-locks-postgres}
+PG_SUPERUSER=${PG_SUPERUSER:-postgres}
+
+# the kind of the database behind the JDBC URL, and the name of its database
+JDBC_KIND="mysql"
+JDBC_DATABASE=""
+PG_HOST=""
+PG_PORT=5432
+if [ -n "$JDBC_URL" ]; then
+  case "$JDBC_URL" in
+    jdbc:postgresql://*)
+      JDBC_KIND="postgres"
+      JDBC_DATABASE=${JDBC_URL##*/}
+      JDBC_DATABASE=${JDBC_DATABASE%%\?*}
+      # the host and the port of the PostgreSQL (the JDBC backend talks to it over TCP)
+      PG_ADDR=${JDBC_URL#jdbc:postgresql://}
+      PG_ADDR=${PG_ADDR%%/*}
+      case "$PG_ADDR" in
+        *:*) PG_HOST=${PG_ADDR%%:*}; PG_PORT=${PG_ADDR##*:} ;;
+        *) PG_HOST=$PG_ADDR ;;
+      esac
+      ;;
+    jdbc:mysql://*)
+      JDBC_KIND="mysql"
+      ;;
+    *)
+      echo "unsupported JDBC URL: $JDBC_URL" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+# the account of the database the JDBC backend uses: the account of the source for MySQL, the
+# superuser of the local PostgreSQL for PostgreSQL
+if [ -n "$JDBC_URL" ]; then
+  if [ "$JDBC_KIND" = "postgres" ]; then
+    [ -n "$JDBC_USER" ] || JDBC_USER="$PG_SUPERUSER"
+    [ -n "$JDBC_PASSWORD" ] || JDBC_PASSWORD="$PG_SUPERUSER"
+  else
+    [ -n "$JDBC_USER" ] || JDBC_USER="$CDC_USER"
+    [ -n "$JDBC_PASSWORD" ] || JDBC_PASSWORD="$CDC_PASSWORD"
+  fi
+fi
+
+# the add-on jar of a backend: the shared storages and the elections are not built into the capture,
+# they are separate jars that are dropped into the lib/ directory next to it
+backend_jar() {
+  case "$1" in
+    jdbc) echo "$ROOT/cdc-ha-jdbc/target/cdc-ha-jdbc.jar" ;;
+    zookeeper) echo "$ROOT/cdc-ha-zookeeper/target/cdc-ha-zookeeper.jar" ;;
+    redis) echo "$ROOT/cdc-ha-redis/target/cdc-ha-redis.jar" ;;
+    *) echo "" ;;
+  esac
+}
+
+# the jars that the chosen combination needs (one backend can serve both roles)
+BACKEND_JARS=()
+for backend in "$OFFSET_STORE" "$ELECTOR"; do
+  jar=$(backend_jar "$backend")
+  [ -z "$jar" ] && continue
+  case " ${BACKEND_JARS[*]} " in
+    *" $jar "*) ;;
+    *) BACKEND_JARS+=("$jar") ;;
+  esac
+done
+
+# the shared storage of the offset
+SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
+OFFSET_SCHEMA=${OFFSET_SCHEMA:-cdc}
+OFFSET_TABLE=${OFFSET_TABLE:-cdc_offset}
+# the key of the hash that holds the offset in the redis combination
+REDIS_OFFSET_KEY="${REDIS_PREFIX}cdc:offset:${SOURCE_ID}"
+# the key of the lock of the election in the redis combination
+REDIS_LOCK_KEY="${REDIS_PREFIX}cdc:lock:cdc-capture:${SOURCE_ID}"
+ZK_CONNECT=${ZK_CONNECT:-127.0.0.1:2181}
+ZK_ROOT=${ZK_ROOT:-/cdc-e2e}
+# the credential of the digest authentication of ZooKeeper: without it the nodes of the backend
+# are open to everyone, with it they belong to the user of the credential
+ZK_USERNAME=${ZK_USERNAME:-}
+ZK_AUTH=${ZK_AUTH:-}
+# A node keeps the ACL it was created with, so a run with a credential and a run without one
+# cannot share the same tree: the first one would leave the nodes of the second one
+# undeletable. Every credential therefore gets its own root.
+if [ -n "$ZK_USERNAME" ]; then
+  ZK_ROOT="$ZK_ROOT-$ZK_USERNAME"
+fi
+ZK_OFFSET_PATH="$ZK_ROOT/$SOURCE_ID/offset"
+ZK_ELECTION_PATH="$ZK_ROOT/$SOURCE_ID/election"
+
+# the CLI of ZooKeeper: it is either given explicitly, or it is on the PATH, or it is inside the
+# container of the ensemble
+#
+# The "-i" of docker exec keeps the standard input of the container open: the CLI reads the
+# commands of the session (the "addauth" of the digest authentication) from it.
+ZK_CLI=${ZK_CLI:-}
+ZK_CONTAINER=${ZK_CONTAINER:-locks-zookeeper}
+if [ -n "$ZK_CLI" ]; then
+  ZK_CLI_CMD=($ZK_CLI)
+elif command -v zkCli.sh >/dev/null 2>&1; then
+  ZK_CLI_CMD=(zkCli.sh)
+else
+  ZK_CLI_CMD=(docker exec -i "$ZK_CONTAINER" zkCli.sh)
+fi
+
+FAILED=0
+PIDS=()
+
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+pass() { printf '\033[1;32m  PASS\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31m  FAIL\033[0m %s\n' "$*"; FAILED=1; }
+
+cleanup() {
+  for pid in "${PIDS[@]:-}"; do
+    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+
+mysql_root() {
+  mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" "$@" 2>/dev/null
+}
+
+# How the script talks to PostgreSQL:
+#   tcp     the psql of the PATH, over TCP (the continuous integration has no docker)
+#   docker  the psql inside the container of PG_CONTAINER (the local machine)
+# The default is tcp when the URL points to a host and the psql client is installed.
+PSQL_MODE=${PSQL_MODE:-}
+if [ -z "$PSQL_MODE" ]; then
+  if [ -n "$PG_HOST" ] && command -v psql >/dev/null 2>&1; then
+    PSQL_MODE="tcp"
+  else
+    PSQL_MODE="docker"
+  fi
+fi
+
+# the psql of the PostgreSQL ("-q" hides the tags of the DDL)
+psql_cmd() {
+  if [ "$PSQL_MODE" = "tcp" ]; then
+    PGPASSWORD="$JDBC_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$JDBC_USER" \
+      -d "${JDBC_DATABASE:-postgres}" -tAqc "$1" 2>/dev/null
+  else
+    docker exec "$PG_CONTAINER" psql -U "$PG_SUPERUSER" -d "${JDBC_DATABASE:-postgres}" -tAqc "$1" 2>/dev/null
+  fi
+}
+
+# the payload of a znode (the JSON of the offset), empty when the node does not exist
+#
+# When the backend uses a credential, the nodes are protected: the CLI has to prove it before it
+# reads them, otherwise the ensemble refuses the read.
+zk_get() {
+  if [ -n "$ZK_USERNAME" ]; then
+    printf 'addauth digest %s:%s\nget %s\n' "$ZK_USERNAME" "$ZK_AUTH" "$1" \
+      | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" 2>/dev/null | grep -E '^\{.*\}$' | head -1
+  else
+    "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" get "$1" 2>/dev/null | grep -E '^\{.*\}$' | head -1
+  fi
+}
+
+# removes a subtree of ZooKeeper
+zk_delete() {
+  if [ -n "$ZK_USERNAME" ]; then
+    printf 'addauth digest %s:%s\ndeleteall %s\n' "$ZK_USERNAME" "$ZK_AUTH" "$1" \
+      | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" >/dev/null 2>&1 || true
+  else
+    "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" deleteall "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+# How the script talks to the Redis: the helper speaks RESP itself, so neither redis-cli nor
+# redis-py has to be installed on the machine that runs the test.
+redis_cmd() {
+  python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" "$@"
+}
+
+# the value of a field of a hash, empty when the hash or the field is gone
+redis_hget() {
+  redis_cmd hget --key "$1" --field "$2" 2>/dev/null || true
+}
+
+# the bodies of the entries of a stream, one per line
+redis_stream() {
+  redis_cmd stream --key "$1" 2>/dev/null || true
+}
+
+# removes the keys of a previous run
+redis_del() {
+  local args=() key
+  for key in "$@"; do
+    args+=(--key "$key")
+  done
+  [ "${#args[@]}" -gt 0 ] || return 0
+  redis_cmd del "${args[@]}" >/dev/null 2>&1 || true
+}
+
+# the position (file:position) of the shared offset
+shared_position() {
+  case "$OFFSET_STORE" in
+    jdbc)
+      case "$JDBC_KIND" in
+        mysql)
+          mysql_root -N -B -e "SELECT CONCAT(binlog_file,':',binlog_position)
+                               FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'"
+          ;;
+        postgres)
+          psql_cmd "SELECT binlog_file || ':' || binlog_position
+                    FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'"
+          ;;
+      esac
+      ;;
+    zookeeper)
+      zk_get "$ZK_OFFSET_PATH" \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["file"]+":"+str(d["position"]))' 2>/dev/null
+      ;;
+    redis)
+      local file position
+      file=$(redis_hget "$REDIS_OFFSET_KEY" file)
+      position=$(redis_hget "$REDIS_OFFSET_KEY" position)
+      if [ -n "$file" ]; then
+        echo "$file:$position"
+      fi
+      ;;
+  esac
+}
+
+# the fencing token of the shared offset
+shared_epoch() {
+  case "$OFFSET_STORE" in
+    jdbc)
+      case "$JDBC_KIND" in
+        mysql)
+          mysql_root -N -B -e "SELECT epoch FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'"
+          ;;
+        postgres)
+          psql_cmd "SELECT epoch FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'"
+          ;;
+      esac
+      ;;
+    zookeeper)
+      zk_get "$ZK_OFFSET_PATH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])' 2>/dev/null
+      ;;
+    redis)
+      redis_hget "$REDIS_OFFSET_KEY" epoch
+      ;;
+  esac
+}
+
+# the role of a replica: leader / standby / unreachable
+role_of() {
+  curl -s --max-time 3 "localhost:$1/status" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["ha"]["role"])' 2>/dev/null || echo "unreachable"
+}
+
+# the number of the delivered rows (op=0) in the stream of the topic
+delivered_rows() {
+  redis_stream "$MQ_STREAM_KEY" | grep -o '"op":0' | wc -l
+}
+
+# the order_no of the delivered rows, in the delivery order
+delivered_order_nos() {
+  redis_stream "$MQ_STREAM_KEY" | grep -oE '"order_no":"[^"]*"' | sed 's/.*:"//; s/"$//'
+}
+
+wait_for_role() {
+  local port="$1" want="$2" timeout="$3"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(role_of "$port")" = "$want" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+wait_for_rows() {
+  local want="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(delivered_rows)" -ge "$want" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+start_capture() {
+  local port="$1" server_id="$2" log="$3"
+  local args=(
+    --server.port="$port"
+    --cdc.capture.mysql.host="$MYSQL_HOST"
+    --cdc.capture.mysql.port="$MYSQL_PORT"
+    --cdc.capture.mysql.username="$CDC_USER"
+    --cdc.capture.mysql.password="$CDC_PASSWORD"
+    --cdc.capture.mysql.server-id="$server_id"
+    --cdc.capture.mysql.include-databases=demo
+    # the messages are published into a stream of Redis
+    --cdc.capture.mq.type=redis
+    --cdc.capture.mq.options.host="$REDIS_HOST"
+    --cdc.capture.mq.options.port="$REDIS_PORT"
+    --cdc.capture.mq.options.key-prefix="$REDIS_PREFIX"
+    # no "ha.enabled": the configured election turns the HA mode on by itself
+    --cdc.capture.ha.elector="$ELECTOR"
+    --cdc.capture.offset-store="$OFFSET_STORE"
+    --cdc.capture.ha.retry-interval=2000
+    --cdc.capture.ha.lease-check-interval=2000
+  )
+  # the options of the offset storage
+  case "$OFFSET_STORE" in
+    jdbc)
+      args+=(
+        --cdc.capture.offset-options.schema="$OFFSET_SCHEMA"
+        --cdc.capture.offset-options.table="$OFFSET_TABLE"
+        --cdc.capture.offset-options.auto-create=false
+      )
+      # the database of the JDBC backend: the source MySQL by default
+      if [ -n "$JDBC_URL" ]; then
+        args+=(
+          --cdc.capture.offset-options.url="$JDBC_URL"
+          --cdc.capture.offset-options.username="$JDBC_USER"
+          --cdc.capture.offset-options.password="$JDBC_PASSWORD"
+        )
+      fi
+      ;;
+    zookeeper)
+      args+=(
+        --cdc.capture.offset-options.connect="$ZK_CONNECT"
+        --cdc.capture.offset-options.path="$ZK_OFFSET_PATH"
+      )
+      # the credential of the digest authentication: with it the nodes belong to its user
+      if [ -n "$ZK_USERNAME" ]; then
+        args+=(
+          --cdc.capture.offset-options.username="$ZK_USERNAME"
+          --cdc.capture.offset-options.auth="$ZK_AUTH"
+        )
+      fi
+      ;;
+    redis)
+      args+=(
+        --cdc.capture.offset-options.host="$REDIS_HOST"
+        --cdc.capture.offset-options.port="$REDIS_PORT"
+        --cdc.capture.offset-options.key-prefix="$REDIS_PREFIX"
+      )
+      ;;
+    *)
+      echo "unknown offset store: $OFFSET_STORE" >&2
+      exit 1
+      ;;
+  esac
+  # the options of the leader election
+  case "$ELECTOR" in
+    jdbc)
+      if [ -n "$JDBC_URL" ]; then
+        args+=(
+          --cdc.capture.ha.options.url="$JDBC_URL"
+          --cdc.capture.ha.options.username="$JDBC_USER"
+          --cdc.capture.ha.options.password="$JDBC_PASSWORD"
+        )
+      fi
+      ;;
+    zookeeper)
+      args+=(
+        --cdc.capture.ha.lock-name="$ZK_ELECTION_PATH"
+        --cdc.capture.ha.options.connect="$ZK_CONNECT"
+      )
+      # the credential of the digest authentication: with it the nodes belong to its user
+      if [ -n "$ZK_USERNAME" ]; then
+        args+=(
+          --cdc.capture.ha.options.username="$ZK_USERNAME"
+          --cdc.capture.ha.options.auth="$ZK_AUTH"
+        )
+      fi
+      ;;
+    redis)
+      args+=(
+        --cdc.capture.ha.options.host="$REDIS_HOST"
+        --cdc.capture.ha.options.port="$REDIS_PORT"
+        --cdc.capture.ha.options.key-prefix="$REDIS_PREFIX"
+      )
+      ;;
+    *)
+      echo "unknown leader election: $ELECTOR" >&2
+      exit 1
+      ;;
+  esac
+  CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${args[@]}" > "$log" 2>&1 &
+  PIDS+=($!)
+}
+
+# ---------------------------------------------------------------------------
+# 0. preconditions
+# ---------------------------------------------------------------------------
+[ -f "$JAR" ] || { echo "the capture jar is missing, run './mvnw clean package' first"; exit 1; }
+[ -f "$MQ_JAR" ] || { echo "the message queue jar is missing: $MQ_JAR, run './mvnw clean install' first"; exit 1; }
+for jar in "${BACKEND_JARS[@]}"; do
+  [ -f "$jar" ] || { echo "the backend jar is missing: $jar, run './mvnw clean install' first"; exit 1; }
+done
+command -v curl >/dev/null || { echo "curl is missing"; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is missing"; exit 1; }
+[ -f "$REDIS_SCRIPT" ] || { echo "the Redis helper is missing: $REDIS_SCRIPT"; exit 1; }
+mysql_root -e "SELECT 1" >/dev/null || { echo "MySQL is not reachable on $MYSQL_HOST:$MYSQL_PORT"; exit 1; }
+redis_cmd ping >/dev/null 2>&1 || { echo "Redis is not reachable on $REDIS_HOST:$REDIS_PORT"; exit 1; }
+if [ "$JDBC_KIND" = "postgres" ]; then
+  # the JDBC backend talks to the PostgreSQL over TCP
+  if [ "$PSQL_MODE" = "tcp" ]; then
+    command -v psql >/dev/null || { echo "the psql client is missing"; exit 1; }
+    PGPASSWORD="$JDBC_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$JDBC_USER" \
+      -d "${JDBC_DATABASE:-postgres}" -tAc "SELECT 1" >/dev/null 2>&1 \
+      || { echo "PostgreSQL is not reachable on $PG_HOST:$PG_PORT"; exit 1; }
+  else
+    # the fixture goes through the socket of the container
+    docker exec "$PG_CONTAINER" psql -U "$PG_SUPERUSER" -d "${JDBC_DATABASE:-postgres}" -tAc "SELECT 1" >/dev/null 2>&1 \
+      || { echo "PostgreSQL is not reachable in the container $PG_CONTAINER"; exit 1; }
+    python3 -c "import socket; socket.create_connection(('$PG_HOST', $PG_PORT), 3).close()" 2>/dev/null \
+      || { echo "PostgreSQL is not reachable on $PG_HOST:$PG_PORT"; exit 1; }
+  fi
+fi
+if [ "$OFFSET_STORE" = "zookeeper" ] || [ "$ELECTOR" = "zookeeper" ]; then
+  "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" ls / >/dev/null 2>&1 \
+    || { echo "ZooKeeper is not reachable on $ZK_CONNECT (the CLI: ${ZK_CLI_CMD[*]})"; exit 1; }
+fi
+
+rm -rf "$WORK"
+mkdir -p "$LIB_DIR"
+# the keys of a previous run would keep its entries and its epoch
+redis_del "$MQ_STREAM_KEY" "$TOPIC_REGISTRY_KEY" "$REDIS_OFFSET_KEY" "$REDIS_LOCK_KEY"
+
+# the backends of the HA mode are add-on jars: the capture only finds them when they are on the
+# classpath, and the launcher only puts the lib/ directory on it
+for jar in "${BACKEND_JARS[@]}"; do
+  cp "$jar" "$LIB_DIR/"
+  log "installed the backend $(basename "$jar") into $LIB_DIR"
+done
+# the implementation of the message queue is an add-on jar as well
+cp "$MQ_JAR" "$LIB_DIR/"
+log "installed the message queue $(basename "$MQ_JAR") into $LIB_DIR"
+
+# ---------------------------------------------------------------------------
+# 1. prepare the source database and the shared offset table
+# ---------------------------------------------------------------------------
+log "preparing the source database and the shared offset storage (store=$OFFSET_STORE, elector=$ELECTOR)"
+mysql_root <<SQL
+CREATE DATABASE IF NOT EXISTS demo;
+CREATE TABLE IF NOT EXISTS demo.t_order (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  order_no VARCHAR(64) NOT NULL,
+  amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000,
+  PRIMARY KEY(id),
+  UNIQUE KEY uk_order_no(order_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DELETE FROM demo.t_order;
+
+CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
+GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
+FLUSH PRIVILEGES;
+SQL
+
+if [ "$OFFSET_STORE" = "jdbc" ]; then
+  # the shared offset table of the database the JDBC backend coordinates through
+  case "$JDBC_KIND" in
+    mysql)
+      mysql_root <<SQL
+CREATE DATABASE IF NOT EXISTS $OFFSET_SCHEMA;
+CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TABLE (
+  source_id       VARCHAR(191) NOT NULL,
+  binlog_file     VARCHAR(255) NOT NULL DEFAULT '',
+  binlog_position BIGINT       NOT NULL DEFAULT 0,
+  gtid            VARCHAR(4096) NOT NULL DEFAULT '',
+  event_ts        BIGINT       NOT NULL DEFAULT 0,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID';
+GRANT SELECT, INSERT, UPDATE ON $OFFSET_SCHEMA.$OFFSET_TABLE TO '$CDC_USER'@'%';
+FLUSH PRIVILEGES;
+SQL
+      ;;
+    postgres)
+      psql_cmd "CREATE SCHEMA IF NOT EXISTS $OFFSET_SCHEMA;"
+      psql_cmd "CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TABLE (
+                  source_id       VARCHAR(191) NOT NULL,
+                  binlog_file     VARCHAR(255) NOT NULL DEFAULT '',
+                  binlog_position BIGINT       NOT NULL DEFAULT 0,
+                  gtid            VARCHAR(4096) NOT NULL DEFAULT '',
+                  event_ts        BIGINT       NOT NULL DEFAULT 0,
+                  epoch           BIGINT       NOT NULL DEFAULT 0,
+                  updated_at      BIGINT       NOT NULL DEFAULT 0,
+                  PRIMARY KEY (source_id));"
+      psql_cmd "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID';"
+      ;;
+  esac
+elif [ "$OFFSET_STORE" = "zookeeper" ]; then
+  # The whole tree is removed, not only the subtree of the source: a node keeps the ACL it was
+  # created with, so the root of a run without a credential would stay open to everyone and the
+  # run with a credential would warn about it.
+  zk_delete "$ZK_ROOT"
+fi
+pass "the fixture is ready"
+
+# ---------------------------------------------------------------------------
+# 2. two replicas compete for the lock
+# ---------------------------------------------------------------------------
+log "starting the two replicas"
+start_capture "$PORT_A" "$SERVER_ID_A" "$WORK/a.log"
+start_capture "$PORT_B" "$SERVER_ID_B" "$WORK/b.log"
+PID_A=${PIDS[0]}
+PID_B=${PIDS[1]}
+
+wait_for_role "$PORT_A" leader 30 || true
+wait_for_role "$PORT_B" leader 30 || true
+
+ROLE_A=$(role_of "$PORT_A")
+ROLE_B=$(role_of "$PORT_B")
+echo "    replica A (port $PORT_A): $ROLE_A"
+echo "    replica B (port $PORT_B): $ROLE_B"
+
+if { [ "$ROLE_A" = "leader" ] && [ "$ROLE_B" = "standby" ]; } \
+   || { [ "$ROLE_A" = "standby" ] && [ "$ROLE_B" = "leader" ]; }; then
+  pass "exactly one of the replicas is the leader"
+else
+  fail "the election did not settle (A=$ROLE_A, B=$ROLE_B)"
+  exit 1
+fi
+
+if [ "$ROLE_A" = "leader" ]; then
+  LEADER_PORT=$PORT_A; STANDBY_PORT=$PORT_B; LEADER_PID=$PID_A; STANDBY_PID=$PID_B
+else
+  LEADER_PORT=$PORT_B; STANDBY_PORT=$PORT_A; LEADER_PID=$PID_B; STANDBY_PID=$PID_A
+fi
+echo "    the leader is on port $LEADER_PORT, the standby on port $STANDBY_PORT"
+
+# ---------------------------------------------------------------------------
+# 3. the leader captures the stream
+# ---------------------------------------------------------------------------
+log "inserting the rows of the first phase"
+mysql_root demo -e "
+  INSERT INTO t_order(order_no,amount) VALUES('HA-A1',1.0000),('HA-A2',2.0000),('HA-A3',3.0000);"
+
+if wait_for_rows 3 30; then
+  pass "the leader delivered the 3 rows"
+else
+  fail "the leader did not deliver the 3 rows"
+fi
+
+EPOCH_1=$(shared_epoch)
+POSITION_1=$(shared_position)
+echo "    the shared offset is at $POSITION_1, the epoch is $EPOCH_1"
+[ -n "$POSITION_1" ] && pass "the leader wrote its offset into the shared storage" \
+                      || fail "the leader did not write its offset"
+
+# ---------------------------------------------------------------------------
+# 4. the leader dies without any cleanup
+# ---------------------------------------------------------------------------
+log "killing the leader (SIGKILL)"
+kill -9 "$LEADER_PID"
+
+if wait_for_role "$STANDBY_PORT" leader 60; then
+  pass "the standby took over"
+else
+  fail "the standby did not take over"
+  exit 1
+fi
+
+EPOCH_2=$(shared_epoch)
+echo "    the epoch is now $EPOCH_2"
+[ -n "$EPOCH_2" ] && [ "$EPOCH_2" -gt "$EPOCH_1" ] && pass "the fencing token has moved on" \
+                             || fail "the epoch did not move ($EPOCH_1 -> $EPOCH_2)"
+
+START_OFFSET=$(curl -s "localhost:$STANDBY_PORT/status" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["startOffset"])' 2>/dev/null || echo "")
+echo "    the new leader resumes from: $START_OFFSET"
+# the offset has to be the one of the shared storage: "(current offset)" would mean that the new
+# leader did not find it and started from the current position of the server (the increment in
+# between would be skipped)
+case "$START_OFFSET" in
+  *"$POSITION_1 (resume)"*) pass "the new leader resumed from the shared offset" ;;
+  *) fail "the new leader did not resume from the shared offset ($START_OFFSET)" ;;
+esac
+
+# ---------------------------------------------------------------------------
+# 5. the stream continues
+# ---------------------------------------------------------------------------
+log "inserting the rows of the second phase"
+mysql_root demo -e "
+  INSERT INTO t_order(order_no,amount) VALUES('HA-B1',10.0000),('HA-B2',20.0000);"
+
+if wait_for_rows 5 30; then
+  pass "the new leader delivered the 2 rows"
+else
+  fail "the new leader did not deliver the 2 rows"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. no gap, no wrong order
+# ---------------------------------------------------------------------------
+log "checking the continuity of the stream"
+EXPECTED="HA-A1 HA-A2 HA-A3 HA-B1 HA-B2"
+ACTUAL=$(delivered_order_nos | tr '\n' ' ' | sed 's/ $//')
+UNIQUE=$(delivered_order_nos | sort -u | tr '\n' ' ' | sed 's/ $//')
+echo "    delivered: $ACTUAL"
+
+MISSING=""
+for no in $EXPECTED; do
+  echo "$ACTUAL" | grep -q "$no" || MISSING="$MISSING $no"
+done
+[ -z "$MISSING" ] && pass "no row was lost" || fail "the rows are missing:$MISSING"
+
+ORDER_OK=1
+prev=""
+for no in $EXPECTED; do
+  if [ -n "$prev" ]; then
+    a=$(echo "$ACTUAL" | tr ' ' '\n' | grep -n "^$prev$" | head -1 | cut -d: -f1)
+    b=$(echo "$ACTUAL" | tr ' ' '\n' | grep -n "^$no$" | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" -le "$b" ] || ORDER_OK=0
+  fi
+  prev="$no"
+done
+[ "$ORDER_OK" = "1" ] && pass "the rows keep their order" || fail "the rows are out of order"
+
+if [ "$ACTUAL" != "$UNIQUE" ]; then
+  echo "    note: there are duplicates (at-least-once), the rows are still complete"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. a graceful stop hands the lock over immediately
+# ---------------------------------------------------------------------------
+log "restarting the killed replica"
+if [ "$LEADER_PORT" = "$PORT_A" ]; then
+  start_capture "$PORT_A" "$SERVER_ID_A" "$WORK/a2.log"
+  RESTARTED_PORT=$PORT_A
+else
+  start_capture "$PORT_B" "$SERVER_ID_B" "$WORK/b2.log"
+  RESTARTED_PORT=$PORT_B
+fi
+if wait_for_role "$RESTARTED_PORT" standby 30; then
+  pass "the restarted replica came back as a standby"
+else
+  fail "the restarted replica did not come back as a standby"
+fi
+
+log "stopping the leader gracefully (SIGTERM)"
+# the leader of the previous phase is the one that took over
+if [ "$STANDBY_PORT" = "$PORT_A" ]; then
+  CURRENT_LEADER_PID=$PID_A
+else
+  CURRENT_LEADER_PID=$PID_B
+fi
+START=$(date +%s)
+kill -TERM "$CURRENT_LEADER_PID"
+
+DEADLINE=$(( START + 30 ))
+TOOK=""
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  if [ "$(role_of "$RESTARTED_PORT")" = "leader" ]; then
+    TOOK=$(( $(date +%s) - START ))
+    break
+  fi
+  sleep 1
+done
+if [ -n "$TOOK" ]; then
+  pass "the other replica took over after ${TOOK}s"
+else
+  fail "the other replica did not take over"
+fi
+
+# ---------------------------------------------------------------------------
+# result
+# ---------------------------------------------------------------------------
+echo
+if [ "$FAILED" = "0" ]; then
+  printf '\033[1;32mHA end-to-end verification passed\033[0m\n'
+else
+  printf '\033[1;31mHA end-to-end verification FAILED\033[0m (the logs are in %s)\n' "$WORK"
+fi
+exit "$FAILED"

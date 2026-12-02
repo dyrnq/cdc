@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+The summary report of the end-to-end matrix.
+
+The matrix crosses the three axes of the product (the message queue, the HA mode and the landing
+of the sink) with each other: every combination is a cell of the matrix, and every cell is
+verified the same way (the rows of the source land in the destination, and the HA mode hands the
+stream over to the other replica when the leader dies).
+
+This script reads the result of every cell and renders the matrix as markdown: one table per
+landing, the message queue on the rows and the HA mode on the columns.
+
+Usage:
+    matrix-e2e-report.py --cells /tmp/cdc-matrix-e2e/cells --out /tmp/cdc-matrix-e2e/report.md
+
+The exit code is 0 when every cell passed and 1 when one of them did not.
+"""
+
+import argparse
+import glob
+import os
+import sys
+from collections import OrderedDict
+
+# The axes of the matrix, in the order they are rendered in.
+QUEUES = ("redis", "kafka", "rocketmq")
+MODES = ("none", "jdbc", "zookeeper", "redis")
+LANDINGS = ("log", "jdbc", "postgresql", "es")
+
+
+def read_cells(directory):
+    """Reads the result of the cells of the run.
+
+    Every cell writes a file whose fields are tab separated: the name of the cell, the queue, the
+    HA mode, the landing, the status, the duration in seconds and the detail of a failure.
+
+    :param directory: the directory of the results
+    :return: the cells, the name of the cell -> the result
+    """
+    cells = OrderedDict()
+    for path in sorted(glob.glob(os.path.join(directory, "*.tsv"))):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 5:
+                    continue
+                name = parts[0]
+                cells[name] = {
+                    "name": name,
+                    "queue": parts[1],
+                    "mode": parts[2],
+                    "landing": parts[3],
+                    "status": parts[4],
+                    "seconds": parts[5] if len(parts) > 5 else "",
+                    "detail": parts[6] if len(parts) > 6 else "",
+                }
+    return cells
+
+
+def table(rows):
+    """Renders a markdown table.
+
+    :param rows: the rows, the first one is the header
+    :return: the markdown
+    """
+    if not rows:
+        return ""
+    out = ["| " + " | ".join(str(c) for c in rows[0]) + " |"]
+    out.append("| " + " | ".join("---" for _ in rows[0]) + " |")
+    for row in rows[1:]:
+        out.append("| " + " | ".join(str(c) for c in row) + " |")
+    return "\n".join(out)
+
+
+def section(title, rows):
+    """Renders a section of the report: a heading and a table.
+
+    :param title: the title of the section
+    :param rows: the rows of the table, the first one is the header
+    :return: the markdown
+    """
+    return "### %s\n\n%s\n" % (title, table(rows))
+
+
+def mark(cell):
+    """The mark of a cell of the matrix: the tick of the passed cells, the cross of the others.
+
+    :param cell: the result of the cell
+    :return: the mark
+    """
+    if cell is None:
+        return "-"
+    if cell["status"] == "ok":
+        return "✅"
+    return "❌"
+
+
+def build_report(cells):
+    """Renders the whole report.
+
+    :param cells: the results of the cells
+    :return: the markdown and the list of the problems
+    """
+    passed = [c for c in cells.values() if c["status"] == "ok"]
+    failed = [c for c in cells.values() if c["status"] != "ok"]
+    problems = []
+    for cell in failed:
+        problems.append("%s: %s" % (cell["name"], cell["detail"] or "the cell failed"))
+
+    out = []
+    out.append("## The end-to-end matrix\n")
+    out.append("**Verdict: %s**\n" % ("PASS" if not problems else "FAIL"))
+
+    for landing in LANDINGS:
+        rows = [["the queue"] + list(MODES)]
+        for queue in QUEUES:
+            row = [queue]
+            for mode in MODES:
+                cell = None
+                for candidate in cells.values():
+                    if candidate["queue"] == queue and candidate["mode"] == mode \
+                            and candidate["landing"] == landing:
+                        cell = candidate
+                        break
+                if cell is None:
+                    row.append("-")
+                    continue
+                mark_text = mark(cell)
+                if cell["seconds"]:
+                    mark_text += " %ss" % cell["seconds"]
+                row.append(mark_text)
+            rows.append(row)
+        out.append(section("The landing of the %s" % landing, rows))
+
+    duration = 0
+    for cell in cells.values():
+        try:
+            duration += int(cell["seconds"])
+        except (TypeError, ValueError):
+            pass
+
+    out.append(
+        section(
+            "The summary",
+            [
+                ["Item", "Value"],
+                ["the cells", len(cells)],
+                ["the passed cells", len(passed)],
+                ["the failed cells", len(failed)],
+                ["the time of the cells", "%ss" % duration],
+            ],
+        )
+    )
+
+    if problems:
+        out.append("### The problems\n")
+        for problem in problems:
+            out.append("- %s" % problem)
+        out.append("")
+
+    return "\n".join(out), problems
+
+
+def main():
+    parser = argparse.ArgumentParser(description="the summary report of the end-to-end matrix")
+    parser.add_argument("--cells", required=True, help="the directory of the results of the cells")
+    parser.add_argument("--out", default="", help="the report file")
+    parser.add_argument("--summary", default="", help="the GitHub job summary file")
+    args = parser.parse_args()
+
+    cells = read_cells(args.cells)
+    report, problems = build_report(cells)
+
+    print(report)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(report + "\n")
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as f:
+            f.write(report + "\n")
+
+    if problems:
+        print("\nthe matrix failed: %s" % "; ".join(problems), file=sys.stderr)
+        return 1
+    if not cells:
+        print("\nthere was no cell to report", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

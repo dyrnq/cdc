@@ -1,0 +1,422 @@
+name: e2e
+
+# The end-to-end test of the whole pipeline: the capture reads the binlog of MySQL, the HA mode
+# switches the leadership over and over again under the load, the schema of the table changes
+# while the stream runs, and the sink lands the messages. At the end the state of the source
+# table is compared with the state the sink landed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # the whole matrix of the combinations, every night
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "the duration of the chaos test (seconds)"
+        required: false
+        default: "600"
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: the build and the unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the build
+        run: ./mvnw -B clean install
+      - name: the jars
+        run: ls -la cdc-*/target/*.jar
+
+  chaos:
+    name: the chaos e2e (the writes, the failovers, the schema changes)
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the mysql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the chaos test
+        env:
+          E2E_DURATION_SECONDS: ${{ inputs.duration || '600' }}
+        run: ./scripts/e2e-chaos.sh
+      - name: the report and the logs
+        if: always()
+        run: |
+          if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f /tmp/cdc-e2e-chaos/report.md ]; then
+            cat /tmp/cdc-e2e-chaos/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for f in /tmp/cdc-e2e-chaos/*.log; do
+            echo "=== $f ==="
+            tail -n 60 "$f"
+          done
+
+  ha-backends:
+    name: the HA backends
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      zookeeper:
+        image: zookeeper:3.9
+        ports:
+          - 2181:2181
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client postgresql-client
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the client of ZooKeeper
+        run: |
+          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.3/apache-zookeeper-3.9.3-bin.tar.gz \
+            | tar xz -C "$RUNNER_TEMP"
+          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.3-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
+      - name: the ZooKeeper is up
+        run: |
+          for i in $(seq 1 30); do
+            if "$ZK_CLI" -server 127.0.0.1:2181 ls / >/dev/null 2>&1; then
+              echo "the ZooKeeper is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "the ZooKeeper did not come up"
+          exit 1
+      - name: the jdbc backend (the named lock of MySQL)
+        run: ./scripts/ha-e2e.sh
+      - name: the jdbc backend (the advisory lock of PostgreSQL)
+        env:
+          JDBC_URL: jdbc:postgresql://127.0.0.1:5432/postgres
+          JDBC_USER: postgres
+          JDBC_PASSWORD: postgres
+          PSQL_MODE: tcp
+        run: ./scripts/ha-e2e.sh
+      - name: the zookeeper backend (the ephemeral nodes)
+        env:
+          OFFSET_STORE: zookeeper
+          ELECTOR: zookeeper
+        run: ./scripts/ha-e2e.sh
+      - name: the zookeeper backend (the nodes protected by a credential)
+        # the provider of the digest scheme is built into ZooKeeper since 3.5 and it is enabled by
+        # default, so the ensemble of the service needs nothing for this
+        env:
+          OFFSET_STORE: zookeeper
+          ELECTOR: zookeeper
+          ZK_USERNAME: cdc
+          ZK_AUTH: cdc-secret
+        run: ./scripts/ha-e2e.sh
+      - name: the redis backend (the hash and the lease)
+        env:
+          OFFSET_STORE: redis
+          ELECTOR: redis
+        run: ./scripts/ha-e2e.sh
+
+  sink:
+    name: the landings of the sink (the generic JDBC and the PostgreSQL)
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client postgresql-client
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the e2e of the landings
+        # the capture reads the binlog of MySQL and writes the messages to the Redis, the two
+        # sinks read the stream with their own consumer group and land the messages: the rows of
+        # the source are compared with the rows of the MySQL and the PostgreSQL destinations
+        run: ./scripts/sink-e2e.sh
+      - name: the report and the logs
+        # the script appends the report to the summary of the job itself; it is appended here
+        # only when it is not there yet (the script died before it could render it)
+        if: always()
+        run: |
+          if [ -f /tmp/cdc-sink-e2e/report.md ] \
+             && ! grep -q "The end-to-end test of the landings" "$GITHUB_STEP_SUMMARY"; then
+            cat /tmp/cdc-sink-e2e/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for f in /tmp/cdc-sink-e2e/*.log; do
+            echo "=== $f ==="
+            tail -n 60 "$f"
+          done
+      - name: the artifact of the run
+        # the summary of the job goes away with the run: the report and the logs are kept, so
+        # that a run can be looked at later
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sink-e2e
+          path: |
+            /tmp/cdc-sink-e2e/report.md
+            /tmp/cdc-sink-e2e/checks.tsv
+            /tmp/cdc-sink-e2e/workload.env
+            /tmp/cdc-sink-e2e/*.log
+            /tmp/cdc-sink-e2e/dead-letter/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  rocketmq:
+    name: the RocketMQ implementation of the message queue
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the mysql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the RocketMQ e2e
+        # the script starts a RocketMQ of its own (a name server and a broker) and stops it
+        # at the end
+        env:
+          ROCKETMQ_MANAGE: "1"
+        run: ./scripts/rocketmq-e2e.sh
+      - name: the logs
+        if: always()
+        run: |
+          for f in /tmp/cdc-rocketmq-e2e/*.log; do
+            echo "=== $f ==="
+            tail -n 60 "$f"
+          done
+
+  matrix:
+    name: the matrix of the combinations (the queue, the HA mode, the landing)
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      zookeeper:
+        image: zookeeper:3.9
+        ports:
+          - 2181:2181
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client postgresql-client
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the client of ZooKeeper
+        run: |
+          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.3/apache-zookeeper-3.9.3-bin.tar.gz \
+            | tar xz -C "$RUNNER_TEMP"
+          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.3-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
+      - name: the ZooKeeper is up
+        run: |
+          for i in $(seq 1 30); do
+            if "$ZK_CLI" -server 127.0.0.1:2181 ls / >/dev/null 2>&1; then
+              echo "the ZooKeeper is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "the ZooKeeper did not come up"
+          exit 1
+      - name: the Elasticsearch needs a bigger map count
+        # the cluster of Elasticsearch refuses to start when the default of Linux is left alone
+        run: sudo sysctl -w vm.max_map_count=262144
+      - name: the matrix
+        # the pairwise array of the combinations on a pull request, the whole matrix every night.
+        # The script starts the brokers that are not there yet (the Kafka and the Elasticsearch)
+        # with docker and stops them at the end.
+        env:
+          MATRIX_TIER: ${{ github.event_name == 'schedule' && 'full' || 'pr' }}
+          MATRIX_PARALLEL: "4"
+        run: ./scripts/matrix-e2e.sh
+      - name: the report and the logs
+        if: always()
+        run: |
+          if [ -f /tmp/cdc-matrix-e2e/report.md ] \
+             && ! grep -q "The end-to-end matrix" "$GITHUB_STEP_SUMMARY"; then
+            cat /tmp/cdc-matrix-e2e/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for f in /tmp/cdc-matrix-e2e/cells/*/[0-9].log; do
+            echo "=== $f ==="
+            tail -n 40 "$f"
+          done
+      - name: the artifact of the run
+        # the summary of the job goes away with the run: the report and the logs are kept, so
+        # that a run can be looked at later
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-e2e
+          path: |
+            /tmp/cdc-matrix-e2e/report.md
+            /tmp/cdc-matrix-e2e/cells/*/checks.tsv
+            /tmp/cdc-matrix-e2e/cells/*/*.log
+          if-no-files-found: warn
+          retention-days: 14
