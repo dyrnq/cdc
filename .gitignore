@@ -1,0 +1,15 @@
+target/
+*.class
+*.jar
+*.log
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# The caches of the python scripts
+__pycache__/
+*.pyc
+
+# Runtime data (the offset files)
+data/

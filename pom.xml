@@ -1,0 +1,406 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.dyrnq.cdc</groupId>
+    <artifactId>cdc-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>cdc-parent</name>
+    <description>Lightweight MySQL CDC: capture (binlog capture) + sink (MQ consumption and landing)</description>
+
+    <modules>
+        <module>cdc-model</module>
+        <module>cdc-spi</module>
+        <module>cdc-tls</module>
+        <module>cdc-mq</module>
+        <module>cdc-mq-kafka</module>
+        <module>cdc-mq-redis</module>
+        <module>cdc-mq-rocketmq</module>
+        <module>cdc-mysql</module>
+        <module>cdc-ha-jdbc</module>
+        <module>cdc-ha-redis</module>
+        <module>cdc-ha-zookeeper</module>
+        <module>cdc-capture</module>
+        <module>cdc-sink</module>
+        <module>cdc-sink-jdbc</module>
+        <module>cdc-sink-postgresql</module>
+        <module>cdc-sink-es</module>
+    </modules>
+
+    <properties>
+        <java.version>21</java.version>
+        <maven.compiler.release>${java.version}</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+        <mysql.binlog.connector.version>0.42.1</mysql.binlog.connector.version>
+        <mysql.jdbc.version>8.4.0</mysql.jdbc.version>
+        <postgresql.jdbc.version>42.7.15</postgresql.jdbc.version>
+        <elasticsearch.client.version>8.15.5</elasticsearch.client.version>
+        <kafka.clients.version>4.4.0</kafka.clients.version>
+        <rocketmq.client.version>5.5.1</rocketmq.client.version>
+        <jedis.version>8.1.0</jedis.version>
+        <jackson.version>2.23.0</jackson.version>
+        <curator.version>5.9.0</curator.version>
+        <zookeeper.version>3.9.3</zookeeper.version>
+        <solon.version>4.2.0</solon.version>
+        <slf4j.version>2.0.20</slf4j.version>
+        <junit.version>5.14.5</junit.version>
+        <spotless.version>3.12.0</spotless.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Internal modules -->
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-model</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-spi</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-mq</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-tls</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-mq-kafka</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-mq-redis</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-mq-rocketmq</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-mysql</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-ha-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-ha-zookeeper</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-ha-redis</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-sink-jdbc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-sink-postgresql</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.dyrnq.cdc</groupId>
+                <artifactId>cdc-sink-es</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
+            <!-- External dependencies -->
+            <dependency>
+                <groupId>io.debezium</groupId>
+                <artifactId>mysql-binlog-connector-java</artifactId>
+                <version>${mysql.binlog.connector.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.mysql</groupId>
+                <artifactId>mysql-connector-j</artifactId>
+                <version>${mysql.jdbc.version}</version>
+            </dependency>
+            <!-- The driver of PostgreSQL, which the JDBC backend of the HA mode supports besides
+                 MySQL. The capture itself does not need it: the source is always MySQL. -->
+            <dependency>
+                <groupId>org.postgresql</groupId>
+                <artifactId>postgresql</artifactId>
+                <version>${postgresql.jdbc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>kafka-clients</artifactId>
+                <version>${kafka.clients.version}</version>
+            </dependency>
+            <!-- The client of Elasticsearch: it talks to the REST API of the cluster over HTTP,
+                 it does not need the server side classes. -->
+            <dependency>
+                <groupId>org.elasticsearch.client</groupId>
+                <artifactId>elasticsearch-rest-client</artifactId>
+                <version>${elasticsearch.client.version}</version>
+            </dependency>
+            <!-- The client of the RocketMQ queue. 5.5.1 is the first line that does not drag
+                 the fastjson 1.x into the tree any more (the 5.3.x / 5.4.x lines still pull
+                 fastjson 1.2.83, the 1.x line is the one with the autoType history). The
+                 client itself uses fastjson2, the rewrite, for the codec of the custom
+                 header - that one is not the library that is banned below. -->
+            <dependency>
+                <groupId>org.apache.rocketmq</groupId>
+                <artifactId>rocketmq-client</artifactId>
+                <version>${rocketmq.client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-databind</artifactId>
+                <version>${jackson.version}</version>
+            </dependency>
+            <!-- The client of Redis. It is used by the message queue over Redis Streams and by
+                 the backends of the HA mode over Redis. -->
+            <dependency>
+                <groupId>redis.clients</groupId>
+                <artifactId>jedis</artifactId>
+                <version>${jedis.version}</version>
+            </dependency>
+            <!-- The ZooKeeper client of the offset storage and of the leader election. Curator
+                 pins zookeeper 3.9.3, which is the version of the server the tests run against. -->
+            <dependency>
+                <groupId>org.apache.curator</groupId>
+                <artifactId>curator-framework</artifactId>
+                <version>${curator.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.curator</groupId>
+                <artifactId>curator-client</artifactId>
+                <version>${curator.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.zookeeper</groupId>
+                <artifactId>zookeeper</artifactId>
+                <version>${zookeeper.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.noear</groupId>
+                <artifactId>solon-lib</artifactId>
+                <version>${solon.version}</version>
+            </dependency>
+            <!-- The version is managed by solon-parent's solon-server.version; it is pinned
+                 explicitly here to the version that is available on the internal mirror. -->
+            <dependency>
+                <groupId>org.noear</groupId>
+                <artifactId>solon-server-jetty</artifactId>
+                <version>4.1.1</version>
+            </dependency>
+            <!-- Logging implementation: Solon logs through slf4j, without a binding all
+                 log output is swallowed. The api version is pinned explicitly: Solon 4.2.0
+                 is built against slf4j 2.x, and the api has to be managed here, otherwise
+                 the version that the binding drags in decides it. -->
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>${slf4j.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-simple</artifactId>
+                <version>${slf4j.version}</version>
+                <scope>runtime</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.junit.jupiter</groupId>
+                <artifactId>junit-jupiter</artifactId>
+                <version>${junit.version}</version>
+                <scope>test</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.14.0</version>
+                    <configuration>
+                        <release>${maven.compiler.release}</release>
+                        <encoding>${project.build.sourceEncoding}</encoding>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.6.1</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-shade-plugin</artifactId>
+                    <version>3.6.2</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-enforcer-plugin</artifactId>
+                    <version>3.7.0</version>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-jar-plugin</artifactId>
+                    <version>3.5.1</version>
+                    <configuration>
+                        <!--
+                          The jar must always be rebuilt: the shade plugin replaces the jar
+                          in target/ in place with the fat jar. Packaging again without a
+                          clean makes shade fatten the previous fat jar a second time -
+                          the stale classes left inside shadow the classes of the same name
+                          in the new dependencies, which shows up as "the code changed but
+                          the runtime behaviour did not".
+                        -->
+                        <forceCreation>true</forceCreation>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>com.diffplug.spotless</groupId>
+                    <artifactId>spotless-maven-plugin</artifactId>
+                    <version>${spotless.version}</version>
+                    <configuration>
+                        <!--
+                          The code style is enforced by spotless:check, which is bound to the
+                          validate phase below. Run "mvn spotless:apply" to reformat the
+                          sources in place.
+
+                          palantirJavaFormat needs the jdk.compiler internals, which are not
+                          exported by default on JDK 16+. The required add-exports flags
+                          live in .mvn/jvm.config so that both "mvn" and "./mvnw" pick them
+                          up.
+                        -->
+                        <java>
+                            <includes>
+                                <include>src/main/java/**/*.java</include>
+                                <include>src/test/java/**/*.java</include>
+                            </includes>
+                            <palantirJavaFormat />
+                            <removeUnusedImports />
+                            <importOrder>
+                                <order>java|javax|org|com.dyrnq|com|</order>
+                            </importOrder>
+                            <trimTrailingWhitespace />
+                            <endWithNewline />
+                        </java>
+                        <pom>
+                            <includes>
+                                <include>pom.xml</include>
+                            </includes>
+                            <sortPom>
+                                <predefinedSortOrder>recommended_2008_06</predefinedSortOrder>
+                                <expandEmptyElements>false</expandEmptyElements>
+                                <spaceBeforeCloseEmptyElement>true</spaceBeforeCloseEmptyElement>
+                                <keepBlankLines>true</keepBlankLines>
+                                <nrOfIndentSpace>4</nrOfIndentSpace>
+                                <sortDependencies>none</sortDependencies>
+                                <sortPlugins>none</sortPlugins>
+                                <sortProperties>false</sortProperties>
+                                <sortModules>false</sortModules>
+                                <sortExecutions>false</sortExecutions>
+                            </sortPom>
+                            <trimTrailingWhitespace />
+                            <endWithNewline />
+                        </pom>
+                        <formats>
+                            <format>
+                                <includes>
+                                    <include>src/main/resources/*.yml</include>
+                                    <include>README.md</include>
+                                </includes>
+                                <trimTrailingWhitespace />
+                                <endWithNewline />
+                            </format>
+                        </formats>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>ban-dependencies</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                    <message>Solon 4.2.0 transitively depends on solon-java25 (Java 21 bytecode), so JDK 21+ is required.</message>
+                                </requireJavaVersion>
+                                <!--
+                                  The project uses Jackson for the JSON, never fastjson: the 1.x
+                                  line of fastjson is the one with the autoType deserialization
+                                  history (CVE-2017-18349 and its successors) and it is not
+                                  maintained any more. Nothing in the sources uses it, so a
+                                  transitive dependency that drags it in is refused instead of
+                                  being shipped.
+
+                                  Only the 1.x line is banned: com.alibaba.fastjson2:fastjson2 is
+                                  the rewrite (a different artifact, a different API, no
+                                  autoType) and the RocketMQ client uses it for the codec of
+                                  the custom header.
+                                -->
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>com.alibaba:fastjson</exclude>
+                                    </excludes>
+                                    <message>The project does not use fastjson (the 1.x line): use Jackson instead. The dependency comes in transitively - find it with "mvn dependency:tree -Dincludes=com.alibaba:fastjson" and exclude it at the dependency that pulls it in.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>spotless-check</id>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                        <phase>validate</phase>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
