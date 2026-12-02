@@ -1,0 +1,2158 @@
+# cdc —— Lightweight MySQL CDC (Solon + debezium mysql-binlog-connector-java)
+
+Streams MySQL binlog change events to an MQ in real time, where horizontally scalable sinks
+consume them and persist the data.
+
+Two ordinary processes: the capture reads the binlog and writes the messages to the queue, the
+sinks read the queue and land the rows — no checkpoint, no savepoint, no job manager, no
+operator per table.
+
+```bash
+                ┌──────────────────────────────┐        ┌─────────────────────────┐
+ MySQL binlog   │  cdc-capture (one process)   │        │  cdc-sink (N replicas)  │
+ ──────────────►│  BinaryLogClient → decode →  │──────► │  consumer group → sink  │
+   (file/pos)   │  tx boundary → MQ producer   │   MQ   │  (parallel by partition)│
+                └──────────────────────────────┘        └─────────────────────────┘
+                            │  (SPI: kafka | redis | rocketmq | ...)
+                            │  the Redis Streams need nothing but a Redis
+```
+
+**capture captures one stream, but it can be replicated for availability**: the binlog dump is one
+ordered stream on the server side and cannot be sharded there, so only **one** capture replica
+captures at a time. Several replicas can be deployed though — they compete for the lock of the
+coordination database (the source MySQL by default), the winner captures, the others wait in
+standby and take over when it dies (see
+[High availability](#high-availability-leader-election)).
+**sink scales freely**: several replicas share one consumer group and work in parallel per topic
+partition; the concurrency ceiling = the number of partitions.
+**the offset storage, the leader election and the message queue are Java SPI implementations**: they
+are **add-on jars** — the capture ships with none of them, and dropping `cdc-ha-jdbc` /
+`cdc-ha-zookeeper` / `cdc-ha-redis` (or one of your own) into the `lib/` directory turns the HA mode
+on, without touching the capture (see [Extension points](#extension-points-java-spi)).
+**the message queue is pluggable the same way**: Kafka, the Redis Streams and RocketMQ are
+implementations of one contract, and switching from one to another is a configuration change only
+(`--cdc.capture.mq.type=rocketmq`); the wire format does not change. **None of them is built in**:
+`cdc-mq-kafka.jar`, `cdc-mq-redis.jar` and `cdc-mq-rocketmq.jar` are dropped into the `lib/`
+directory of the capture and of the sink.
+**the landing of the sink is pluggable too**: the built-in one writes the changes to the log, and
+the others (a JDBC database, a PostgreSQL, Elasticsearch, ...) are add-on jars in the `lib/`
+directory of the sink (`--cdc.sink.sink.type=jdbc`, `postgresql` or `es`).
+
+---
+
+## Modules
+
+| Module             | Dependencies                               | Responsibility                                                                                                      |
+| ------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `cdc-model`        | none                                       | contract constants and DTOs: `OpType` / `CdcHeaders` / `TopicNaming` / `MessageBody` / `BinlogOffset` / `CdcRecord` |
+| `cdc-spi`          | model                                      | **Java SPI** of the extension points: offset storage + leader election + message queue + the landing of the sink (`ServiceLoader`, **no Solon**) |
+| `cdc-tls`          | none                                       | the TLS material of the connections to the brokers (the socket factory and the parameters), **no dependency at all** |
+| `cdc-mq`           | model, jackson                             | the part of the message queue that every implementation shares: the `JsonCodec` of the body                          |
+| `cdc-mq-kafka`     | spi, model, kafka-clients                  | the Kafka MQ (**add-on jar**)                                                                                        |
+| `cdc-mq-redis`     | spi, model, jedis                          | the Redis Streams MQ (**add-on jar**)                                                                                |
+| `cdc-mq-rocketmq`  | spi, model, rocketmq-client                | the RocketMQ MQ (**add-on jar**)                                                                                     |
+| `cdc-mysql`        | model, binlog-connector, mysql-connector-j | capture kernel (**no Solon**, unit-testable with plain JUnit)                                                       |
+| `cdc-ha-jdbc`      | spi, mysql-connector-j, postgresql         | the JDBC backend of the HA mode: shared offset storage + leader election on **any** JDBC database (**no Solon**)    |
+| `cdc-ha-zookeeper` | spi, curator, jackson                      | the ZooKeeper backend of the HA mode: shared offset storage + leader election (**no Solon**)                        |
+| `cdc-ha-redis`     | spi, jedis                                 | the Redis backend of the HA mode: shared offset storage + leader election (**no Solon**)                             |
+| `cdc-capture`      | model, spi, mq, mysql, solon | Solon application #1: capture + publish (shaded jar)                                                          |
+| `cdc-sink`         | model, spi, mq, solon | Solon application #2: consume + land (shaded jar); the built-in landing is `log`                                  |
+| `cdc-sink-jdbc`    | spi, model, mysql-connector-j | the **generic JDBC landing** of the sink (**add-on jar**): the table of the destination is built out of the schema of the source, the rows are upserted by the primary key |
+| `cdc-sink-postgresql` | spi, model, cdc-sink-jdbc, postgresql | the **PostgreSQL landing** of the sink (**add-on jar**): the fast path of `COPY`, the types of PostgreSQL and the DDL of MySQL translated |
+| `cdc-sink-es`      | spi, model, elasticsearch-rest-client | the **Elasticsearch landing** of the sink (**add-on jar**): the bulk API, the mapping derived from the schema of the source |
+
+The dependency direction is one-way and acyclic: `cdc-model ← cdc-spi ← cdc-capture`,
+`cdc-model ← cdc-mq ← cdc-capture`, `cdc-model ← cdc-spi ← cdc-mq-{kafka,redis,rocketmq}`,
+`cdc-mysql → cdc-capture`, and `cdc-sink` only depends on `cdc-model` + `cdc-spi` + `cdc-mq` (capture
+and sink do not depend on each other, so they can be deployed and scaled separately). The landings
+are add-on jars on the other side of the same arrow: they depend on `cdc-spi` (and `cdc-model`),
+never on `cdc-sink`.
+
+`cdc-spi` depends on nothing but `cdc-model`: an implementation of an extension point (an offset
+storage for etcd, an election for redis, a message queue for Pulsar, ...) only needs that one
+module, not the whole application.
+
+**The `cdc-ha-*` modules are the backends of the HA mode, and they are add-on jars.** Each one
+implements the two contracts of the SPI — the shared offset storage and the leader election — on
+top of one system, and the capture picks the backend by name
+(`--cdc.capture.offset-store=zookeeper`, `--cdc.capture.ha.elector=jdbc`). They are
+interchangeable: a deployment that runs `cdc-ha-zookeeper` today and `cdc-ha-etcd` tomorrow only
+changes the configuration. The name of the backend is the name of the system, not of the module:
+the **type** stays `zookeeper` (or `etcd`), whatever the jar is called. The `jdbc` backend is the
+one exception: it covers a whole family of databases (MySQL, PostgreSQL, ...), and **the JDBC URL
+decides which one** — see [High availability](#high-availability-leader-election).
+
+**The capture does not depend on any backend**: the fat jar ships the file offset storage and no
+election, so the default deployment has **no HA** at all. The backends are put into the `lib/`
+directory next to the jar (see [High availability](#high-availability-leader-election)), and the
+launcher puts that directory on the classpath. The capture discovers them with the `ServiceLoader`,
+so a backend of your own works the same way — one jar, one service file, no code change.
+
+**The `cdc-mq-*` modules are the implementations of the message queue, and they follow the same
+rule.** **No implementation is built in: they are all add-on jars** (`cdc-mq-kafka.jar`,
+`cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`; each of them bundles its client, so a single jar is
+enough). The type of the queue is therefore required, and the applications pick the
+implementation by name (`--cdc.capture.mq.type=rocketmq`, `--cdc.sink.mq.type=rocketmq`) and read
+the options of the implementation from their own namespace
+(`--cdc.capture.mq.options.namesrv=...`), so a configuration can carry the options of several
+implementations at the same time and every one of them ignores the keys it does not know.
+
+**The landing of the sink follows the same rule.** The built-in one is `log` (the changes are
+written to the log), the others are add-on jars that are dropped into the `lib/` directory of the
+sink (`--cdc.sink.sink.type=jdbc`, the options of the implementation are read from
+`cdc.sink.sink.options.*`). Three of them ship with the project:
+
+| Jar                       | Type         | What it does                                                                                           |
+| ------------------------- | ------------ | ------------------------------------------------------------------------------------------------------ |
+| `cdc-sink-jdbc.jar`       | `jdbc`       | the generic landing: any JDBC database, the dialect is detected from the live connection               |
+| `cdc-sink-postgresql.jar` | `postgresql` | the specialized landing: the fast path of `COPY`, the types of PostgreSQL, the DDL of MySQL translated |
+| `cdc-sink-es.jar`         | `es`         | the landing in Elasticsearch: the bulk API, the mapping derived from the schema of the source          |
+
+The contract of the landing is the fourth extension point of the SPI — see
+[Extension points](#extension-points-java-spi).
+
+---
+
+## Quick start (local MySQL + Redis Streams)
+
+The Redis Streams implementation of the message queue needs nothing but a Redis
+(`docker run -d --name redis -p 6379:6379 redis:7-alpine`); it is the shortest way to see the whole
+pipeline run locally.
+
+### 1. Prepare the account
+
+```bash
+CREATE DATABASE IF NOT EXISTS demo;
+CREATE TABLE demo.t_order(
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  order_no VARCHAR(64) NOT NULL,
+  amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000,
+  qty INT NOT NULL DEFAULT 0,
+  born_at DATETIME(3) NULL, pay_date DATE NULL, biz_time TIME(3) NULL,
+  payload VARBINARY(64) NULL, note TEXT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'new',
+  PRIMARY KEY(id), UNIQUE KEY uk_order_no(order_no)) ENGINE=InnoDB;
+
+-- capture account: it must be able to read the binlog and read the table schema
+CREATE USER IF NOT EXISTS 'cdc'@'%' IDENTIFIED BY 'cdc123';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc'@'%';
+GRANT SELECT ON *.* TO 'cdc'@'%';          -- ← without this line the schema cannot be read and the rows are dropped by the schema guard
+FLUSH PRIVILEGES;
+```
+
+> **Granting only the REPLICATION privileges is not enough**: the column names are not in the
+> binlog, so they have to come from JDBC `DatabaseMetaData`. Without the SELECT privilege
+> `getColumns()` returns empty, and the schema guard then decides
+> "binlog column count ≠ jdbc column count" and **drops** these rows (dropping is preferable to
+> misaligning them). The `schema.mismatch` / `schema.skipped` values in `/status` are exactly
+> this counter.
+
+### 2. Start capture
+
+```bash
+./mvnw clean install -DskipTests
+
+# The implementation of the message queue is an add-on: no implementation is built in, the jar
+# is dropped into the lib/ directory (the launcher puts that directory on the classpath).
+mkdir -p cdc-capture/lib cdc-sink/lib
+cp cdc-mq-redis/target/cdc-mq-redis.jar cdc-capture/lib/
+cp cdc-mq-redis/target/cdc-mq-redis.jar cdc-sink/lib/
+
+./cdc-capture/bin/cdc-capture \
+  --cdc.capture.mysql.host=127.0.0.1 \
+  --cdc.capture.mysql.username=cdc --cdc.capture.mysql.password=cdc123 \
+  --cdc.capture.mysql.server-id=10001 \
+  --cdc.capture.mysql.include-databases=demo \
+  --cdc.capture.mq.type=redis --cdc.capture.mq.options.host=127.0.0.1 \
+  --cdc.capture.offset-options.path=./data/cdc-offset.json
+```
+
+When `--cdc.capture.mysql.binlog-filename/position` is not passed:
+resume from the offset file first → if there is no offset file, start from the current position of
+MySQL ("from now on").
+
+This is the **default deployment**: one capture, a local file offset, no HA. The HA mode needs a
+backend jar in the `lib/` directory and the launcher, which puts that directory on the classpath
+(see [High availability](#high-availability-leader-election)).
+
+### 3. Start sink
+
+```bash
+./cdc-sink/bin/cdc-sink \
+  --cdc.sink.mq.type=redis --cdc.sink.mq.options.host=127.0.0.1 \
+  --cdc.sink.mq.env=PROD
+```
+
+### 4. Generate some data
+
+```bash
+INSERT INTO demo.t_order(order_no,amount,qty,born_at,pay_date,biz_time,payload,note)
+VALUES('A001',12345.6789,3,'2024-01-15 13:45:30.123','2024-01-15','13:45:30.123',UNHEX('DEADBEEF'),'hello');
+UPDATE demo.t_order SET amount=999.0001,qty=9 WHERE order_no='A001';
+DELETE FROM demo.t_order WHERE order_no='A001';
+```
+
+The sink log prints:
+
+```bash
+[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=1 ts=1796098345000
+  row={"id":1,"order_no":"A001","amount":12345.6789,"qty":3,
+       "born_at":"2024-01-15T13:45:30.123000Z","pay_date":"2024-01-15",
+       "biz_time":"13:45:30.123000Z","payload":"3q2+7w==","note":"hello",
+       "status":"new","f_ts":1796098345423}
+```
+
+Those lines are written by the built-in landing `log` (`cdc.sink.sink.type`, the default): it proves
+the whole pipeline without a destination. A real destination (a JDBC database, Elasticsearch, an
+Iceberg table, ...) is an add-on jar in the `lib/` directory of the sink — see
+[the landings of the sink](#the-landings-of-the-sink).
+
+**What the Redis Streams look like**: the CDC topic is the key of the stream
+(`flink.demo.t_order`), the body is the field `body`, the key of the message is the field `key` and
+every header becomes a field of its own (the same way the Kafka implementation puts them into the
+headers of the record):
+
+```bash
+XRANGE flink.demo.t_order - +
+1) 1) "1755000000000-0"
+   2) 1) "body"
+      2) "{\"op\":0,\"row\":{\"id\":1,\"order_no\":\"A001\",...}}"
+      3) "key"
+      4) "1"
+      5) "cdc.db"
+      6) "demo"
+      7) "cdc.table"
+      8) "t_order"
+```
+
+The topics that have been published are also written into a sorted set (`cdc:topics`): Redis has no
+topic directory, so that set is what the consumer resolves its subscription pattern from. The score
+of a topic is the time of its last message, so the topics that are not published any more can be
+cleaned up (see `registry-ttl-seconds`).
+
+### 5. Switch to Kafka
+
+The wire format stays exactly the same, only the transport layer changes. The Kafka
+implementation is an **add-on jar** as well: it is dropped into the `lib/` directory next to the
+capture and the sink (the launcher puts that directory on the classpath).
+
+```bash
+cp cdc-mq-kafka/target/cdc-mq-kafka.jar cdc-capture/lib/
+cp cdc-mq-kafka/target/cdc-mq-kafka.jar cdc-sink/lib/
+```
+
+```bash
+# capture
+--cdc.capture.mq.type=kafka --cdc.capture.mq.options.bootstrap-servers=10.0.0.9:9092 \
+--cdc.capture.mq.options.topic-partitions=4
+# sink
+--cdc.sink.mq.type=kafka --cdc.sink.mq.options.bootstrap-servers=10.0.0.9:9092 \
+--cdc.sink.mq.group-id=cdc-sink
+```
+
+When the topic does not exist, capture creates it automatically (partition count =
+`topic-partitions`), and **the number of partitions is the concurrency ceiling of the sink**.
+
+### 6. Switch to RocketMQ
+
+The RocketMQ implementation is an **add-on jar** as well: it is dropped into the `lib/` directory
+next to the capture and the sink (the launcher puts that directory on the classpath).
+
+```bash
+cp cdc-mq-rocketmq/target/cdc-mq-rocketmq.jar cdc-capture/lib/
+cp cdc-mq-rocketmq/target/cdc-mq-rocketmq.jar cdc-sink/lib/
+```
+
+Then the same two processes, with a different type and the options of the implementation:
+
+```bash
+# capture
+--cdc.capture.mq.type=rocketmq --cdc.capture.mq.options.namesrv=10.0.0.9:9876
+# sink
+--cdc.sink.mq.type=rocketmq --cdc.sink.mq.options.namesrv=10.0.0.9:9876 \
+--cdc.sink.mq.group-id=cdc-sink
+```
+
+Two things differ from Kafka on the wire, and both are handled by the implementation:
+
+- **RocketMQ does not accept dots in the name of a topic** (`flink.demo.t_order` is not a legal
+  name). The implementation maps the CDC topic to a physical one by replacing the dots with
+  dashes (`flink-demo-t_order`) and maps it back when it consumes, so the topic of the CDC topic
+  space stays the same. The separator is configurable (`topic-separator`).
+- **RocketMQ has no key based routing**: `Message.setKeys(...)` alone does not choose the queue.
+  The implementation selects the queue by the key (the primary key of the row), so **the changes
+  of one row keep their order** — the same guarantee the partition assignment gives in Kafka.
+
+The consumer of the sink takes the topics from the name server, so a topic that appears while the
+sink runs is picked up by the periodic refresh (a poll of the name server every ten seconds). A
+topic that was just created only reaches the name server when the broker registers it (every
+thirty seconds), so the first changes of a new table can wait up to forty seconds before the sink
+consumes them — the messages are not lost, they are just late.
+
+---
+
+## Wire format contract
+
+### Topic
+
+```bash
+flink.<db>.<table>            env=PROD
+flink.test.<db>.<table>      env=TEST
+flink.<db>.ddl               database-level DDL (CREATE/DROP DATABASE, no target table)
+```
+
+The topic space is the same for every implementation. A broker that does not accept dots in the
+name of a topic (RocketMQ) maps it to a physical name — `flink.<db>.<table>` becomes
+`flink-<db>-<table>` — and maps it back when it consumes, so the contract of the topic does not
+change.
+
+### Body
+
+```bash
+{"op":2,"row":{"id":1,"order_no":"A001","amount":999.0001,"qty":9,"f_ts":1700000000000}}
+```
+
+- `op` is a JSON number: `0=INSERT` `1=UPDATE_BEFORE` `2=UPDATE_AFTER` `3=DELETE` `4=DDL`.
+- **An UPDATE only emits `op=2`, never `op=1`** (emitting one extra record would double the
+  downstream upsert).
+- The key order of `row` = the column order of the table, and `f_ts` is **last** (materialization
+  time, epoch millis).
+- NULL columns in `row` **keep their key** (`"col":null`), they are not omitted.
+- DECIMAL is an exact decimal and **never uses scientific notation** (`12345.6789` rather than
+  `1.23456789E+4`).
+
+### Key
+
+= the primary key column values joined with `|` (`"1001|2024-01-15"`). When the table has no
+primary key it can degrade to all columns or null
+(`--cdc.capture.mysql.key-strategy=PK|ALL|NONE`).
+The key decides the partition assignment: **rows with the same primary key always land in the same
+partition**, so a single-row change never gets reordered.
+
+### Headers
+
+The body carries **only the values of a row**, so everything that surrounds them is put into the
+headers (a consumer that only reads the value is completely unaffected):
+
+| header       | content                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------------------------------- |
+| `cdc.db`     | the database name                                                                                         |
+| `cdc.table`  | the table name                                                                                            |
+| `cdc.op`     | the ASCII number `"0"`~`"4"`                                                                              |
+| `cdc.offset` | the JSON string `{"file":"binlog.000004","position":25969,"eventTs":1796098345000}`                       |
+| `cdc.gtid`   | the current GTID (an empty string when GTID is disabled)                                                  |
+| `cdc.ts`     | the binlog event timestamp (epoch millis) — this is not the same thing as the materialization time `f_ts` |
+| `cdc.ddl`    | the raw DDL text (DDL records only)                                                                       |
+| `cdc.schema` | the schema of the table (the columns and the primary key)                                                 |
+
+### The schema of the table
+
+The body carries **the values of a row and nothing else**: a value alone cannot tell a date from
+a text, and it does not say which column is the primary key. A landing that writes into a database
+needs both, so the capture publishes the **schema of the table** in the `cdc.schema` header — the
+body stays byte for byte the same, and a consumer that ignores the headers is not affected.
+
+```json
+{"columns":[{"name":"id","type":"BIGINT","nullable":false,"primaryKey":true,"unsigned":true},
+            {"name":"amount","type":"DECIMAL","precision":18,"scale":4,"nullable":false},
+            {"name":"created_at","type":"DATETIME","fsp":3,"nullable":true}],
+ "primaryKeys":["id"]}
+```
+
+- `type` is the **normalized family** of the type of MySQL: `TINYINT SMALLINT INT BIGINT DECIMAL
+  FLOAT DOUBLE CHAR VARCHAR TEXT BLOB DATE DATETIME TIME YEAR JSON ENUM SET BIT GEOMETRY UNKNOWN`;
+- `length` (the characters of a text, the bytes of a binary), `precision` and `scale` (of a
+  decimal), `fsp` (the fractional seconds of a temporal) are only there when the type has them;
+- `nullable`, `primaryKey` and `unsigned` are the flags of the column;
+- `primaryKeys` are the columns of the primary key, in the order of the key.
+
+The header is **not** on the DDL records (a DDL carries its own statement). A message that comes
+from an older capture has no such header: the landing falls back to inferring the schema from the
+values (see [the landings of the sink](#the-landings-of-the-sink)).
+
+### Value rendering rules
+
+| MySQL type                           | JSON                                                                                            |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| INT / SMALLINT / TINYINT / MEDIUMINT | number                                                                                          |
+| BIGINT                               | number; UNSIGNED is reinterpreted as unsigned (the connector decodes it signed, the capture turns it back) |
+| FLOAT / DOUBLE                       | number                                                                                          |
+| DECIMAL / NUMERIC                    | **exact decimal**, scientific notation is forbidden                                             |
+| DATE                                 | `"yyyy-MM-dd"`                                                                                  |
+| DATETIME / TIMESTAMP                 | `"yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'"` (3 fractional digits when fsp=0)                            |
+| TIME                                 | `"HH:mm:ss.SSSSSSZ"` (a TIME can be negative or >24h, it is rendered from the raw millis)       |
+| YEAR                                 | number                                                                                          |
+| CHAR/VARCHAR/TEXT/ENUM/SET           | string                                                                                          |
+| BINARY/VARBINARY/BLOB/JSON/GEOMETRY  | **base64 string**                                                                               |
+| NULL                                 | `null` (the key is kept)                                                                        |
+
+---
+
+## Configuration
+
+There are three configuration sources, from the lowest to the highest priority:
+the `app.yml` on the classpath → an external configuration file (`-Dcdc.config=/path/app.yml` or
+the environment variable `CDC_CONFIG`) → the command line arguments
+(`--cdc.capture.mysql.host=...`).
+
+### capture (`cdc.capture.*`)
+
+| Option                                                  | Default                  | Description                                                                                                                                                              |
+| ------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cdc.capture.mysql.host` / `port`                       | `127.0.0.1` / `3306`     | the address of the source database                                                                                                                                       |
+| `cdc.capture.mysql.username` / `password`               | —                        | the account (needs REPLICATION SLAVE/CLIENT + SELECT)                                                                                                                    |
+| `cdc.capture.mysql.server-id`                           | `10001`                  | the replica server-id, **it must differ from the other replicas on the same master and must not equal the server-id of the master**                                      |
+| `cdc.capture.mysql.binlog-filename` / `binlog-position` | empty                    | the explicit starting position; when empty it falls back to "offset file → current position"                                                                             |
+| `cdc.capture.mysql.gtid-set`                            | empty                    | when it is not empty, switch to GTID mode; it is the position of the **first** start — the capture adds the GTIDs it executes to it, and on a restart the set of the offset storage is merged into it |
+| `cdc.capture.mysql.include-databases`                   | empty                    | the databases to include, **comma separated**, empty = all. **DDL goes through this filter as well** (database-level DDL is judged by the database only, table-level DDL by database + table) |
+| `cdc.capture.mysql.include-tables` / `exclude-tables`   | empty                    | table-level filtering, **comma separated**, supports `db.table` and `*` wildcards                                                                                        |
+| `cdc.capture.mysql.key-strategy`                        | `PK`                     | `PK` / `ALL` / `NONE`                                                                                                                                                    |
+| `cdc.capture.mq.type`                                   | (required)               | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` (`cdc-mq-kafka.jar`, `cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`) |
+| `cdc.capture.mq.env`                                    | `PROD`                   | `PROD` / `TEST`, decides the topic naming                                                                                                                                |
+| `cdc.capture.mq.options.*`                              | —                        | the options of the implementation, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                  |
+| `cdc.capture.queue-size`                                | `8192`                   | the bounded queue between the binlog thread and the publishing thread (unit: transaction batches)                                                                        |
+| `cdc.capture.progress-log-interval-ms`                  | `60000`                  | how often the progress line is written to the log (ms), `0` switches it off                                                                                             |
+| `cdc.capture.offset-persist`                            | `true`                   | whether the offset is persisted                                                                                                                                          |
+| `cdc.capture.offset-store`                              | `file`                   | the implementation of the offset storage: `file` (local file, single instance, the only built-in one), `jdbc` (a table of a JDBC database), `zookeeper` (a znode) or `redis` (a hash); the last three are **required by the HA mode** and need their add-on jar in `lib/`; any other Java SPI implementation works too |
+| `cdc.capture.offset-options.*`                          | —                        | the options of the offset storage, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                   |
+| `cdc.capture.ha.enabled`                                | unset                    | `true`/`false` forces the HA mode on/off; when it is unset, the mode is on as soon as an election is configured (it requires a **shared** offset storage)                   |
+| `cdc.capture.ha.elector`                                | empty                    | the implementation of the leader election: `jdbc` (the advisory lock of a JDBC database), `zookeeper` (the ephemeral nodes), `redis` (a lease on a key) or any other Java SPI implementation; empty = no election, the HA mode is off; the backends are add-on jars in `lib/` |
+| `cdc.capture.ha.lock-name`                              | empty                    | the name of the lock; empty means `cdc-capture:<host>:<port>`, derived from the address of the source                                                                        |
+| `cdc.capture.ha.options.*`                              | —                        | the options of the leader election, they depend on the implementation                                                                                                    |
+| `cdc.capture.ha.retry-interval`                         | `5000`                   | how often a standby tries to take the lock (ms)                                                                                                                            |
+| `cdc.capture.ha.lease-check-interval`                   | `5000`                   | how often the leader verifies that it still holds the lock (ms)                                                                                                           |
+
+### sink (`cdc.sink.*`)
+
+| Option                          | Default          | Description                                                                                   |
+| ------------------------------- | ---------------- | --------------------------------------------------------------------------------------------- |
+| `cdc.sink.mq.type`              | (required)       | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` |
+| `cdc.sink.mq.group-id`          | `cdc-sink`       | the consumer group; **the several replicas of the same group are the horizontal concurrency** |
+| `cdc.sink.mq.env`               | `PROD`           | it must stay consistent with capture, otherwise the topics do not match                       |
+| `cdc.sink.mq.topics`            | empty            | the explicitly subscribed topics; when empty, the matching follows `topic-pattern`            |
+| `cdc.sink.mq.topic-pattern`     | `^flink\..*`     | the topic matching rule                                                                       |
+| `cdc.sink.mq.options.*`         | —                | the options of the implementation, they depend on the implementation (see [Extension points](#extension-points-java-spi)) |
+| `cdc.sink.sink.type`            | `log`            | the implementation of the landing: `log` (the changes are written to the log, the only built-in one) or any other implementation of the Java SPI (`jdbc`, `postgresql`, `es`, ...); the ones that are not built in are add-on jars in `lib/` |
+| `cdc.sink.sink.options.*`       | —                | the options of the landing, they depend on the implementation (see [Extension points](#extension-points-java-spi)) |
+| `cdc.sink.poll-timeout-ms`      | `1000`           | the timeout of a single poll                                                                  |
+| `cdc.sink.retry-backoff-ms`     | `1000`           | the base backoff used to retry a failed processing (exponential backoff, capped at 30s)       |
+| `cdc.sink.progress-log-interval-ms` | `60000`      | how often the progress line is written to the log (ms), `0` switches it off                  |
+| `cdc.sink.poison-policy`        | `skip`           | what to do with a message that cannot be decoded (a poison message): `skip` (the default: it is logged, counted and skipped, so that the partition is not blocked) or `block` (the batch is retried in place, the partition waits for an operator) |
+| `cdc.sink.dead-letter-dir`      | `./data/dead-letter` | the directory of the dead letter: a message that cannot be decoded is written there (one file per message), so that it is not lost when the sink skips it; empty -> the message is only logged and counted |
+
+---
+
+## Security of the connection (TLS and ACL)
+
+The connections to the brokers (the message queue, the shared offset storage, the leader election)
+can be encrypted and authenticated. Each implementation has its own options, but they follow the
+same shape.
+
+**Kafka** — the properties of the client of Kafka are handed over as they are (see
+[the options of an implementation](#the-options-of-an-implementation)), so the TLS of the transport
+and the SASL of the ACL are configured that way:
+
+```yaml
+cdc:
+  capture:
+    mq:
+      options:
+        security.protocol: SASL_SSL
+        ssl.truststore.location: /etc/cdc/truststore.jks
+        ssl.truststore.password: changeit
+        sasl.mechanism: SCRAM-SHA-512
+        sasl.jaas.config: "org.apache.kafka.common.security.scram.ScramLoginModule required username=\"cdc\" password=\"secret\";"
+```
+
+**Redis** (the message queue over Redis Streams and the backends of the HA mode) — the files of
+the deployment are named:
+
+```yaml
+cdc:
+  capture:
+    mq:
+      options:
+        tls: true
+        tls-ca-file: /etc/cdc/ca.pem          # the authority that signed the certificate of the server
+        tls-cert-file: /etc/cdc/client.pem    # the certificate of the client (a mutual TLS)
+        tls-key-file: /etc/cdc/client.key     # its private key (the PKCS#8 form)
+        tls-verify-hostname: true             # the name of the host has to match the certificate
+```
+
+- `tls-ca-file` is a PEM file with one or more certificates; without it the truststore of the JVM is
+  used (`javax.net.ssl.trustStore` or the `cacerts` of the JDK), so a deployment that already
+  configures the JVM does not have to name the files again;
+- `tls-cert-file` and `tls-key-file` are only needed for a **mutual TLS**; the certificate of the
+  client is the one the server asks for;
+- `tls-verify-hostname` is on by default: it is what checks the name of the host against the
+  certificate of the server. A deployment that talks to a broker behind an address that does not
+  match its certificate has to turn it off explicitly.
+
+The private key is read in the **PKCS#8** form (`openssl pkcs8 -topk8 -in client.key -out
+client-pkcs8.key`), and it never leaves the heap: the keystore that holds it is built in memory
+with a throwaway password.
+
+**ZooKeeper** (the backends of the HA mode) — the credential of the digest scheme authenticates the
+client, and the ACL of the nodes is bound to it:
+
+```yaml
+cdc:
+  capture:
+    offset-store: zookeeper
+    offset-options:
+      connect: 10.0.0.9:2182           # the secure port of the ensemble
+      username: cdc                   # the user of the digest authentication
+      auth: the-password-of-the-user
+      tls: true
+      tls-ca-file: /etc/cdc/ca.pem
+    ha:
+      elector: zookeeper
+      options:
+        connect: 10.0.0.9:2182
+        username: cdc
+        auth: the-password-of-the-user
+        tls: true
+        tls-ca-file: /etc/cdc/ca.pem
+```
+
+- `username` and `auth` have to be set **together**: the credential of the digest scheme is
+  `username:auth`, and a half-configured credential would leave the nodes of the backend open to
+  everyone, so the backend refuses to start;
+- with a credential, the ACL of the nodes is derived from it: the node belongs to the user of the
+  credential (`auth:cdc:cdrwa`), the parents included. The identity is expanded by the server out
+  of the credential that the client proved, so it does not depend on the algorithm of the digest;
+- without a credential the nodes are open to everyone (`world:anyone`), like they were before;
+- `acl` sets the ACL of the nodes by hand: the entries are separated by `;` and an entry is
+  `scheme:id:permissions`, e.g. `auth:cdc:cdrwa` (the identity of the client that is authenticated,
+  whatever the user is) or `digest:cdc:<hash>:cdrwa`, where the hash is
+  `base64(sha1("cdc:password"))`. The permissions are the letters `c` (create), `d` (delete), `r`
+  (read), `w` (write) and `a` (admin), separated by commas or concatenated;
+- the provider of the digest scheme is built into ZooKeeper since 3.5 and it is enabled by default,
+  so a recent ensemble needs nothing; an older one needs
+  `authProvider.1=org.apache.zookeeper.server.auth.DigestAuthenticationProvider` in its `zoo.cfg`.
+  Without it the server cannot bind the nodes to an identity and refuses to create them: the
+  backend reports the failure instead of leaving the nodes open to everyone;
+- the options of the TLS are the ones of the other implementations (`tls`, `tls-ca-file`,
+  `tls-cert-file`, `tls-key-file`, `tls-verify-hostname`).
+
+Unlike the other implementations, the private key of the client of ZooKeeper ends up on the disk:
+the client only accepts the key material as **files** (a keystore and a truststore), it knows
+nothing about an `SSLContext`. The material is therefore written as two PKCS#12 files in a
+temporary directory that only the user of the process can read, and that is removed when the
+process stops. The private key is on the disk for as long as the process runs.
+
+**RocketMQ** — the broker is told to use TLS (`tls: true`), and the ACL is configured with the
+credentials of the deployment:
+
+```yaml
+cdc:
+  capture:
+    mq:
+      options:
+        tls: true
+        acl-access-key: AK
+        acl-secret-key: SK
+```
+
+The hook of the ACL lives in the jar `rocketmq-acl`, which is **not a dependency** of the add-on
+`cdc-mq-rocketmq` (the jar is not published for the version of the client that is used here). The
+deployment that needs the ACL drops the jar into the `lib/` directory next to the application and
+names the class of the hook with `acl-hook-class` (the default is
+`org.apache.rocketmq.acl.common.AclClientRPCHook`). The hook is built out of that class with the
+access key and the secret key, in the first of the three ways that fit:
+
+1. a constructor with the two strings;
+2. a constructor with a single argument whose type has a constructor with the two strings (that is
+   how the hook of RocketMQ takes its `SessionCredentials`);
+3. a constructor without arguments, followed by `setAccessKey` and `setSecretKey`.
+
+Without the jar in `lib/` the capture fails with a message that says so, instead of connecting to the
+broker without the credentials.
+
+**The instance name of RocketMQ carries the pid of the process.** The broker keeps a registry of the
+clients, and a client that shows up with the id of a client that is already there replaces it (the
+old one is kicked). The id of a client is its address and its instance name, so two replicas of the
+same job on the same host would fight over that entry of the registry. The pid is therefore part of
+the instance name — the same convention the client of RocketMQ uses for its own default.
+
+---
+
+## High availability (leader election)
+
+The binlog dump of a MySQL instance is **one ordered stream**: it cannot be sharded, so only one
+capture process may read it at a time. But the capture process itself is a single point of failure —
+when it dies, nothing captures until it comes back.
+
+The HA mode solves this: **several replicas of the same capture job are deployed, they compete for
+the lock of the coordination database, and exactly one of them captures.** The others wait in
+standby and take over within seconds when the leader dies.
+
+```text
+  replica A ─┐
+              ├──► GET_LOCK('cdc-capture:10.0.0.9:3306') ──► the winner captures the stream
+  replica B ─┘            │                                     the others poll every retry-interval
+                           └── the lock is released automatically when the connection dies
+```
+
+(the lock of MySQL is shown here; PostgreSQL offers the same semantics with its advisory lock,
+see [the JDBC backend](#the-jdbc-backend))
+
+**The capture ships without any HA backend**: the fat jar contains the file offset storage and
+nothing else, so a default deployment captures alone and stores its offset in a local file. The
+backends are **add-on jars** — `cdc-ha-jdbc` for the JDBC databases, `cdc-ha-zookeeper` for
+ZooKeeper — that are dropped into the `lib/` directory next to the jar:
+
+```text
+  cdc-capture/
+    cdc-capture.jar          the capture (the file offset storage, no election)
+    lib/
+      cdc-ha-jdbc.jar        ← the JDBC backend: the advisory lock + the shared table
+```
+
+The launcher puts that directory on the classpath and the capture finds the backends with the
+`ServiceLoader`. Asking for a backend whose jar is not there fails at startup with the list of the
+types that **are** on the classpath, instead of capturing alone without noticing.
+
+### When the HA mode is on
+
+The mode is on **as soon as a leader election is configured**: `ha.elector=jdbc` (or `zookeeper`,
+or any other implementation) means "the replicas of this job elect one leader among them", so the
+capture competes for the lock instead of capturing right away. There is no second switch to
+remember, and the backends of the SPI do not have to be enabled one by one.
+
+`ha.enabled` is still there to force the decision: `true` turns the mode on (the named lock of the
+source MySQL when no backend is configured), `false` turns it off even when an election is
+configured. It is not set by default, so the rule above applies.
+
+Why the election and not the shared offset storage? A shared offset storage alone does not mean
+that several replicas are deployed — a single instance may use it too, to keep the offset outside of
+the container. The election is the explicit statement. The distinction matters, because the default
+name of the lock is derived from the address of the source: two **different** jobs on the same
+source MySQL would compete for the same lock, and the loser would wait in standby forever. Deriving
+the mode from the election keeps that constraint inside the deployments that asked for it.
+
+### The JDBC backend
+
+The capture already depends on the source MySQL, so no extra infrastructure (etcd / ZooKeeper) is
+needed to coordinate through it. The named lock of MySQL (`GET_LOCK(name, timeout)`) is a
+**connection scoped** lock: it is released automatically when the connection is closed or broken —
+exactly the lease semantics a failover needs (a crashed leader releases the lock without any
+cleanup). The implementation is in the add-on jar `cdc-ha-jdbc`, which has to be in the `lib/`
+directory of the capture.
+
+The leader verifies the lock periodically (`IS_USED_LOCK()` vs `CONNECTION_ID()`): the lock has to be
+held **by that very connection**. A broken connection means the lock is gone → the leadership is
+considered lost.
+
+**The backend is not tied to MySQL.** The same jar works with any JDBC database that offers a
+session scoped advisory lock, and **the JDBC URL decides which one is used** — there is no
+`dialect=` option to set:
+
+| the JDBC URL                        | the database  | the lock                                              |
+| ----------------------------------- | ------------- | ----------------------------------------------------- |
+| `jdbc:mysql://…`                    | MySQL         | `GET_LOCK(name, 0)` / `IS_USED_LOCK(name)`            |
+| `jdbc:postgresql://…`               | PostgreSQL    | `pg_try_advisory_lock(key)` / `pg_advisory_unlock(key)` |
+
+The detection is done on the **live connection** (`DatabaseMetaData.getDatabaseProductName()`), the
+URL is only the fallback, so a URL that is rewritten by a proxy or a connection pool cannot lead to
+the wrong dialect. The PostgreSQL advisory lock is keyed by a 64 bit integer, so the name of the
+lock is hashed into one (FNV-1a) — the same name always gives the same key, in every replica and in
+every JVM.
+
+The offset storage and the election are two separate objects, but they talk to the **same database**
+by default: the options of both name the same URL, so the lock and the offset live together.
+
+A ZooKeeper ensemble can be used instead (see [the ZooKeeper alternative](#the-zookeeper-alternative)):
+it is the right choice when the deployment already runs one, or when the source MySQL must not carry
+the coordination.
+
+### The shared offset
+
+A takeover only works if the new leader continues **exactly where** the old one stopped. A local
+file would leave the standby with a stale (or missing) position: it would either replay a part of
+the stream or skip a part of it. So the HA mode requires a **shared** offset storage — the one of
+the JDBC backend is `offset-store=jdbc`: one row per source in a table of the coordination database
+(`offset-store=zookeeper` stores it in a znode instead). The capture checks that the storage is
+shared and refuses to start otherwise (a local file would silently break the failover).
+
+```sql
+-- MySQL
+CREATE DATABASE IF NOT EXISTS cdc;
+CREATE TABLE cdc.cdc_offset (
+  source_id       VARCHAR(191) NOT NULL,   -- the identity of the stream, "10.0.0.9:3306"
+  binlog_file     VARCHAR(255) NOT NULL DEFAULT '',
+  binlog_position BIGINT       NOT NULL DEFAULT 0,
+  gtid            VARCHAR(4096) NOT NULL DEFAULT '',
+  event_ts        BIGINT       NOT NULL DEFAULT 0,
+  epoch           BIGINT       NOT NULL DEFAULT 0,   -- the fencing token
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset TO 'cdc'@'%';
+```
+
+```sql
+-- PostgreSQL (the same table, the schema replaces the database)
+CREATE SCHEMA IF NOT EXISTS cdc;
+CREATE TABLE cdc.cdc_offset (
+  source_id       VARCHAR(191) NOT NULL,
+  binlog_file     VARCHAR(255) NOT NULL DEFAULT '',
+  binlog_position BIGINT       NOT NULL DEFAULT 0,
+  gtid            VARCHAR(4096) NOT NULL DEFAULT '',
+  event_ts        BIGINT       NOT NULL DEFAULT 0,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+);
+
+GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset TO 'cdc';
+```
+
+The schema and the table are created automatically when the account is allowed to
+(`offset-options.auto-create=true`); with the grant above the DDL has to be done once by an
+administrator. The name of the schema (`cdc`) and of the table (`cdc_offset`) are configurable
+(`offset-options.schema` / `offset-options.table`).
+
+### The fencing token
+
+Every leadership term gets its own `epoch`, which is bumped when the term starts. The offset is
+written with `WHERE epoch = ?`: a leader that has been replaced **cannot** overwrite the offset of
+the new leader — the write is rejected and the publisher stops delivering immediately. Without it a
+late write of the old leader could move the offset backwards and the new leader would replay a part
+of the stream.
+
+### The ZooKeeper alternative
+
+`offset-store=zookeeper` and `ha.elector=zookeeper` move both the election and the shared offset
+into a ZooKeeper ensemble. Nothing of the capture changes: the two implementations are found with
+the Java SPI like any other one. They live in the module `cdc-ha-zookeeper` (the ZooKeeper backend
+of the HA mode), whose jar has to be in the `lib/` directory of the capture.
+
+```yaml
+cdc:
+  capture:
+    ha:
+      elector: zookeeper
+      lock-name: /cdc/10.0.0.9:3306/election   # the path of the znode
+      options:
+        connect: 10.0.0.9:2181
+        session-timeout-ms: 10000
+    offset-store: zookeeper
+    offset-options:
+      connect: 10.0.0.9:2181
+      path: /cdc/10.0.0.9:3306/offset
+```
+
+- **the election** uses the standard recipe of ZooKeeper: every candidate creates an *ephemeral
+  sequential* znode under the root of the election, and the candidate with the **lowest sequence
+  number** is the leader. The node dies with the session of its client, so a crashed leader
+  releases the leadership without any cleanup;
+- **the shared offset** is one persistent znode that holds the offset and the epoch as JSON. The
+  `dataVersion` of the znode is the counterpart of the `WHERE epoch = ?` of MySQL: it is the token
+  of a compare-and-set, so a leader that has been replaced cannot overwrite the offset of the new
+  one either.
+
+```text
+  /cdc/10.0.0.9:3306/election/c-0000000001     the leader (ephemeral)
+  /cdc/10.0.0.9:3306/election/c-0000000002     a standby (ephemeral)
+  /cdc/10.0.0.9:3306/offset                    {"epoch":7,"file":"mysql-bin.000004","position":25969}
+```
+
+**The nodes are protected** by the ACL of the backend: with a credential (`username` / `auth`), the
+znode of the offset and the znodes of the election belong to the user of that credential — and the
+parents that the backend creates are protected too, without them an anonymous client would be able
+to replace the whole subtree. Without a credential the nodes stay open to everyone, like they were
+before. The connection to the ensemble can be encrypted as well (`tls: true`). See
+[the security of the connection](#security-of-the-connection-tls-and-acl).
+
+**The failover of ZooKeeper is slower.** The ephemeral node only disappears when the session of the
+dead leader expires, so the takeover takes `session-timeout-ms` (10s by default) plus the
+`retry-interval` of the standby — about 12-15s, against about 1s for the named lock of MySQL. The
+correctness does not depend on it (the epoch fencing still holds): the cost is a longer downtime and
+a few duplicates around the switch (at-least-once, the sink is idempotent).
+
+### The Redis alternative
+
+`offset-store=redis` and `ha.elector=redis` move both the election and the shared offset into a
+Redis. Nothing of the capture changes: the two implementations are found with the Java SPI like any
+other one. They live in the module `cdc-ha-redis` (the Redis backend of the HA mode), whose jar has
+to be in the `lib/` directory of the capture.
+
+```yaml
+cdc:
+  capture:
+    ha:
+      elector: redis
+      options:
+        host: 10.0.0.9
+        port: 6379
+        lease-ms: 10000
+    offset-store: redis
+    offset-options:
+      host: 10.0.0.9
+      port: 6379
+```
+
+- **the election** is a lease: `SET <key> <token> NX PX <lease-ms>` hands the lock to exactly one
+  candidate. The token is unique per process and it is checked by the renewal and by the release
+  (both are Lua scripts), so a leader that has been replaced can neither renew nor delete the lock
+  of the new one. The lease expires by itself, so a crashed leader releases the leadership without
+  any cleanup;
+- **the shared offset** is one hash (`cdc:offset:<sourceId>`) with the fields `epoch`, `file`,
+  `position`, `gtid` and `eventTs`. The write is a compare-and-set in a Lua script: the epoch of
+  the hash has to be the one of the term of the leader, otherwise the write is rejected — the same
+  fencing as the `WHERE epoch = ?` of MySQL.
+
+```text
+  cdc:offset:10.0.0.9:3306              a hash: {epoch: 7, file: mysql-bin.000004, position: 25969, ...}
+  cdc:lock:cdc-capture:10.0.0.9:3306     the lease of the leader (a string with a TTL)
+```
+
+**The failover of the lease is slower than the one of the named lock of MySQL.** The lock only
+becomes free when the lease expires, so the takeover takes `lease-ms` (10s by default) plus the
+`retry-interval` of the standby — about 10-15s. The correctness does not depend on it (the epoch
+fencing still holds): the cost is a longer downtime and a few duplicates around the switch.
+
+| | the failure detection             | the takeover                              |
+| | --------------------------------- | ----------------------------------------- |
+| the named lock of MySQL            | the connection breaks              | ~1s                                       |
+| the lease of Redis                 | the lease expires                  | `lease-ms` + `retry-interval` (≈10-15s)  |
+| the ephemeral nodes of ZooKeeper   | the session expires               | `session-timeout-ms` + `retry-interval` (≈12-15s) |
+
+### The configuration
+
+```yaml
+cdc:
+  capture:
+    ha:
+      # the election turns the HA mode on by itself, "enabled" is only there to force it
+      elector: jdbc           # the implementation of the election (jdbc, zookeeper, ...)
+      # enabled: true
+      # lock-name: cdc-capture:10.0.0.9:3306   # empty -> derived from the source address
+      retry-interval: 5000
+      lease-check-interval: 5000
+      options:
+        # empty -> the source MySQL; a PostgreSQL (or any other JDBC database) is named here
+        # url: jdbc:postgresql://10.0.0.9:5432/cdc
+        # username: cdc
+        # password: cdc123
+    offset-store: jdbc
+    offset-options:
+      schema: cdc
+      table: cdc_offset
+      auto-create: true
+      # url: jdbc:postgresql://10.0.0.9:5432/cdc
+      # username: cdc
+      # password: cdc123
+```
+
+or on the command line — with the backend jar in the `lib/` directory and the launcher, which puts
+that directory on the classpath:
+
+```bash
+cp cdc-ha-jdbc/target/cdc-ha-jdbc.jar lib/
+
+./bin/cdc-capture \
+  --cdc.capture.ha.elector=jdbc \
+  --cdc.capture.offset-store=jdbc \
+  --cdc.capture.offset-options.schema=cdc \
+  --cdc.capture.offset-options.table=cdc_offset \
+  --cdc.capture.mysql.server-id=10001 ...
+```
+
+The same job, coordinated through a PostgreSQL instead of the source MySQL — only the URL changes,
+the dialect is detected from it:
+
+```bash
+cp cdc-ha-jdbc/target/cdc-ha-jdbc.jar lib/
+
+./bin/cdc-capture \
+  --cdc.capture.ha.elector=jdbc \
+  --cdc.capture.ha.options.url=jdbc:postgresql://10.0.0.9:5432/cdc \
+  --cdc.capture.ha.options.username=cdc \
+  --cdc.capture.ha.options.password=cdc123 \
+  --cdc.capture.offset-store=jdbc \
+  --cdc.capture.offset-options.url=jdbc:postgresql://10.0.0.9:5432/cdc \
+  --cdc.capture.offset-options.username=cdc \
+  --cdc.capture.offset-options.password=cdc123 \
+  --cdc.capture.mysql.server-id=10001 ...
+```
+
+The same job on ZooKeeper (the election **and** the offset), with `cdc-ha-zookeeper.jar` in the
+`lib/` directory:
+
+```bash
+cp cdc-ha-zookeeper/target/cdc-ha-zookeeper.jar lib/
+
+./bin/cdc-capture \
+  --cdc.capture.ha.elector=zookeeper \
+  --cdc.capture.ha.lock-name=/cdc/10.0.0.9:3306/election \
+  --cdc.capture.ha.options.connect=10.0.0.9:2181 \
+  --cdc.capture.offset-store=zookeeper \
+  --cdc.capture.offset-options.connect=10.0.0.9:2181 \
+  --cdc.capture.offset-options.path=/cdc/10.0.0.9:3306/offset \
+  --cdc.capture.mysql.server-id=10001 ...
+```
+
+The same job on Redis (the lease **and** the offset), with `cdc-ha-redis.jar` in the `lib/`
+directory:
+
+```bash
+cp cdc-ha-redis/target/cdc-ha-redis.jar lib/
+
+./bin/cdc-capture \
+  --cdc.capture.ha.elector=redis \
+  --cdc.capture.ha.options.host=10.0.0.9 \
+  --cdc.capture.ha.options.lease-ms=10000 \
+  --cdc.capture.offset-store=redis \
+  --cdc.capture.offset-options.host=10.0.0.9 \
+  --cdc.capture.mysql.server-id=10001 ...
+```
+
+The launcher is a one-liner around `java -cp`; without it the wildcard of the classpath has to be
+expanded by the shell:
+
+```bash
+java -cp "cdc-capture.jar:lib/*" com.dyrnq.cdc.capture.CaptureApp \
+  --cdc.capture.ha.elector=jdbc ...
+```
+
+> A manifest `Class-Path: lib/` does **not** work: the JDK ignores the directories of a manifest
+> class path, only the jars. That is why the `lib/` directory is put on the classpath by the
+> launcher (`-cp "$JAR:$LIB/*"`, the wildcard is expanded by the JVM) and not by the jar itself.
+
+**Every replica needs its own `server-id`**: MySQL kicks the older binlog dump connection out when
+a second one connects with the same server-id.
+
+**Every job needs its own lock**: the default name is derived from the address of the source
+(`cdc-capture:<host>:<port>`), so two different jobs that capture from the same MySQL would compete
+for the same lock. Set `ha.lock-name` when a source carries more than one job.
+
+The role of a replica is visible in `/status`:
+
+```json
+"ha": {
+  "enabled": true,
+  "role": "leader",
+  "sourceId": "10.0.0.9:3306",
+  "lockName": "cdc-capture:10.0.0.9:3306",
+  "elector": "jdbc",
+  "auto": true,
+  "offsetStore": "jdbc",
+  "epoch": 7
+}
+```
+
+### What the HA mode guarantees (and what it does not)
+
+- **no gap**: the new leader continues from the offset of the shared storage, no change is lost;
+- **at-least-once**: the old leader may have delivered a batch that was not written into the shared
+  offset yet → the new leader replays it. The duplicates are removed by the idempotent upsert of
+  the sink (by primary key);
+- **a duplicate window of at most `lease-check-interval`**: a leader that has lost the lock can
+  still deliver for up to one lease check — keep the interval small (the default is 5s);
+- **the batches of a term that lost the leadership are not delivered**: every leadership term gets
+  its own queue, and the batches that were still waiting in it are dropped when the term ends — the
+  new leader replays them from the shared offset. Without that, the new term would deliver the
+  batches of the previous one and move its own offset backwards (the write would be rejected by the
+  fencing of the epoch anyway);
+- **the sink is not involved**: the failover happens on the capture side, the MQ is the only state
+  that is shared.
+
+### The end-to-end verification
+
+```bash
+./scripts/ha-e2e.sh                                     # the named lock of MySQL and the shared table
+JDBC_URL=jdbc:postgresql://127.0.0.1:5432/postgres \
+  JDBC_USER=postgres JDBC_PASSWORD=postgres \
+  ./scripts/ha-e2e.sh                                   # the advisory lock of PostgreSQL
+OFFSET_STORE=zookeeper ELECTOR=zookeeper ./scripts/ha-e2e.sh   # the ephemeral nodes of ZooKeeper
+OFFSET_STORE=redis ELECTOR=redis ./scripts/ha-e2e.sh           # the hash and the lease of Redis
+```
+
+The ZooKeeper combination can protect its nodes with the digest authentication of the ensemble:
+
+```bash
+OFFSET_STORE=zookeeper ELECTOR=zookeeper ZK_USERNAME=cdc ZK_AUTH=secret \
+  ./scripts/ha-e2e.sh                                         # the nodes belong to the user of the credential
+```
+
+The script starts two replicas against the local MySQL and verifies: exactly one of them is the
+leader, the leader writes its offset into the shared storage, the standby takes over after a
+SIGKILL of the leader and resumes from the shared offset, the stream continues without a gap and
+the role is handed over within a second after a graceful stop. The messages go into a stream of
+Redis, so it needs a Redis on 127.0.0.1:6379 as well.
+
+### The chaos test (the continuous integration)
+
+`.github/workflows/e2e.yml` runs on every push and pull request of `main`:
+
+| Job | What it does |
+| --- | --- |
+| `build` | the build and the unit tests of every module |
+| `chaos` | the chaos test: ten minutes of writes, the jittered failovers, the schema changes and the verification of what the sink landed |
+| `ha-backends` | the four backends of the HA mode (the named lock of MySQL, the advisory lock of PostgreSQL, the ephemeral nodes of ZooKeeper, the hash and the lease of Redis) |
+| `sink` | the landings of the sink: the rows of the source land in a MySQL (the generic JDBC landing) and in a PostgreSQL (the specialized landing), the state of the two destinations is compared with the state of the source, and a message that cannot be decoded does not block the partition |
+| `rocketmq` | the RocketMQ implementation of the message queue |
+
+The `chaos` job and the `sink` job render a **markdown summary of the run** into the summary of the
+job (the tab "Summary" of the run on GitHub): the verdict, the checks with their detail, the rows
+of the source and of the destinations side by side and the state of the processes. It is the first
+place to look when a run of the pipeline fails: the summary is rendered even when the test dies
+half way, and the tail of the logs of the capture and of the sinks is folded into it. The `sink`
+job also keeps the report and the logs as an artifact of the run (`sink-e2e`), so that a run can
+be looked at later. The dead letter of the messages that could not be decoded is part of that
+artifact.
+
+The chaos test (`scripts/e2e-chaos.sh`) starts two replicas of the capture in the HA mode and one
+sink, and then runs three things in parallel for ten minutes:
+
+- the **writer** inserts, updates and deletes rows every 250 ms;
+- the **chaos** kills the leader (a `SIGKILL`, without any cleanup) or the standby (a `SIGTERM`)
+  every 20 to 50 seconds, measures how long the takeover takes and starts the killed replica
+  again;
+- the **schema** adds and drops a column and an index of the table every 45 to 75 seconds.
+
+At the end the final state of the source table is read and compared with the state the sink landed
+(the messages of the log of the sink are replayed). The comparison is the point of the test: the
+capture delivers at-least-once, so the duplicates are tolerated, but no row may be lost, no row may
+survive its deletion and no value may differ. The summary is rendered into the summary of the job,
+and the test fails when a row is missing, when a row survives its deletion, when a value differs,
+when the schema guard had to drop an event or when no failover happened at all.
+
+The same test runs on a local machine:
+
+```bash
+./scripts/e2e-chaos.sh                          # ten minutes
+E2E_DURATION_SECONDS=120 ./scripts/e2e-chaos.sh  # a shorter run
+```
+
+It needs a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on 127.0.0.1:6379, the built
+jars and python3. The verification itself is `scripts/e2e-report.py`: it parses the log of the sink,
+compares it with the state of the source table and renders the summary.
+
+---
+
+## Extension points (Java SPI)
+
+The offset storage, the leader election, the message queue and the landing of the sink are
+**not** hard-wired: all of them are discovered with the standard Java SPI
+(`java.util.ServiceLoader`). A new implementation is a jar on the classpath — the capture and the
+sink themselves are not changed.
+
+```text
+  META-INF/services/com.dyrnq.cdc.spi.offset.OffsetStoreProvider
+      → com.dyrnq.cdc.capture.offset.FileOffsetStoreProvider          (in the capture jar)
+      → com.dyrnq.cdc.ha.jdbc.offset.JdbcOffsetStoreProvider         (in cdc-ha-jdbc.jar)
+      → com.dyrnq.cdc.ha.zookeeper.offset.ZkOffsetStoreProvider      (in cdc-ha-zookeeper.jar)
+      → com.dyrnq.cdc.ha.redis.offset.RedisOffsetStoreProvider      (in cdc-ha-redis.jar)
+      → com.example.etcd.EtcdOffsetStoreProvider                    (a third-party jar)
+
+  META-INF/services/com.dyrnq.cdc.spi.ha.LeaderElectorProvider
+      → com.dyrnq.cdc.ha.jdbc.election.JdbcLeaderElectorProvider     (in cdc-ha-jdbc.jar)
+      → com.dyrnq.cdc.ha.zookeeper.election.ZkLeaderElectorProvider (in cdc-ha-zookeeper.jar)
+      → com.dyrnq.cdc.ha.redis.election.RedisLeaderElectorProvider  (in cdc-ha-redis.jar)
+      → com.example.pulsar.PulsarLeaderElectorProvider              (a third-party jar)
+
+  META-INF/services/com.dyrnq.cdc.spi.mq.MqProvider
+      → com.dyrnq.cdc.mq.kafka.KafkaMqProvider                     (in cdc-mq-kafka.jar)
+      → com.dyrnq.cdc.mq.redis.RedisMqProvider                     (in cdc-mq-redis.jar)
+      → com.dyrnq.cdc.mq.rocketmq.RocketMqProvider                  (in cdc-mq-rocketmq.jar)
+      → com.example.pulsar.PulsarMqProvider                         (a third-party jar)
+
+  META-INF/services/com.dyrnq.cdc.spi.sink.SinkProvider
+      → com.dyrnq.cdc.sink.log.LogSinkProvider                     (in the sink jar)
+      → com.dyrnq.cdc.sink.jdbc.JdbcSinkProvider                  (in cdc-sink-jdbc.jar)
+      → com.dyrnq.cdc.sink.postgresql.PostgresSinkProvider        (in cdc-sink-postgresql.jar)
+      → com.dyrnq.cdc.sink.es.EsSinkProvider                      (in cdc-sink-es.jar)
+      → com.example.iceberg.IcebergSinkProvider                   (a third-party jar)
+```
+
+The capture jar ships the file offset storage and **no election**; the backends are separate jars
+that are put into the `lib/` directory next to it. Every jar contributes its own entry to the
+service file, so the `ServiceLoader` sees all of them — the service files do not have to be merged
+by hand (the shade plugin only merges them *within* one fat jar).
+
+### The four contracts
+
+| SPI                | Interface                                                                          | What an implementation has to do                                                                   |
+| ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| offset storage     | `OffsetStore` (`load` / `save` / `beginTerm` / `type` / `shared`)                  | keep the offset; a **shared** one bumps a fencing token and rejects the write of a replaced leader |
+| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release`)                  | hand out the leadership to **at most one** process and release it automatically when the holder dies |
+| message queue      | `MqProducer` / `MqConsumer` (`send` / `poll` / `commit` / `subscribe` / ...)        | carry the messages of the CDC topic space: the topic, the key, the headers and the body               |
+| landing            | `SinkWriter` (`write` / `flush` / `close`)                                          | land the changes in the destination (a database, an index, a lake table)                             |
+
+The first two are created by a provider (`OffsetStoreProvider` / `LeaderElectorProvider`), the
+message queue by `MqProvider`, which creates **both** ends of a queue — the producer (used by the
+capture) and the consumer (used by the sink) — and the landing by `SinkProvider`. The provider is
+stateless, the objects it creates are not.
+
+The context of an implementation carries what is not implementation specific: the identity of the
+stream (`sourceId`), the connection to the source MySQL and the **options** of the implementation.
+For the message queue the context carries the environment (`PROD` / `TEST`, it decides the topic
+naming), the consumer group, the subscribed topics or the topic pattern and the options. For the
+landing it carries the consumer group, the subscribed topics or the topic pattern and the options.
+
+### The landing of the sink
+
+The sink polls a batch of messages and hands it over to the writer **in one call**
+(`write(List<SinkRecord>)`), in the order of the binlog. The offset of the consumer is committed
+only after that call returned without an error, so:
+
+- **at-least-once**: a crash between "landed" and "committed" replays the batch — an
+  implementation has to be **idempotent** (an upsert by the primary key is the natural way);
+- **a failure is a failure of the whole batch**: the sink retries the same batch in place (with a
+  backoff) and does not commit the offset, so a part of a batch that was landed before the failure
+  is seen twice;
+- **a DDL is a change like any other one** (`SinkRecord.isDdl()`, the statement is in
+  `SinkRecord.ddl()`): an implementation that keeps the schema of the destination in sync applies
+  it, one that only stores rows ignores it.
+
+A change (`SinkRecord`) carries the topic, the key (the values of the primary key joined with
+`|`), the type of the change, the names of the source database and table, the statement of a DDL,
+the timestamp of the binlog event, the row itself and **the schema of the table** (the `cdc.schema`
+header, `null` when the message comes from a capture that does not publish it).
+**The database and the table come from the headers** (`cdc.db` / `cdc.table`), not from the topic:
+the topic is in the CDC topic space (`flink.<db>.<table>`), and an implementation that maps the
+topics to something else (a physical table, a schema, an index) needs the real names.
+
+The built-in landing is `log`: it writes every change to the log and nothing else.
+
+```text
+[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=42 ts=1700000000000 row={"id":42,"order_no":"A001"}
+```
+
+The row is only written when the option `log-payload` is on (it is on by default): it is the
+option of the implementation, so it lives in its own namespace
+(`cdc.sink.sink.options.log-payload`).
+
+### The landings of the sink
+
+Three landings ship with the project. They are **add-on jars**: the jar is dropped into the `lib/`
+directory of the sink, the launcher puts that directory on the classpath and the `ServiceLoader`
+finds the landing.
+
+```bash
+cp cdc-sink-jdbc/target/cdc-sink-jdbc.jar cdc-sink/lib/              # the generic landing
+cp cdc-sink-postgresql/target/cdc-sink-postgresql.jar cdc-sink/lib/ # the PostgreSQL landing
+cp cdc-sink-es/target/cdc-sink-es.jar cdc-sink/lib/                # the Elasticsearch landing
+```
+
+```bash
+# the generic landing, into a MySQL
+java -jar cdc-sink/target/cdc-sink.jar \
+  --cdc.sink.mq.type=redis --cdc.sink.mq.options.host=127.0.0.1 \
+  --cdc.sink.sink.type=jdbc \
+  --cdc.sink.sink.options.url='jdbc:mysql://127.0.0.1:3306/demo?useSSL=false' \
+  --cdc.sink.sink.options.username=root --cdc.sink.sink.options.password=root
+```
+
+**The generic JDBC landing (`cdc-sink-jdbc`, type `jdbc`)** works with any JDBC database. The
+dialect is detected from the **live connection** (`DatabaseMetaData.getDatabaseProductName()`, the
+URL is only the fallback), so a URL that is rewritten by a proxy cannot lead to the wrong dialect.
+
+| Dialect      | The upsert                                                     | The conflict target |
+| ------------ | -------------------------------------------------------------- | ------------------- |
+| MySQL        | `INSERT ... ON DUPLICATE KEY UPDATE col=VALUES(col)`           | any unique key      |
+| PostgreSQL   | `INSERT ... ON CONFLICT (keys) DO UPDATE SET col=EXCLUDED.col` | the primary key     |
+| standard SQL | `MERGE INTO t USING (VALUES ...) s ON ...`                     | the primary key     |
+
+The **table of the destination is built out of the schema of the source** (the `cdc.schema`
+header), the way the JDBC sink of Debezium does it: the table does not have to exist, the columns
+and their types come from the schema, and the primary key of the source is the constraint of the
+destination.
+
+The **conflict target** is the primary key of the source, or the columns of the option
+`key-columns` when it is set. **A table of the source without a primary key** has no conflict
+target, so the landing writes the key of the message into a **technical column `__cdc_key`** and
+puts a unique constraint on it (the key of a table without a primary key is the values of the row
+joined with `|`, see [the key](#key)).
+
+The **evolution of the schema** follows the rules of Debezium, with one addition — a column that
+is too narrow is **widened** when that can be done without losing anything:
+
+| The source                | The destination             | What happens                                                                                                   |
+| ------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| a new column              | the column is missing       | the column is added (nullable, without a default)                                                              |
+| a wider column            | the column is narrower      | the column is widened (a longer text, a bigger integer, more precision)                                        |
+| a different type          | the column has another type | nothing: a lossy conversion is never done, the difference is logged                                            |
+| a narrower column         | the column is wider         | nothing: the value fits                                                                                        |
+| a column that was dropped | the column is still there   | with `apply-ddl=true` the DDL of the source is executed, otherwise the column is kept and is no longer written |
+
+A **primary key that changes** is applied the same way: with `apply-ddl=true` the DDL of the source
+is executed, otherwise the landing rewrites the constraint of the destination (a `DROP` and an
+`ADD`); when the duplicates of the table prevent the new constraint, the batch fails.
+
+A **row that does not fit** fails the **whole batch**, which is retried (the default). With
+`error-policy=skip` the row is logged and skipped, the rest of the batch lands.
+
+#### The PostgreSQL landing (`cdc-sink-postgresql`, type `postgresql`)
+
+The specialized landing: it carries the generic one with it (a single jar is enough) and adds what
+PostgreSQL needs.
+
+- **the fast path of `COPY`**: the rows of a batch are read with `COPY` into a temporary table
+  (`CREATE TEMP TABLE ... (LIKE target) ON COMMIT DROP`) and then written into the target with a
+  single `INSERT ... SELECT ... FROM staging ON CONFLICT (keys) DO UPDATE SET ...`. PostgreSQL
+  cannot `COPY` into a table with an `ON CONFLICT`, hence the staging table. Below
+  `copy-threshold` rows an ordinary `INSERT` is faster than a temporary table, so the fast path is
+  used from that many rows on;
+- **the types of PostgreSQL**: an unsigned integer becomes a `NUMERIC` of the size of its range
+  (`BIGINT UNSIGNED` → `NUMERIC(20,0)`), a binary value becomes a `BYTEA`, a JSON document becomes
+  a `JSONB`, a `TINYINT(1)` becomes a `BOOLEAN`, a `DATETIME` becomes a `TIMESTAMP`;
+- **the DDL of MySQL translated**: with `apply-ddl=true` the statement of the source is translated
+  into the statement of PostgreSQL (`CREATE TABLE`, `ALTER TABLE ADD|DROP|MODIFY|CHANGE COLUMN`,
+  `DROP TABLE`, `TRUNCATE`, `RENAME TABLE`, `CREATE INDEX`): the backquotes become double quotes,
+  the types are mapped, the options of the table (`ENGINE=`, `CHARSET=`, `COLLATE=`,
+  `ROW_FORMAT=`) are dropped, an `AUTO_INCREMENT` becomes `GENERATED BY DEFAULT AS IDENTITY`, the
+  keys and the indexes of the table become independent `CREATE INDEX` statements, and the foreign
+  keys are dropped (the table they point at may not exist yet).
+
+The options of the landing are the ones of the generic JDBC landing, plus `copy` (whether the fast
+path is used, `true` by default) and `copy-threshold` (the number of rows from which it is used,
+`2` by default).
+
+#### The Elasticsearch landing (`cdc-sink-es`, type `es`)
+
+- the **index** of a table is `<db>.<table>` by default (the option `index-pattern` changes it); the
+  name is put in lower case and the characters that Elasticsearch does not accept are replaced by
+  an underscore;
+- the **id of a document** is the key of the message (the primary key of the source), so a replay
+  of a batch overwrites the document instead of creating a second one;
+- the **document** holds the columns of the row, and the metadata of the change (`op`, `db`,
+  `table`, `source`, `key`, `ts`) in an object `__cdc` when the option `include-meta` is on (it is
+  on by default);
+- the **mapping** is derived from the schema of the source and is sent with the creation of the
+  index; an index that exists is not modified;
+- a batch is one **bulk request** (the NDJSON of the bulk API); a delete is a `delete` action
+  without a document. A bulk that reports an error fails the batch, which is retried.
+
+The values keep their type: a number stays a number, a decimal becomes a `double`, a date becomes a
+`date`, a binary value stays the base64 string of the message, and a JSON document is decoded into
+the real document.
+
+### The options of an implementation
+
+The options are read from a free form namespace of the configuration, and the keys are handed over
+**verbatim** (the kebab case included — the name of an option in the configuration is the name of
+the key in the code):
+
+| Namespace                     | Read by            | Example                                                                                      |
+| ----------------------------- | ------------------ | -------------------------------------------------------------------------------------------- |
+| `cdc.capture.offset-options.*` | the offset storage | `path` (file), `url` / `schema` / `table` / `auto-create` (jdbc), `path` / `connect` / `username` / `auth` (zookeeper), `host` / `port` / `key` (redis) |
+| `cdc.capture.ha.options.*`     | the leader election | `url` (jdbc), `connect` / `session-timeout-ms` / `username` / `auth` (zookeeper), `host` / `port` / `lease-ms` (redis) |
+| `cdc.capture.mq.options.*`     | the producer       | `bootstrap-servers` (kafka), `host` / `port` / `key-prefix` (redis), `namesrv` (rocketmq)   |
+| `cdc.sink.mq.options.*`        | the consumer       | `bootstrap-servers` (kafka), `host` / `port` / `key-prefix` (redis), `namesrv` (rocketmq)   |
+| `cdc.sink.sink.options.*`      | the landing        | `log-payload` (log), `url` / `schema` (jdbc), `hosts` / `index-pattern` (es)                |
+
+The options of the message queue implementations:
+
+| Implementation | Option                  | Default            | Meaning                                                                       |
+| -------------- | ----------------------- | ------------------ | ----------------------------------------------------------------------------- |
+| `kafka`        | `bootstrap-servers`     | `127.0.0.1:9092`   | the brokers, comma separated                                                  |
+| `kafka`        | `topic-partitions`      | `1`                | the partitions of a topic that is created automatically                       |
+| `kafka`        | `replication-factor`    | `1`                | the replication factor of a topic that is created automatically               |
+| `kafka`        | `client-id`             | `cdc-capture` / `cdc-sink` | the client id of the producer / the consumer                          |
+| `kafka`        | `auto-offset-reset`     | `earliest`         | where the consumer starts when there is no committed offset                  |
+| `kafka`        | `max-poll-records`      | `500`              | the records of a single poll                                                 |
+| `redis`        | `host` / `port`         | `127.0.0.1` / `6379` | the Redis that holds the streams                                           |
+| `redis`        | `auth` / `username`     | —                  | the password and the ACL user of the `AUTH` command                           |
+| `redis`        | `database`              | `0`                | the index of the database                                                    |
+| `redis`        | `timeout-ms`            | `5000`             | the timeout of a command                                                    |
+| `redis`        | `key-prefix`            | —                  | the prefix of the stream keys; it isolates the deployments that share one Redis |
+| `redis`        | `consumer-name`         | `<group>:<host>:<pid>` | the name of the consumer inside the group                                |
+| `redis`        | `auto-offset-reset`     | `earliest`         | where the consumer group starts (`earliest` / `latest`)                      |
+| `redis`        | `max-poll-records`      | `500`              | the entries of a single read                                                 |
+| `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer |
+| `redis`        | `maxlen`                | `1000000`          | the maximum length of a stream (`XADD ... MAXLEN ~ N`); the trimming is approximate and may drop the entries that are still pending |
+| `redis`        | `registry-ttl-seconds`  | `604800`           | how long a topic stays in the registry of the topics after its last message (seven days); 0 keeps it forever |
+| `redis`        | `tls`                   | `false`            | whether the connection to the Redis is encrypted                             |
+| `redis`        | `tls-ca-file`           | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
+| `redis`        | `tls-cert-file` / `tls-key-file` | —        | the certificate and the private key of the client (PKCS#8), for a mutual TLS   |
+| `redis`        | `tls-verify-hostname`   | `true`             | whether the name of the host has to match the certificate of the server       |
+| `rocketmq`     | `namesrv`               | `127.0.0.1:9876`   | the name server                                                               |
+| `rocketmq`     | `topic-separator`       | `-`                | the separator of the physical topic name (RocketMQ has no dots)               |
+| `rocketmq`     | `consume-from-where`    | `earliest`         | where the consumer starts when there is no committed offset                  |
+| `rocketmq`     | `consume-thread-max`    | `1`                | the consume threads; the order of the changes of a row depends on it         |
+| `rocketmq`     | `producer-group`        | `cdc-capture`      | the group of the producer                                                    |
+| `rocketmq`     | `send-timeout-ms`       | `3000`             | the timeout of a send                                                        |
+| `rocketmq`     | `retry-times`           | `2`                | how many times a failed send is retried                                      |
+| `rocketmq`     | `pull-batch-size`       | `32`               | the messages of a single pull                                                |
+| `rocketmq`     | `max-reconsume-times`   | `16`               | how many times a message is redelivered after a failure                      |
+| `rocketmq`     | `tls`                   | `false`            | whether the connection to the broker is encrypted                            |
+| `rocketmq`     | `acl-access-key` / `acl-secret-key` | —    | the credentials of the ACL of the broker                                     |
+| `rocketmq`     | `acl-hook-class`        | `org.apache.rocketmq.acl.common.AclClientRPCHook` | the class of the hook of the ACL (the jar that holds it is not a dependency, it is dropped into `lib/`) |
+
+**The Kafka implementation hands over the options it does not know to the client of Kafka, as they
+are** — that is how the security of the connection is configured:
+
+```yaml
+cdc:
+  capture:
+    mq:
+      type: kafka
+      options:
+        bootstrap-servers: 10.0.0.9:9092
+        security.protocol: SSL
+        ssl.truststore.location: /etc/cdc/truststore.jks
+        ssl.truststore.password: changeit
+        sasl.mechanism: PLAIN
+        sasl.jaas.config: "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"cdc\" password=\"secret\";"
+```
+
+The names of the properties are the ones of Kafka itself (with the dots), the options of the
+implementation are the ones of the table above (with the dashes). The passthrough is applied to the
+producer, to the consumer **and to both admin clients** (the one that creates the topics and the one
+that reads the committed offsets), so that they all reach the broker the same way. The options of the
+implementation are applied **after** the passthrough, so a deployment cannot break the producer by
+naming one of its properties.
+
+The options of the JDBC implementations (`cdc-ha-jdbc`):
+
+| Option              | Default                  | Meaning                                                                          |
+| ------------------- | ------------------------ | -------------------------------------------------------------------------------- |
+| `url`                | the URL of the source MySQL | the JDBC URL of the coordination database; **it decides the dialect** (MySQL, PostgreSQL, ...) |
+| `username`           | the account of the source | the account                                                                       |
+| `password`           | the password of the source | the password                                                                      |
+| `driver`             | the driver of the URL     | the JDBC driver to load, e.g. `org.postgresql.Driver` (only needed when the driver is not on the classpath) |
+| `schema`             | `cdc`                     | the schema of the offset table (the database in MySQL)                            |
+| `table`              | `cdc_offset`              | the name of the offset table                                                      |
+| `auto-create`        | `true`                    | whether the schema and the table are created when they do not exist              |
+
+The driver of the database has to be on the classpath: the MySQL driver is already there (the
+capture reads the schema of the source with it), the PostgreSQL driver is bundled into
+`cdc-ha-jdbc.jar`.
+
+The options of the ZooKeeper implementations (`cdc-ha-zookeeper`):
+
+| Option                  | Default                | Meaning                                                                       |
+| ----------------------- | ---------------------- | ----------------------------------------------------------------------------- |
+| `connect`               | `127.0.0.1:2181`       | the connection string of the ensemble, comma separated for a cluster           |
+| `session-timeout-ms`    | `10000`                | how long a session survives without a heartbeat; it bounds the failover       |
+| `connection-timeout-ms` | `5000`                 | how long an operation waits for the connection                                |
+| `retry-base-ms`         | `1000`                 | the base of the exponential backoff between two attempts                       |
+| `retry-max-attempts`    | `5`                    | how many times an operation is retried                                         |
+| `path`                  | `/cdc/<sourceId>/offset` | the path of the znode of the offset (only the offset storage)                |
+| `username`              | —                      | the user of the digest authentication; it has to be set together with `auth`  |
+| `auth`                  | —                      | the password of the user; the credential is `username:auth`                    |
+| `acl`                   | derived from the credential | the ACL of the nodes, e.g. `auth:cdc:cdrwa`; without a credential the nodes are open to everyone |
+| `tls`                   | `false`                | whether the connection to the ensemble is encrypted                            |
+| `tls-ca-file`           | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
+| `tls-cert-file` / `tls-key-file` | —        | the certificate and the private key of the client (PKCS#8), for a mutual TLS   |
+| `tls-verify-hostname`   | `true`                 | whether the name of the host has to match the certificate of the server       |
+
+```yaml
+cdc:
+  capture:
+    offset-store: zookeeper
+    offset-options:
+      connect: 10.0.0.9:2181
+      path: /cdc/10.0.0.9:3306/offset
+      username: cdc
+      auth: the-password-of-the-user
+    ha:
+      elector: zookeeper
+      lock-name: /cdc/10.0.0.9:3306/election
+      options:
+        connect: 10.0.0.9:2181
+        session-timeout-ms: 10000
+        username: cdc
+        auth: the-password-of-the-user
+```
+
+The options of the Redis implementations (`cdc-ha-redis`):
+
+| Option           | Default          | Meaning                                                                       |
+| ---------------- | ---------------- | ----------------------------------------------------------------------------- |
+| `host`           | `127.0.0.1`      | the address of the Redis                                                      |
+| `port`           | `6379`           | the port of the Redis                                                         |
+| `auth`           | —                | the password of the `AUTH` command                                            |
+| `username`       | —                | the name of the ACL user                                                      |
+| `database`       | `0`              | the index of the database                                                     |
+| `timeout-ms`     | `5000`           | how long an operation waits for the Redis                                     |
+| `key-prefix`     | —                | the prefix of the keys; it isolates the deployments that share one Redis      |
+| `key`            | `cdc:offset:<sourceId>` | the key of the hash of the offset (only the offset storage)             |
+| `lease-ms`       | `10000`          | how long the lock of the election survives without a renewal; it bounds the failover |
+| `tls`            | `false`          | whether the connection to the Redis is encrypted                          |
+| `tls-ca-file`    | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
+| `tls-cert-file` / `tls-key-file` | —        | the certificate and the private key of the client (PKCS#8), for a mutual TLS |
+| `tls-verify-hostname` | `true`      | whether the name of the host has to match the certificate of the server   |
+
+```yaml
+cdc:
+  capture:
+    offset-store: redis
+    offset-options:
+      host: 10.0.0.9
+      port: 6379
+      key-prefix: "cdc-prod:"
+    ha:
+      elector: redis
+      options:
+        host: 10.0.0.9
+        port: 6379
+        key-prefix: "cdc-prod:"
+        lease-ms: 10000
+```
+
+An option that an implementation does not understand is ignored, so one configuration can carry the
+options of several implementations at the same time.
+
+The options of the **generic JDBC landing** (`cdc-sink-jdbc`, and the PostgreSQL landing with them):
+
+| Option                          | Default                       | Meaning                                                                           |
+| ------------------------------- | ----------------------------- | --------------------------------------------------------------------------------- |
+| `url`                           | —                             | the JDBC URL of the destination (**required**)                                    |
+| `username`                      | —                             | the account                                                                       |
+| `password`                      | —                             | the password                                                                      |
+| `driver`                        | —                             | the class of the driver, when the automatic discovery of JDBC 4 does not find it  |
+| `schema`                        | the database of the source    | the schema of the destination (a schema in PostgreSQL, a database in MySQL)       |
+| `table-prefix` / `table-suffix` | —                             | the mapping of the names of the tables                                            |
+| `key-columns`                   | the primary key of the source | the columns of the conflict target of the upsert, comma separated                 |
+| `apply-ddl`                     | `false`                       | whether the DDL of the source is applied to the destination                       |
+| `ddl-policy`                    | `fail`                        | `fail` (the batch fails) or `skip` (it is logged and skipped)                     |
+| `schema-evolution`              | `basic`                       | `basic` (a column that is missing is added) or `none` (the table has to exist)    |
+| `error-policy`                  | `fail`                        | `fail` (the batch fails and is retried) or `skip` (the row is logged and skipped) |
+| `batch-size`                    | `500`                         | the number of rows of one JDBC batch                                              |
+| `auto-create`                   | `true`                        | whether a table that does not exist is created                                    |
+| `include-f-ts`                  | `false`                       | whether the column `f_ts` (the timestamp of the materialization) is written       |
+| `connect-timeout-ms`            | `10000`                       | the timeout of the connection                                                     |
+
+The options of the **PostgreSQL landing** (`cdc-sink-postgresql`) are the ones above, plus:
+
+| Option           | Default | Meaning                                                                                       |
+| ---------------- | ------- | --------------------------------------------------------------------------------------------- |
+| `copy`           | `true`  | whether the rows are read with `COPY` (the fast path) or with an ordinary `INSERT`            |
+| `copy-threshold` | `2`     | the number of rows from which the fast path is used (below it an ordinary `INSERT` is faster) |
+
+The options of the **Elasticsearch landing** (`cdc-sink-es`):
+
+| Option               | Default                 | Meaning                                                                              |
+| -------------------- | ----------------------- | ------------------------------------------------------------------------------------ |
+| `hosts`              | `http://127.0.0.1:9200` | the hosts of the cluster, comma separated                                            |
+| `username`           | —                       | the user of the credentials                                                          |
+| `password`           | —                       | the password of the credentials                                                      |
+| `index-pattern`      | `{db}.{table}`          | the name of the index of a table; the placeholders `{db}` and `{table}` are replaced |
+| `include-meta`       | `true`                  | whether the metadata of the change is added to the document (the object `__cdc`)     |
+| `include-f-ts`       | `false`                 | whether the column `f_ts` is written to the document                                 |
+| `auto-create`        | `true`                  | whether an index that does not exist is created (with the mapping)                   |
+| `bulk-size`          | `500`                   | the number of actions of one bulk request                                            |
+| `timeout-ms`         | `30000`                 | the timeout of a request                                                             |
+| `connect-timeout-ms` | `10000`                 | the timeout of the connection                                                        |
+| `ssl`                | `false`                 | whether the hosts without a scheme speak HTTPS                                       |
+| `trust-cert`         | `false`                 | whether the certificate of the server is trusted (the TLS is not verified)           |
+| `ca-cert`            | —                       | the path of the certificate of the authority                                         |
+
+### Writing an implementation
+
+```java
+package com.example.zk;
+
+import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreContext;
+import com.dyrnq.cdc.spi.offset.OffsetStoreProvider;
+
+public class ZookeeperOffsetStoreProvider implements OffsetStoreProvider {
+
+    @Override
+    public String type() {
+        return "zookeeper";
+    }
+
+    @Override
+    public OffsetStore create(OffsetStoreContext context) {
+        // context.sourceId()     -> the identity of the stream
+        // context.options()      -> the options of cdc.capture.offset-options.*
+        // context.jdbcUrl() etc. -> the connection to the source MySQL
+        return new ZookeeperOffsetStore(context.sourceId(), context.options());
+    }
+}
+```
+
+plus the service file:
+
+```text
+META-INF/services/com.dyrnq.cdc.spi.offset.OffsetStoreProvider
+```
+
+```text
+com.example.zk.ZookeeperOffsetStoreProvider
+```
+
+The jar only has to depend on `cdc-spi` (which depends on `cdc-model`): **not** on the capture
+application, and not on Solon.
+
+The same holds for the message queue. A provider creates the two ends of the queue:
+
+```java
+package com.example.pulsar;
+
+import com.dyrnq.cdc.spi.mq.MqConsumer;
+import com.dyrnq.cdc.spi.mq.MqContext;
+import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.MqProvider;
+
+public class PulsarMqProvider implements MqProvider {
+
+    @Override
+    public String type() {
+        return "pulsar";
+    }
+
+    @Override
+    public MqProducer createProducer(MqContext context) {
+        // context.env()        -> PROD / TEST, it decides the topic naming
+        // context.options()    -> the options of cdc.capture.mq.options.*
+        return new PulsarMqProducer(context);
+    }
+
+    @Override
+    public MqConsumer createConsumer(MqContext context) {
+        // context.groupId()    -> the consumer group
+        // context.topics()     -> the explicitly subscribed topics
+        // context.topicPattern()-> the pattern of the topics
+        // context.options()    -> the options of cdc.sink.mq.options.*
+        return new PulsarMqConsumer(context);
+    }
+}
+```
+
+plus the service file:
+
+```text
+META-INF/services/com.dyrnq.cdc.spi.mq.MqProvider
+```
+
+```text
+com.example.pulsar.PulsarMqProvider
+```
+
+The landing of the sink is a contract of its own: the writer receives the changes of a batch
+and lands them.
+
+```java
+package com.example.iceberg;
+
+import com.dyrnq.cdc.spi.sink.SinkContext;
+import com.dyrnq.cdc.spi.sink.SinkProvider;
+import com.dyrnq.cdc.spi.sink.SinkWriter;
+
+public class IcebergSinkProvider implements SinkProvider {
+
+    @Override
+    public String type() {
+        return "iceberg";
+    }
+
+    @Override
+    public SinkWriter createWriter(SinkContext context) {
+        // context.groupId()    -> the consumer group of the sink
+        // context.topics()     -> the explicitly subscribed topics
+        // context.options()    -> the options of cdc.sink.sink.options.*
+        return new IcebergSinkWriter(context);
+    }
+}
+```
+
+plus the service file:
+
+```text
+META-INF/services/com.dyrnq.cdc.spi.sink.SinkProvider
+```
+
+```text
+com.example.iceberg.IcebergSinkProvider
+```
+
+The writer itself lands the changes of a batch; it has to be idempotent, because the batch is
+replayed when the process dies between the landing and the commit of the offset.
+
+```java
+public class JdbcSinkWriter implements SinkWriter {
+
+    @Override
+    public void write(List<SinkRecord> records) throws Exception {
+        for (SinkRecord record : records) {
+            if (record.isDdl()) {
+                applyTheDdl(record.ddl());
+                continue;
+            }
+            // an upsert by the primary key: the batch can be replayed
+            upsert(record.database(), record.table(), record.key(), record.row());
+        }
+    }
+}
+```
+
+The name of an unknown type is rejected with the list of the types that are on the classpath:
+
+```text
+java.lang.IllegalArgumentException: Unknown offset store type 'etcd', the known ones are: [file].
+Only the file storage is built in: the shared ones are add-on jars that have to be put into the
+lib/ directory of the capture.
+```
+
+---
+
+## HTTP control plane
+
+Both applications run on [Solon](https://solon.dev) with the **Jetty** server
+(`org.noear:solon-server-jetty`); the HTTP port is configured with `server.port`.
+
+The port is bound **before** the applications open their first connection (to the source, to the
+queue or to the destination). The kernel gives the ports of the connections to the processes that
+make them, so a connection that is opened first could take the port that the server wants. An
+application that cannot bind its port therefore stops without having read anything: the capture has
+not read a single change and the sink has not taken a single message, so the next one starts from
+the same position.
+
+capture (default 8090):
+
+| Endpoint                 | Description                                                                                                                |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`            | liveness probe                                                                                                             |
+| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `publishFailures`, `ha.role` (leader / standby), `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
+| `POST /pause`            | pause publishing (queue full → the binlog thread blocks → the binlog piles up on the source database, **no data is lost**) |
+| `POST /resume`           | resume publishing                                                                                                          |
+| `POST /reload-schema`    | invalidate the whole table schema cache                                                                                    |
+| `GET /schema?db=&table=` | view the table schema                                                                                                      |
+
+sink (default 8091):
+
+| Endpoint       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /health`  | liveness probe                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded), the last message, the last poison message (`lastPoison`), the landing in use (`sink.type`) and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
+| `GET /offsets` | the offsets already committed by the consumer group (Kafka goes through the AdminClient; the Redis Streams implementation keeps them in the process, Redis has no per-group offset of its own). The read waits at most 10s for the broker: when the broker does not answer, the endpoint answers with an empty map and an `error` field instead of hanging                                                                                                                                                                                                                                                                                                                         |
+| `POST /pause`  | pause consuming (nothing is polled and no offset is committed while paused; the batch that has been polled but not processed is kept and is processed after the resume). **Pausing for longer than Kafka's `max.poll.interval.ms` (10 minutes) gets you kicked out of the consumer group and triggers a rebalance**, you rejoin after the resume and duplicate consumption may occur in the meantime (it does not affect correctness, only duplicates) |
+| `POST /resume` | resume consuming                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+
+---
+
+## Semantics and operational notes
+
+### Delivery semantics: at-least-once
+
+- capture: an **idempotent producer** (`acks=all` + `enable.idempotence=true` on Kafka),
+  a failed delivery is retried with an exponential backoff (500ms → 10s) and is **never dropped**;
+  the offset is written to the offset storage **only after that batch has been delivered
+  successfully** → a restart replays at most the last batch, nothing is lost. The same holds during
+  the shutdown: when a batch cannot be delivered, the offset stays **behind** it and the batches
+  that are still queued are not delivered either — the next leader replays them from the stored
+  offset.
+- sink: the consumption offset is committed only after a whole batch has been landed; a failed
+  landing is retried in place and **does not commit the offset**, so after a process restart
+  that batch of messages is replayed.
+- To get exactly-once, the persisting side has to do an idempotent upsert by primary key (Iceberg
+  uses an equality-field upsert, StarRocks uses a PRIMARY_KEY table + the `__op` delete marker).
+
+**The Redis Streams implementation builds the same semantics on the pending list of a consumer
+group**: a read (`XREADGROUP`) delivers the entries and puts them into the pending list of the
+group, an entry is acknowledged (`XACK`) only when the batch has been processed, so a batch that was
+not processed is delivered again after a restart. The entries of a consumer that died belong to it,
+so they are handed over to another consumer by a claim (`XAUTOCLAIM`) once they have been
+unacknowledged for `claim-min-idle-ms` (30s by default). A stream is a single partition, so the
+changes of one row keep their order — a stronger guarantee than the per-partition order of Kafka.
+
+### A message that cannot be decoded (the poison messages)
+
+A message of the queue whose body cannot be decoded (it is not JSON, the `op` is missing, or the
+`op` is a type this version does not know) or whose change carries no row and no table (there is
+nothing to land, so the landing would fail for ever) is broken for good: **retrying it never
+succeeds**. Such a message must therefore not be retried in place — the batch would be retried for
+ever, the offset would never be committed and the partition (and with it the whole sink, since the
+batch is polled again) would be stuck.
+
+The `cdc.sink.poison-policy` decides what happens to it:
+
+| Policy | What happens |
+| --- | --- |
+| `skip` (the default) | the message is logged (SEVERE), counted (`counters.poisoned` of `/status`) and skipped; the rest of the batch is landed and the offset is committed, so that the partition moves on. The message is written to the dead letter (`cdc.sink.dead-letter-dir`, `./data/dead-letter` by default), one file per message, so that it is not lost |
+| `block` | the batch fails and is retried in place: the partition waits for an operator. Nothing is lost, but the sink does not move on either |
+
+The dead letter holds the topic, the key, the headers, the reason and the payload of the message
+(base64 when the payload is not text), so that a message can be looked at and replayed by hand.
+
+**A landing that fails is not a poison message**: it is retried in place, because the failure may
+be transient (the destination is down) and the data must not be lost. The rows that cannot be
+written at all are handled by the landing itself (`error-policy`, see
+[the landings of the sink](#the-landings-of-the-sink)).
+
+### Backpressure
+
+Inside capture there is a bounded queue: the queue is full → the binlog thread blocks → the TCP
+backpressure goes back to MySQL → the binlog of the source database piles up on the server side.
+**Being slow is fine, losing data is not**. If the `queue.size` in `/status` keeps approaching
+`queue.capacity`, the downstream (or the MQ) cannot keep up.
+
+### Offset resumption
+
+The offset is written **after** the batch has been delivered successfully, so a restart replays at
+most the last batch (nothing is lost, a duplicate is possible — at-least-once).
+
+**A broken binlog connection is not a restart.** The capture process stays alive and reconnects, and
+it goes on **where it stopped**, not where it started: a reconnect that went back to the starting
+position of the configuration would read the whole stream again and publish everything twice (and
+it would fail forever if the binlog file of the start has been purged in the meantime). The
+reconnect uses the position the capture has read, rounded **down to the beginning of the
+transaction that was being read**:
+
+- the transaction is read again **as a whole** — it is never cut in half, and the rows that were
+  still buffered are dropped, so they are not published twice;
+- when no transaction was open, the position of the last event that was read is used;
+- in the GTID mode the position is the **set of the executed GTIDs** (`uuid:1-5:8,uuid2:7`), and
+  the server is asked for the transactions that are not in it.
+
+The offset store is **not** the position of a reconnect: it is older (it is only written after a
+successful delivery), so resuming from it would replay the whole in-flight window for nothing. The
+position the capture reads is always at or after the delivered offset, so nothing is lost.
+
+**A restart in the GTID mode.** The `gtid-set` of the configuration is the position of the *first*
+start; the position of the capture is the set of the executed GTIDs, and the offset storage carries
+that set. The two are **merged** (the union): what one of them says is done, is done. So a restart
+continues where the capture stopped instead of asking the server for the whole history since the
+configured set — and a takeover of the HA mode resumes at the shared offset instead of ignoring it.
+An operator who raises the configured set still skips what is in it (the union is the larger of the
+two).
+
+Four storages ship with the CDC:
+
+- `offset-store=file` (the default, and the only one **in** the capture jar): the offset file is
+  `{"file":"binlog.000004","position":25969,"gtid":"","eventTs":...}`, written atomically
+  (temporary file + `ATOMIC_MOVE`). Its path comes from `offset-options.path` (default
+  `./data/cdc-offset.json`). **This file must be on a persistent volume**, otherwise a restart
+  replays everything from the beginning.
+- `offset-store=jdbc` (the jar `cdc-ha-jdbc`): the offset lives in a table of a JDBC database
+  (`cdc.cdc_offset`, the source MySQL by default, see
+  [High availability](#high-availability-leader-election)). It survives the loss of the process and
+  it is shared by the replicas of the same job — which is what the failover needs.
+- `offset-store=zookeeper` (the jar `cdc-ha-zookeeper`): the offset lives in a znode of a ZooKeeper
+  ensemble (`{"epoch":7,"file":"binlog.000004","position":25969,"gtid":"","eventTs":...}`), shared in
+  the same way. The `dataVersion` of the znode is the token of the compare-and-set that fences the
+  write of a leader that has been replaced.
+- `offset-store=redis` (the jar `cdc-ha-redis`): the offset lives in a hash of a Redis
+  (`cdc:offset:<sourceId>`, the fields `epoch` / `file` / `position` / `gtid` / `eventTs`), shared in
+  the same way. The write is a compare-and-set in a Lua script: the epoch of the hash has to be the
+  one of the term of the leader, otherwise the write is rejected.
+
+Any other implementation is added through the Java SPI (see
+[Extension points](#extension-points-java-spi)).
+
+### Scaling
+
+- capture: the stream itself **cannot be sharded** (a binlog dump is one ordered stream), but
+  several capture replicas **can be deployed for availability** — they compete for the lock of the
+  coordination database and exactly one of them captures (see
+  [High availability](#high-availability-leader-election)). The `server-id` of every replica has to
+  be different.
+- sink: just add replicas, but **the concurrency ceiling = the number of topic partitions**. The
+  partition count is fixed when capture creates the topic; to add partitions afterwards you have to
+  change the topic configuration and restart capture (an already existing topic is not modified).
+  On RocketMQ the ceiling is the number of **queues** of the topic, and the consumer of the sink
+  consumes with one thread by default (`consume-thread-max`), because the order of the changes of a
+  row depends on it. On the Redis Streams a topic is a single stream, so its ceiling is **one**
+  consumer at a time: the replicas of the group share the work of the topics, but they never
+  process one topic in parallel.
+
+### Table schema guard
+
+The column names are not in the binlog, they can only come from the JDBC metadata, so there are two
+safeguards:
+
+1. **DDL detection**: as soon as a DDL is recognised, one record with `op=4` is emitted (the raw
+   DDL goes into the `cdc.ddl` header) and the schema cache of that table is invalidated;
+2. **Column count guard**: the column count of the TABLE_MAP event disagrees with the cache →
+   reload the schema; if it still disagrees after the reload → **drop this batch of rows** and
+   count it into `schema.mismatch` (misaligned data is never emitted).
+
+### The logs
+
+Both applications log with `java.util.logging` (the default level is `INFO`). The lines an
+operator needs:
+
+| Line                                                       | What it tells                                                                                                       |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `capture started: … serverId=… mq=… offsetStore=… start offset=… filter=…` | the capture is up: the source, the server-id, the queue, the offset it starts from and **the filter** (a capture that reads nothing looks exactly like a capture that has nothing to read) |
+| `the Kafka producer is created: brokers=…` (and the Redis / RocketMQ ones) | **which broker** the process talks to — the first thing to check when nothing arrives                                 |
+| `sink started: mq=… group=… sink=… poisonPolicy=… subscribed=…`             | the consumer group, the landing and the subscription                                                                  |
+| `sink progress: polled=… handled=… batches=… commits=… failures=…`          | the progress of the sink, every `cdc.sink.progress-log-interval-ms` (60s by default, `0` switches it off); it is written even when nothing happens, so an idle sink and a stuck sink can be told apart |
+| `publisher progress: published=… failures=… queued=…/… lastOffset=…`        | the progress of the capture; **the size of the queue is the distance between the binlog thread and the broker** — a queue that grows means that the broker is slower than the source |
+| `Landing failed (retry #N) topic=… messages=… elapsed=…ms: …`                | a landing that fails: the topic, the size of the batch and how long it has been failing; the **first** failure carries the stack trace, the retries only the message |
+| `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
+| `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
+| `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
+| `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
+| `[SINK] topic=… op=… db=… table=… key=… ts=… row={…}`                        | the changes themselves (the `log` landing)                                                                              |
+
+The lines of the `log` landing are the ones the end-to-end test parses; the progress lines never
+carry the `[SINK] ` marker, so they are not mistaken for a change.
+
+**The last lines of the process.** The JDK closes the handlers of `java.util.logging` when the JVM
+shuts down (the hook `Logging-Cleaner` of the `LogManager` resets the configuration), and it does
+it *in parallel* with the shutdown of the application: without a precaution the counters of the
+shutdown would be formatted and then dropped, without any error in the log. The applications put a
+console handler back before they write them, so `capture stopped: …` and `sink stopped: …` really
+reach the operator.
+
+---
+
+## Known limitations
+
+1. **Single-instance capture**: the binlog dump is one ordered stream on the server side and cannot
+   be sharded — only one capture may read it at a time. Several replicas can be deployed for
+   availability (leader election), but they do not increase the throughput.
+2. **The GTID mode has not been validated in production yet**: the local MySQL has `gtid_mode=OFF`,
+   so the first phase mainly uses file/pos; the `gtid-set` option is already reserved. The mode
+   itself was verified against a MySQL 8.0 with `gtid_mode=ON` (the first start, the reconnect and
+   the restart), but no deployment runs it yet. The `gtid-set` of the configuration is the position
+   of the **first** start: the set of the offset storage is merged into it on every start, so a
+   restart continues where the capture stopped (see
+   [Offset resumption](#offset-resumption)).
+3. With **`binlog_row_image=MINIMAL`**, the row of an UPDATE only contains "the changed columns +
+   the primary key columns", not the whole row (the Debezium connector behaves the same way).
+   `FULL` is recommended for the target database.
+4. **`caching_sha2_password` + no TLS**: the connector does its authentication through its own
+   path, so the JDBC `allowPublicKeyRetrieval` has no effect on it. If the target database uses
+   `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.
+5. **The Redis Streams grow until they are trimmed**: the implementation does not delete the
+   acknowledged entries, it only writes them (`XADD`); the `maxlen` option caps the length of a
+   stream (`XADD ... MAXLEN ~ N`). It is **1000000 by default**, so a stream that is not trimmed
+   anymore does not fill the memory of Redis in a hurry, but the cap is not a retention: a
+   deployment that needs one has to set `maxlen` to the length it wants to keep. The trimming is
+   **approximate** (Redis trims in whole macro nodes), so it can drop the entries that a consumer
+   has not acknowledged yet — the message is then replayed from the offset of the group, not lost.
+   The registry of the topics (`cdc:topics`) is a sorted set whose score is the time of the last
+   message of the topic; the topics that have not been published for `registry-ttl-seconds`
+   (seven days by default) are dropped from it, and a subscription that only followed the pattern
+   is dropped with them (as long as the stream has no pending entry).
+6. **The configuration keys of Solon are NOT prefixed with `solon.`**: the HTTP port is
+   `server.port`, not `solon.server.port` (writing it wrong is silently ignored and the port falls
+   back to 8080).
+7. **You must run `./mvnw clean package`**: the shade plugin replaces the jar in the target directory
+   with the fat jar in place, so packaging without clean would fatten the previous fat jar once
+   more — the leftover old classes shadow the same-named classes of the new dependencies, which
+   shows up as "I changed the code but the behaviour did not change".
+8. **The failover of the ZooKeeper election is slower than the one of the JDBC backend**: the
+   ephemeral node of the dead leader only disappears when its session expires, so the takeover takes
+   `session-timeout-ms` (10s by default) plus the `retry-interval` of the standby — about 12-15s
+   against about 1s for the named lock of MySQL. The correctness is not affected (the epoch fencing
+   still holds), the downtime is.
+9. **The backends of the HA mode are not in the fat jar**: the capture jar ships the file offset
+   storage and no election, so `offset-store=jdbc` / `ha.elector=jdbc` only work when
+   `cdc-ha-jdbc.jar` is in the `lib/` directory next to the jar (and the launcher is used to put it
+   on the classpath). Without it the capture refuses to start and lists the types it does know,
+   instead of capturing alone.
+10. **No implementation of the message queue is in the fat jar**: `mq.type=kafka` / `redis` /
+    `rocketmq` only work when `cdc-mq-kafka.jar` / `cdc-mq-redis.jar` / `cdc-mq-rocketmq.jar` is in
+    the `lib/` directory next to the jar. Every one of them bundles its client, so it is the only
+    file that has to be mounted. Without one of them the capture and the sink refuse to start and
+    name the jars they know.
+11. **The JSON is Jackson's, fastjson is not used**: the 1.x line of fastjson is banned by the build
+    (the maven enforcer refuses the dependency, it came in with the RocketMQ client), because it is
+    the line with the autoType deserialization history. The RocketMQ client of the add-on jar uses
+    fastjson2 (the rewrite) for the codec of its own header — that one lives inside the add-on jar
+    only and neither the capture nor the sink reaches it.
+12. **The ACL of RocketMQ needs a jar of its own**: `rocketmq-acl` is not published for the version
+    of the client that is used here, so it is not a dependency of the add-on. A deployment that uses
+    the ACL of the broker drops the jar into the `lib/` directory (the same place as the add-on
+    itself) and names the class of the hook with `acl-hook-class`.
+13. **The private key of the client of ZooKeeper is on the disk**: every other implementation keeps
+    the key material in the heap, but the client of ZooKeeper only accepts a keystore and a
+    truststore as **files** (it knows nothing about an `SSLContext`). The backend therefore writes
+    them as two PKCS#12 files in a temporary directory that only the user of the process can read,
+    and that is removed when the process stops — but the private key is on the disk for as long as
+    the process runs.
+14. **The landings are not in the fat jar either**: `sink.type=jdbc` / `postgresql` / `es` only
+    work when `cdc-sink-jdbc.jar` / `cdc-sink-postgresql.jar` / `cdc-sink-es.jar` is in the `lib/`
+    directory next to the jar of the sink (the same rule as the backends of the HA mode and the
+    implementations of the message queue).
+15. **A table of the source without a primary key has no conflict target**: the key of such a
+    message is the values of the row joined with `|`, so the landing writes it into the technical
+    column `__cdc_key`. The consequence is that **an update of such a row lands as a new row**
+    (the key of the row before the update is a different one, so it is a different row of the
+    destination) and the row before the update stays. A table that has a primary key is the
+    supported case.
+16. **A primary key that changes in an UPDATE leaves the old row**: the capture publishes the
+    image **after** the update only (the image before it is never published), so the landing
+    upserts the row under the new key and the row under the old key stays in the destination. The
+    same holds for the Elasticsearch landing (the document of the old id stays).
+17. **The translation of the DDL of MySQL into PostgreSQL has edges**: the foreign keys are dropped
+    (the table they point at may not exist yet), the `ON UPDATE CURRENT_TIMESTAMP` is dropped (it
+    would need a trigger), the table options (`ENGINE=`, `CHARSET=`, `COLLATE=`, `ROW_FORMAT=`)
+    are dropped, and the `FULLTEXT` and `SPATIAL` keys are dropped. A statement that cannot be
+    translated is logged and handled by the `ddl-policy` (`fail` by default).
+18. **A message without the `cdc.schema` header falls back to the inference**: the landing of such
+    a message has no schema, so it cannot build the table of the destination out of it — the table
+    has to exist already, and the types of the columns are the ones of the destination. The header
+    is published by the capture of this project, so this only concerns the messages of an older
+    capture.
+19. **The mapping of an index of Elasticsearch is not modified**: the mapping is sent with the
+    creation of the index, and an index that exists is left alone (the same rule as the JDBC
+    landing, which only adds the columns that are missing). A column that changes its type in the
+    source therefore does not change its type in the index.
+20. **A message that cannot be decoded is skipped by default**: the sink does not block the
+    partition on it (it would retry it for ever), it logs it, counts it and writes it to the dead
+    letter (`./data/dead-letter` by default). The change of that message is therefore **lost**
+    unless it is replayed by hand from the dead letter. With `cdc.sink.poison-policy=block` the
+    partition waits for an operator instead (nothing is lost, but the sink does not move on
+    either). A message of this kind is usually a message of another protocol or of a capture of a
+    very different version.
+
+---
+
+## Development
+
+The project ships a Maven Wrapper, so a local Maven installation is not required:
+
+```bash
+./mvnw clean install          # full build + unit tests
+./mvnw -pl cdc-mysql test     # run a single module only
+```
+
+`./mvnw` downloads Maven 3.9.9 on the first run and verifies it against the SHA-256 recorded in
+`.mvn/wrapper/maven-wrapper.properties`. The distribution is fetched from a mirror; override the
+location with `MVNW_REPOURL=https://your.mirror/maven` if your network requires another one.
+
+### Code formatting (Spotless)
+
+The code style is enforced by [Spotless](https://github.com/diffplug/spotless): `spotless:check`
+runs in the `validate` phase of every build, so a build fails when the sources drift from the
+style. Java is formatted with `palantir-java-format` (120 columns), the POMs with `sortPom`.
+
+```bash
+./mvnw spotless:apply          # reformat the sources in place
+./mvnw spotless:check          # verify only, fails on a violation
+```
+
+`palantir-java-format` needs the `jdk.compiler` internals, which are not exported by default on
+JDK 16+. The required `--add-exports` flags live in `.mvn/jvm.config`, which both `mvn` and
+`./mvnw` pick up.
+
+Test coverage: the decoding of the compact row arrays, the value conversion, the DDL recognition and
+the schema cache of `cdc-mysql`; the byte-level JSON compatibility of `cdc-mq`; the topic naming of
+`cdc-model`; the options of the SPI of `cdc-spi`; the leader election, the shared offset storage,
+the fencing, the rules that decide whether the HA mode is on and the discovery of the SPI
+implementations of `cdc-capture`; the detection of the dialect, the election, the shared offset
+storage and the fencing of `cdc-ha-jdbc` (against MySQL **and** PostgreSQL); the options, the paths,
+the election and the compare-and-set of the offset storage of `cdc-ha-zookeeper`; the options, the
+lease and the compare-and-set of the offset storage of `cdc-ha-redis`; the closed loop of the
+Redis Streams of `cdc-mq-redis`; the options of the Kafka and the RocketMQ implementations of
+`cdc-mq-kafka` and `cdc-mq-rocketmq` (the naming of the topics of RocketMQ included); the schema
+of the table and the codec of its header of `cdc-model` and `cdc-mq`; the options, the mapping of
+the types, the evolution of the schema and the plans of the writes of `cdc-sink-jdbc`; the types
+and the translation of the DDL of `cdc-sink-postgresql`; the documents, the bulk request and the
+mapping of `cdc-sink-es`.
+
+The end-to-end verification of the HA mode (two replicas, a failover, the continuity of the
+stream) is a script:
+
+```bash
+./scripts/ha-e2e.sh                                     # the named lock of MySQL and the shared table
+JDBC_URL=jdbc:postgresql://127.0.0.1:5432/postgres \
+  JDBC_USER=postgres JDBC_PASSWORD=postgres \
+  ./scripts/ha-e2e.sh                                   # the advisory lock of PostgreSQL
+OFFSET_STORE=zookeeper ELECTOR=zookeeper ./scripts/ha-e2e.sh   # the ephemeral nodes of ZooKeeper
+OFFSET_STORE=redis ELECTOR=redis ./scripts/ha-e2e.sh           # the hash and the lease of Redis
+```
+
+The ZooKeeper combination also runs with the digest authentication (`ZK_USERNAME` and `ZK_AUTH`),
+which protects the nodes of the backend with the ACL of the user of the credential.
+
+The end-to-end verification of the **RocketMQ** implementation of the message queue (the rows
+arrive, the order of the changes of a row survives the round trip, the headers survive, the sink
+commits its offsets on the broker) is a script too:
+
+```bash
+./scripts/rocketmq-e2e.sh             # a RocketMQ of its own is started with docker and stopped at the end
+ROCKETMQ_MANAGE=0 ./scripts/rocketmq-e2e.sh   # the RocketMQ that already runs at 127.0.0.1:9876
+```
+
+When a RocketMQ already listens on the port of the name server, the script cannot publish its own:
+set `RMQ_NAMESRV_PORT` / `RMQ_BROKER_PORT` to free ports, or use `ROCKETMQ_MANAGE=0` to run against
+the one that is already there.
+
+The end-to-end verification of the **landings** (the rows of the source land in a MySQL and in a
+PostgreSQL, the table of the destination is built out of the schema of the source, an update lands
+as an upsert, a delete removes the row, a table without a primary key lands in the technical key
+column, a column that is added in the source is added in the destinations, a message that cannot be
+decoded does not block the partition) is a script too:
+
+```bash
+./scripts/sink-e2e.sh
+```
+
+It needs a running MySQL on 127.0.0.1:3306 (root/root), a running PostgreSQL on
+127.0.0.1:5432 (postgres/postgres), a running Redis on 127.0.0.1:6379, the built jars and the
+mysql and the psql clients.
+
+The script publishes a message that cannot be decoded into the stream of the table (its body is
+not a change of the protocol) and checks that the sinks skip it, count it, write it to the dead
+letter and land the messages behind it all the same. `POISON_POLICY=block ./scripts/sink-e2e.sh`
+runs the sinks with the blocking policy instead: the partition waits for an operator then, so the
+messages behind the poison message do not land and the run fails (that is what the check is
+there for).
+
+The run renders a **markdown summary** into `/tmp/cdc-sink-e2e/report.md`: the verdict, the
+checks with their detail, the rows of the source and of the two destinations side by side and the
+state of the three processes. When the CI runs it, the summary is appended to the summary of the
+job, so that the result of the run is visible without digging into the logs. The rendering itself
+is `scripts/sink-e2e-report.py`.
+
+The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
+chaos test, the four backends of the HA mode, the landings of the sink and the RocketMQ
+implementation of the message queue on every push and pull request of `main`.
+
+### The matrix of the combinations
+
+The product has three axes that can be combined with each other:
+
+| axis | the levels |
+| --- | --- |
+| the message queue | `redis`, `kafka`, `rocketmq` |
+| the HA mode | `none`, `jdbc`, `zookeeper`, `redis` |
+| the landing of the sink | `log`, `jdbc` (MySQL), `postgresql`, `es` |
+
+Every combination of them is a cell of the matrix, and every cell is verified the same way: the
+rows of the source land in the destination (row by row, the values byte for byte), and the HA mode
+hands the stream over to the other replica when the leader is killed (the fencing token moves on
+and the new leader resumes from the shared offset).
+
+```bash
+MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
+MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array of the combinations
+MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # the whole matrix
+MATRIX_CELLS=redis/jdbc/jdbc ./scripts/matrix-e2e.sh        # these combinations only
+```
+
+The cells are isolated from each other: every cell has a database of the source of its own (the
+capture includes only that one), a table of the shared offset of its own, a lock of its own, its own
+keys of the Redis, its own path of ZooKeeper, its own consumer group, its own destination and its
+own ports. The cells can therefore run at the same time (`MATRIX_PARALLEL`).
+
+The ports of a cell are the ones of the base of the run (`8200` and `8400`) when they are free, and
+the ones of the kernel otherwise. A machine whose range of the ephemeral ports is wide
+(`1024-65535`) can hand such a port to an outgoing connection of another process before the cell
+binds it: the cell asks for another port and starts again. The connections of the cell itself
+cannot take the port it wants: the applications bind their port before they connect to anything.
+
+The script needs a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on
+127.0.0.1:6379, a running PostgreSQL on 127.0.0.1:5432 for the cells that land in it, a running
+ZooKeeper on 127.0.0.1:2181 for the cells that use it, the built jars and the mysql and the psql
+clients. The Kafka and the Elasticsearch are started with docker when they are not there yet (and
+stopped at the end of the run).
+
+The run renders a **markdown summary** into `/tmp/cdc-matrix-e2e/report.md`: the matrix itself
+(one table per landing, the queue on the rows and the HA mode on the columns) and the summary of
+the run. When the CI runs it, the summary is appended to the summary of the job. The rendering
+itself is `scripts/matrix-e2e-report.py`, and the cells are driven by `scripts/matrix-e2e.sh`
+(the adapters of the three axes are in `scripts/lib/matrix-*.sh`).
+
+The continuous integration runs the pairwise array on every pull request and the whole matrix
+every night.
+
+### Directory
+
+```bash
+cdc/
+├── pom.xml                 aggregation + dependencyManagement + pluginManagement
+├── mvnw, mvnw.cmd          Maven Wrapper (script only, no jar in the repository)
+├── .mvn/
+│   ├── jvm.config          the add-exports flags needed by palantir-java-format
+│   └── wrapper/            maven-wrapper.properties (Maven version + distribution URL)
+├── cdc-model/              contract constants and DTOs
+├── cdc-spi/                the Java SPI of the extension points (offset storage + leader election + message queue + the landing of the sink)
+├── cdc-tls/                the TLS material of the connections to the brokers (no dependency)
+├── cdc-mq/                 the JsonCodec of the body (shared by every implementation of the MQ)
+├── cdc-mq-kafka/           the Kafka MQ (add-on jar)
+├── cdc-mq-redis/           the Redis Streams MQ (add-on jar)
+├── cdc-mq-rocketmq/        the RocketMQ MQ (add-on jar)
+├── cdc-mysql/              binlog capture kernel (no Solon)
+├── cdc-ha-jdbc/            the JDBC implementations of the SPI, MySQL and PostgreSQL (no Solon)
+├── cdc-ha-zookeeper/       the ZooKeeper implementations of the SPI (no Solon)
+├── cdc-ha-redis/           the Redis implementations of the SPI (no Solon)
+├── cdc-capture/            Solon application #1 (capture)
+├── cdc-sink/               Solon application #2 (sink)
+├── cdc-sink-jdbc/          the generic JDBC landing of the sink (add-on jar)
+├── cdc-sink-postgresql/    the PostgreSQL landing of the sink (add-on jar)
+├── cdc-sink-es/            the Elasticsearch landing of the sink (add-on jar)
+├── scripts/ha-e2e.sh       the end-to-end verification of the HA mode
+├── scripts/e2e-chaos.sh    the chaos test (the writes, the failovers, the schema changes)
+├── scripts/e2e-report.py   the verification and the summary report of the chaos test
+├── scripts/redis-stream.py the tiny RESP client the e2e scripts use to look into the Redis (and to publish a message into it)
+├── scripts/rocketmq-e2e.sh the end-to-end verification of the RocketMQ implementation of the MQ
+├── scripts/sink-e2e.sh     the end-to-end verification of the landings of the sink
+├── scripts/sink-e2e-report.py the summary report of the end-to-end verification of the landings
+├── scripts/matrix-e2e.sh   the end-to-end verification of the combinations (the queue, the HA mode, the landing)
+├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
+├── scripts/lib/            the adapters of the three axes of the matrix (the queue, the HA mode, the landing)
+├── .github/workflows/      the continuous integration (the build, the chaos test, the backends, the matrix)
+└── cdc-capture/Dockerfile, cdc-sink/Dockerfile
+```
+
+### Packaging and image
+
+```bash
+./mvnw clean package -DskipTests
+docker build -t cdc-capture:0.1.0 cdc-capture
+docker build -t cdc-sink:0.1.0 cdc-sink
+```
+
+The base image is `eclipse-temurin:21-jre-noble` (Ubuntu 24.04 LTS, glibc 2.39, Temurin JRE 21).
+It ships the tzdata, so `-Duser.timezone=Asia/Shanghai` resolves inside the container.
+
+The capture image must mount `/app/data` (the offset file), otherwise a restart replays. In the
+HA mode the offset lives in a JDBC database (`offset-store=jdbc`), in ZooKeeper
+(`offset-store=zookeeper`) or in Redis (`offset-store=redis`), so the volume is not needed there.
+The container runs as the unprivileged user `cdc` (uid 10001), so a **bind mount** has to be
+writable by that uid; a named volume inherits the ownership of the image and works as is.
+
+The backends of the HA mode are **not** in the image: the jar of the capture ships the file offset
+storage and no election. The backend jar is mounted into `/app/lib`, which the launcher of the
+image (`/app/bin/cdc-capture`) puts on the classpath:
+
+```bash
+docker run -d --name cdc-capture \
+  -v /data/cdc-capture:/app/data \
+  -v /opt/cdc/cdc-ha-jdbc.jar:/app/lib/cdc-ha-jdbc.jar:ro \
+  -e CDC_ARGS="--cdc.capture.ha.elector=jdbc --cdc.capture.offset-store=jdbc" \
+  -p 8090:8090 cdc-capture:0.1.0
+```
+
+The image has no ZooKeeper client either: `cdc-ha-zookeeper.jar` bundles it, so it is mounted the
+same way (`cdc-ha-redis.jar` bundles the Redis client in the same way). A third-party
+implementation of an extension point (an offset storage for etcd, an election for consul, ...) is
+added the same way — the SPI contracts live in `cdc-spi`, which depends on nothing but `cdc-model`.
+
+**The same holds for the message queue**: **no implementation is built into the images** —
+`cdc-mq-kafka.jar`, `cdc-mq-redis.jar` and `cdc-mq-rocketmq.jar` bundle their client, so one of
+them is mounted into `/app/lib` of the capture and of the sink, and the type of the queue is
+chosen with a configuration key:
+
+```bash
+docker run -d --name cdc-capture \
+  -v /data/cdc-capture:/app/data \
+  -v /opt/cdc/cdc-mq-rocketmq.jar:/app/lib/cdc-mq-rocketmq.jar:ro \
+  -e CDC_ARGS="--cdc.capture.mq.type=rocketmq --cdc.capture.mq.options.namesrv=10.0.0.9:9876" \
+  -p 8090:8090 cdc-capture:0.1.0
+```
+
+```bash
+# bind mount: the host directory must belong to uid 10001
+mkdir -p /data/cdc-capture && chown 10001:10001 /data/cdc-capture
+docker run -d --name cdc-capture \
+  -v /data/cdc-capture:/app/data \
+  -p 8090:8090 cdc-capture:0.1.0
+```
+
+**The landings of the sink are not in the image either**: `cdc-sink-jdbc.jar` (or
+`cdc-sink-postgresql.jar`, or `cdc-sink-es.jar`) is mounted into `/app/lib` of the sink, the same
+way as the add-on of the message queue, and the type of the landing is chosen with a configuration
+key:
+
+```bash
+docker run -d --name cdc-sink \
+  -v /opt/cdc/cdc-sink-jdbc.jar:/app/lib/cdc-sink-jdbc.jar:ro \
+  -e CDC_ARGS="--cdc.sink.sink.type=jdbc --cdc.sink.sink.options.url=jdbc:mysql://10.0.0.9:3306/demo" \
+  -p 8091:8091 cdc-sink:0.1.0
+```
