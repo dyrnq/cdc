@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.dyrnq.cdc</groupId>
+        <artifactId>cdc-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>cdc-sink-postgresql</artifactId>
+    <packaging>jar</packaging>
+    <name>cdc-sink-postgresql</name>
+    <description>The PostgreSQL landing of the sink: the changes land in a PostgreSQL (COPY, precise types, translated DDL)</description>
+
+    <!--
+      This module is an add-on of the sink: it is not a dependency of it. The jar is dropped
+      into the lib/ directory of the sink to enable the landing into a PostgreSQL (the option
+      cdc.sink.sink.type names it: postgresql).
+
+      It is the specialized version of the generic JDBC landing (cdc-sink-jdbc): it reads the
+      rows with COPY, it maps the types of MySQL to the types of PostgreSQL and it translates the
+      DDL of MySQL into the DDL of PostgreSQL. The generic landing travels with it, so only this
+      one jar is needed.
+
+      The contracts (cdc-spi) and the model (cdc-model) are provided by the sink at runtime,
+      so they are not bundled here: a second copy of them would break the instanceof checks
+      of the SPI.
+
+      The driver of PostgreSQL travels with the add-on. The driver of MySQL does not: the source
+      of the capture is a MySQL, the capture brings its own driver.
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-spi</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-model</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-sink-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>${project.artifactId}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <phase>package</phase>
+                        <configuration>
+                            <!-- The add-on is dropped into the lib/ directory of the sink as it
+                                 is: the driver of PostgreSQL has to travel with it. -->
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <shadedArtifactAttached>false</shadedArtifactAttached>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                                <!-- The driver of MySQL is the one of the capture: it does not
+                                     have to travel with this add-on. -->
+                                <filter>
+                                    <artifact>com.mysql:mysql-connector-j</artifact>
+                                    <excludes>
+                                        <exclude>**/*</exclude>
+                                    </excludes>
+                                </filter>
+                                <!-- The generic landing is bundled (its classes are used), but
+                                     its own registration is not: this module registers the type
+                                     'postgresql'. -->
+                                <filter>
+                                    <artifact>com.dyrnq.cdc:cdc-sink-jdbc</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/services/com.dyrnq.cdc.spi.sink.SinkProvider</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer" />
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>no-solon</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.noear:*</exclude>
+                                    </excludes>
+                                    <message>cdc-sink-postgresql implements the extension points of the SPI and must not depend on Solon: it has to stay usable outside of the sink application.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

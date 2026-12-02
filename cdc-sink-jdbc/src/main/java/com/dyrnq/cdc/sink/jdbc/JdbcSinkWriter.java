@@ -1,0 +1,912 @@
+package com.dyrnq.cdc.sink.jdbc;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.RowConstants;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.sink.SinkContext;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.dyrnq.cdc.spi.sink.SinkWriter;
+
+/**
+ * The landing of the changes into a JDBC database.
+ *
+ * <p>It is the generic implementation: it works with every database that has a JDBC driver, the
+ * differences between them are in the {@link JdbcDialect}.
+ *
+ * <h2>The model of the landing</h2>
+ *
+ * <p>The body of a message only carries the <b>values</b> of a row, so the types and the primary
+ * key come from the {@code cdc.schema} header (the way the Debezium JDBC sink reads them out of
+ * the schema of the record). The sink:
+ *
+ * <ol>
+ *     <li>groups the records of the batch by the table of the destination (the order of the binlog
+ *         is kept inside a group);</li>
+ *     <li>applies the DDL of the source when {@code apply-ddl} is on;</li>
+ *     <li>creates the table of the destination when it does not exist yet (out of the schema of
+ *         the source), adds the columns that are missing and widens the ones that are too
+ *         narrow;</li>
+ *     <li>writes the rows with an upsert whose conflict target is the primary key of the source
+ *         (or the technical key column, when the source table has no primary key);</li>
+ *     <li>deletes the rows of the deletes.</li>
+ * </ol>
+ *
+ * <h2>The transaction</h2>
+ *
+ * <p>The whole batch is one transaction: it is committed when every record of it has been
+ * written, and rolled back when one of them fails. The sink only commits the offset of the
+ * consumer after {@link #write(List)} has returned, so a failure replays the whole batch - which
+ * is why the landing has to be idempotent. The upsert by the primary key is idempotent; the
+ * delete of a row that is not there is idempotent as well.
+ *
+ * <p>{@code error-policy=skip} changes the granularity: the rows are written one by one, each of
+ * them in a savepoint, and the row that fails is logged and skipped. The rest of the batch is
+ * committed as usual.
+ */
+public class JdbcSinkWriter implements SinkWriter {
+
+    private static final Logger LOG = Logger.getLogger(JdbcSinkWriter.class.getName());
+
+    /**
+     * The options of the landing.
+     */
+    protected final JdbcSinkOptions options;
+
+    /**
+     * The dialect of the destination.
+     */
+    protected final JdbcDialect dialect;
+
+    /**
+     * The binding of the values to the parameters of the statements.
+     */
+    protected final ValueBinder binder;
+
+    /**
+     * The evolution of the schema of the destination.
+     */
+    protected final SchemaEvolution evolution;
+
+    /**
+     * The planner of the changes: the columns that are written and the conflict target.
+     */
+    protected final WritePlanner planner;
+
+    /**
+     * The tables of the destination, by name; the metadata is read once and kept until the
+     * schema of the source changes.
+     */
+    private final Map<String, DestTable> tables = new HashMap<>();
+
+    /**
+     * The schema of the source each table of the destination was synchronized with.
+     */
+    private final Map<String, TableSchemaInfo> synced = new HashMap<>();
+
+    private Connection connection;
+
+    /**
+     * Creates the landing.
+     *
+     * @param context the context of the landing
+     * @throws Exception when the options are wrong or the destination cannot be reached
+     */
+    public JdbcSinkWriter(SinkContext context) throws Exception {
+        this(JdbcSinkOptions.from(context.options()));
+    }
+
+    /**
+     * Creates the landing.
+     *
+     * @param options the options of the landing
+     * @throws Exception when the options are wrong or the destination cannot be reached
+     */
+    protected JdbcSinkWriter(JdbcSinkOptions options) throws Exception {
+        this.options = options;
+        this.connection = connect(options);
+        this.dialect = detectDialect(this.connection, options);
+        this.binder = new ValueBinder(dialect);
+        this.evolution = new SchemaEvolution(dialect, options);
+        this.planner = new WritePlanner(options);
+        LOG.info("The JDBC landing is ready: " + options.describe() + ", the database is " + dialect.name());
+    }
+
+    /**
+     * Opens the connection to the destination.
+     *
+     * @param options the options of the landing
+     * @return the connection
+     * @throws SQLException when the destination cannot be reached
+     */
+    protected Connection connect(JdbcSinkOptions options) throws SQLException {
+        if (!options.driver().isEmpty()) {
+            try {
+                Class.forName(options.driver());
+            } catch (ClassNotFoundException e) {
+                throw new IllegalStateException(
+                        "The JDBC driver " + options.driver() + " is not on the classpath of the sink", e);
+            }
+        }
+        Properties properties = new Properties();
+        if (!options.username().isEmpty()) {
+            properties.setProperty("user", options.username());
+        }
+        if (!options.password().isEmpty()) {
+            properties.setProperty("password", options.password());
+        }
+        if (options.connectTimeoutMs() > 0) {
+            // the drivers of MySQL and PostgreSQL read the timeout in seconds
+            properties.setProperty("connectTimeout", String.valueOf(Math.max(1, options.connectTimeoutMs() / 1000)));
+        }
+        Connection conn = DriverManager.getConnection(options.url(), properties);
+        conn.setAutoCommit(true);
+        return conn;
+    }
+
+    /**
+     * Finds out which database the connection talks to.
+     *
+     * @param connection the connection to the destination
+     * @param options    the options of the landing
+     * @return the dialect
+     * @throws SQLException when the connection cannot be reached
+     */
+    protected JdbcDialect detectDialect(Connection connection, JdbcSinkOptions options) throws SQLException {
+        return JdbcDialects.detect(connection, options.url());
+    }
+
+    @Override
+    public void write(List<SinkRecord> records) throws Exception {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        if (LOG.isLoggable(Level.FINE)) {
+            LOG.fine("landing " + records.size() + " records: " + describe(records));
+        }
+        Connection conn = connection();
+        boolean autoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            for (Group group : group(records)) {
+                process(conn, group);
+            }
+            conn.commit();
+        } catch (Exception e) {
+            rollback(conn);
+            // The transaction was rolled back: the metadata of the tables is not valid any more
+            // (a table that was created in it is gone, a column that was added is not there).
+            forgetAll();
+            throw e;
+        } finally {
+            restore(conn, autoCommit);
+        }
+    }
+
+    /**
+     * Renders a batch for the log: the number of the changes per operation and the tables they
+     * belong to.
+     *
+     * @param records the batch
+     * @return the description of the batch
+     */
+    private static String describe(List<SinkRecord> records) {
+        int insert = 0;
+        int update = 0;
+        int delete = 0;
+        int ddl = 0;
+        Set<String> tables = new LinkedHashSet<>();
+        for (SinkRecord record : records) {
+            tables.add(record.database() + "." + record.table());
+            if (record.isDdl()) {
+                ddl++;
+            } else if (record.op() == OpType.INSERT) {
+                insert++;
+            } else if (record.op() == OpType.UPDATE_AFTER || record.op() == OpType.UPDATE_BEFORE) {
+                update++;
+            } else if (record.op() == OpType.DELETE) {
+                delete++;
+            }
+        }
+        return "insert=" + insert + " update=" + update + " delete=" + delete + " ddl=" + ddl + " tables="
+                + (tables.isEmpty() ? "-" : String.join(",", tables));
+    }
+
+    /**
+     * Lands the records of one table of the destination.
+     *
+     * @param conn  the connection to the destination
+     * @param group the records of one table
+     * @throws Exception when the landing fails
+     */
+    private void process(Connection conn, Group group) throws Exception {
+        List<Action> actions = new ArrayList<>();
+        for (SinkRecord record : group.records) {
+            if (record.isDdl()) {
+                // the rows that are waiting are written before the DDL: the DDL may change the
+                // table they are written to
+                land(conn, group.schema, group.table, actions);
+                actions.clear();
+                applyDdl(conn, record, group);
+                forget(group);
+                continue;
+            }
+            TableSchemaInfo source = schemaOf(record);
+            DestTable dest = ensureTable(conn, group.schema, group.table, source);
+            actions.add(new Action(record, plan(record, source, dest)));
+        }
+        land(conn, group.schema, group.table, actions);
+    }
+
+    /**
+     * Writes the rows of one table.
+     *
+     * <p>The rows are written in the order of the binlog: the upserts that follow each other are
+     * batched, a delete is written on its own (the row it removes may have been written by the
+     * upsert before it).
+     *
+     * <p>The changes of one row are folded: only the last one of a batch is written. The ones
+     * before it are overwritten by it anyway, and PostgreSQL refuses a statement that touches the
+     * same row twice ({@code ON CONFLICT DO UPDATE cannot affect row a second time}).
+     *
+     * @param conn    the connection to the destination
+     * @param schema  the schema of the destination
+     * @param table   the table of the destination
+     * @param actions the changes to write
+     * @throws Exception when the landing fails
+     */
+    protected void land(Connection conn, String schema, String table, List<Action> actions) throws Exception {
+        if (actions == null || actions.isEmpty()) {
+            return;
+        }
+        Map<String, Action> pending = new LinkedHashMap<>();
+        String signature = null;
+        for (Action action : actions) {
+            String current = action.plan.signature();
+            if (pending.isEmpty()) {
+                signature = current;
+            } else if (!current.equals(signature)) {
+                // the schema of the source changed in the middle of the batch: the rows that wait
+                // are written with the statement of their own plan
+                flush(conn, schema, table, new ArrayList<>(pending.values()));
+                pending.clear();
+                signature = current;
+            }
+            if (action.record.op() == OpType.DELETE) {
+                flush(conn, schema, table, new ArrayList<>(pending.values()));
+                pending.clear();
+                signature = null;
+                deleteRow(conn, schema, table, action);
+            } else {
+                pending.put(foldKey(action), action);
+                if (pending.size() >= options.batchSize()) {
+                    flush(conn, schema, table, new ArrayList<>(pending.values()));
+                    pending.clear();
+                    signature = null;
+                }
+            }
+        }
+        flush(conn, schema, table, new ArrayList<>(pending.values()));
+    }
+
+    /**
+     * The key that identifies the row of a change: the values of the columns of the conflict
+     * target.
+     *
+     * @param action the change
+     * @return the key of the row
+     */
+    private static String foldKey(Action action) {
+        WritePlan plan = action.plan;
+        StringBuilder sb = new StringBuilder();
+        for (String key : plan.keyColumns) {
+            if (sb.length() > 0) {
+                sb.append('\0');
+            }
+            Object value = plan.technicalKey
+                    ? action.record.key()
+                    : action.record.row().get(key);
+            sb.append(value == null ? "" : value);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Writes the rows that wait.
+     *
+     * @param conn    the connection to the destination
+     * @param schema  the schema of the destination
+     * @param table   the table of the destination
+     * @param pending the rows to write
+     * @throws SQLException when the rows cannot be written
+     */
+    protected void flush(Connection conn, String schema, String table, List<Action> pending) throws SQLException {
+        if (pending.isEmpty()) {
+            return;
+        }
+        WritePlan plan = pending.get(0).plan;
+        String sql = dialect.upsertSql(dialect.qualifiedName(schema, table), plan.columnNames(), plan.keyColumns);
+        if (options.errorSkip()) {
+            // the rows are written one by one: a row that fails is rolled back to its savepoint
+            // and skipped, the other rows are kept
+            try (PreparedStatement statement = conn.prepareStatement(sql)) {
+                for (Action action : pending) {
+                    Savepoint savepoint = conn.setSavepoint();
+                    try {
+                        bindRow(statement, action);
+                        statement.executeUpdate();
+                    } catch (SQLException e) {
+                        conn.rollback(savepoint);
+                        LOG.log(Level.SEVERE, "The row is skipped: " + action.record.summary(), e);
+                    }
+                }
+            }
+            return;
+        }
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            for (Action action : pending) {
+                bindRow(statement, action);
+                statement.addBatch();
+            }
+            statement.executeBatch();
+        }
+    }
+
+    /**
+     * Deletes one row.
+     *
+     * @param conn   the connection to the destination
+     * @param schema the schema of the destination
+     * @param table  the table of the destination
+     * @param action the change to write
+     * @throws SQLException when the row cannot be deleted
+     */
+    private void deleteRow(Connection conn, String schema, String table, Action action) throws SQLException {
+        WritePlan plan = action.plan;
+        String sql = dialect.deleteSql(dialect.qualifiedName(schema, table), plan.keyColumns);
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            int index = 1;
+            for (String key : plan.keyColumns) {
+                binder.bind(statement, index, plan.source(key), plan.target(key), keyValue(action.record, key, plan));
+                index++;
+            }
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * Binds the values of one row to the parameters of a statement.
+     *
+     * @param statement the statement
+     * @param action    the change to write
+     * @throws SQLException when the values cannot be bound
+     */
+    protected void bindRow(PreparedStatement statement, Action action) throws SQLException {
+        Map<String, Object> row = action.record.row();
+        int index = 1;
+        for (WriteColumn column : action.plan.columns) {
+            Object value = column.technicalKey ? action.record.key() : row.get(column.name);
+            binder.bind(statement, index, column.source, column.target, value);
+            index++;
+        }
+    }
+
+    /**
+     * The value of a column of the conflict target.
+     *
+     * @param record the change
+     * @param key    the name of the column
+     * @param plan   the plan of the change
+     * @return the value
+     */
+    private static Object keyValue(SinkRecord record, String key, WritePlan plan) {
+        if (plan.technicalKey) {
+            return record.key();
+        }
+        return record.row().get(key);
+    }
+
+    /**
+     * Makes sure the table of the destination exists and matches the schema of the source.
+     *
+     * @param conn   the connection to the destination
+     * @param schema the schema of the destination
+     * @param table  the table of the destination
+     * @param source the schema of the source
+     * @return the table of the destination
+     * @throws SQLException when the table cannot be read or changed
+     */
+    protected DestTable ensureTable(Connection conn, String schema, String table, TableSchemaInfo source)
+            throws SQLException {
+        String key = schema + "." + table;
+        DestTable dest = tables.get(key);
+        if (dest != null && source.equals(synced.get(key))) {
+            // nothing changed since the last synchronization
+            return dest;
+        }
+        dest = DestTable.read(conn, dialect, schema, table);
+        if (dest == null) {
+            if (!options.autoCreate()) {
+                throw new IllegalStateException("The table " + schema + "." + table
+                        + " does not exist in the destination and auto-create is off");
+            }
+            createTable(conn, schema, table, source);
+            dest = DestTable.read(conn, dialect, schema, table);
+            if (dest == null) {
+                throw new IllegalStateException(
+                        "The table " + schema + "." + table + " cannot be read after it was created");
+            }
+        }
+        evolution.sync(conn, dest, source);
+        syncOwnColumns(conn, dest, source);
+        syncKey(conn, dest, source);
+        // the columns and the constraints may have changed: the metadata is read again
+        DestTable refreshed = DestTable.read(conn, dialect, schema, table);
+        if (refreshed != null) {
+            dest = refreshed;
+        }
+        tables.put(key, dest);
+        synced.put(key, source);
+        return dest;
+    }
+
+    /**
+     * Creates the table of the destination.
+     *
+     * @param conn   the connection to the destination
+     * @param schema the schema of the destination
+     * @param table  the table of the destination
+     * @param source the schema of the source
+     * @throws SQLException when the table cannot be created
+     */
+    protected void createTable(Connection conn, String schema, String table, TableSchemaInfo source)
+            throws SQLException {
+        if (schema != null && !schema.isEmpty()) {
+            execute(conn, dialect.createSchemaSql(schema));
+        }
+        List<ColumnSchema> columns = new ArrayList<>();
+        for (ColumnSchema column : source.columns()) {
+            if (RowConstants.SYNC_TS.equals(column.name())) {
+                continue;
+            }
+            columns.add(column);
+        }
+        List<String> keys = keyColumns(source);
+        if (WritePlanner.isTechnical(keys)) {
+            columns.add(WritePlanner.technicalColumn());
+        }
+        if (options.includeFts()) {
+            columns.add(WritePlanner.ftsColumn());
+        }
+        String sql = dialect.createTableSql(dialect.qualifiedName(schema, table), columns, keys);
+        LOG.info("The table " + schema + "." + table + " is created: " + sql);
+        execute(conn, sql);
+    }
+
+    /**
+     * Adds the columns the sink needs on its own.
+     *
+     * <p>They are not part of the schema of the source, so the evolution of the schema does not
+     * know them: the technical key column (the conflict target of a table that has no primary
+     * key) and the column of the timestamp of the materialization.
+     *
+     * @param conn   the connection to the destination
+     * @param dest   the table of the destination
+     * @param source the schema of the source
+     * @throws SQLException when a column cannot be added
+     */
+    private void syncOwnColumns(Connection conn, DestTable dest, TableSchemaInfo source) throws SQLException {
+        if (WritePlanner.isTechnical(keyColumns(source)) && dest.column(JdbcSinkOptions.KEY_COLUMN) == null) {
+            String sql = dialect.addColumnSql(dest.qualifiedName(), WritePlanner.technicalColumn());
+            LOG.info("The technical key column is missing in " + dest.qualifiedName() + ", it is added: " + sql);
+            execute(conn, sql);
+        }
+        if (options.includeFts() && dest.column(RowConstants.SYNC_TS) == null) {
+            String sql = dialect.addColumnSql(dest.qualifiedName(), WritePlanner.ftsColumn());
+            LOG.info("The column " + RowConstants.SYNC_TS + " is missing in " + dest.qualifiedName() + ", it is added: "
+                    + sql);
+            execute(conn, sql);
+        }
+    }
+
+    /**
+     * Makes the conflict target of the upsert the one of the source.
+     *
+     * <p>The conflict target has to exist in the destination, otherwise the upsert fails: a table
+     * that the sink created on its own (the table of the source existed before the capture
+     * started, so its DDL was never published) gets its primary key here, even when the DDL of
+     * the source is applied.
+     *
+     * <p>When the DDL of the source is applied to the destination, the constraints are maintained
+     * by that DDL, so the sink does not change a primary key that is already there.
+     *
+     * @param conn   the connection to the destination
+     * @param dest   the table of the destination
+     * @param source the schema of the source
+     * @throws SQLException when the constraint cannot be changed
+     */
+    protected void syncKey(Connection conn, DestTable dest, TableSchemaInfo source) throws SQLException {
+        List<String> keys = keyColumns(source);
+        if (WritePlanner.isTechnical(keys)) {
+            if (!dest.hasUniqueOn(JdbcSinkOptions.KEY_COLUMN)) {
+                // the technical key column is the conflict target of the upsert: it has to be
+                // unique, otherwise the row would be written twice
+                String sql = dialect.addUniqueSql(
+                        dest.qualifiedName(),
+                        constraintName(dest, JdbcSinkOptions.KEY_COLUMN),
+                        List.of(JdbcSinkOptions.KEY_COLUMN));
+                LOG.info("The technical key column of " + dest.qualifiedName() + " is made unique: " + sql);
+                execute(conn, sql);
+            }
+            return;
+        }
+        if (sameKeys(dest.primaryKeys(), keys)) {
+            return;
+        }
+        if (dest.hasPrimaryKey()) {
+            if (options.applyDdl()) {
+                // the DDL of the source maintains the constraint
+                return;
+            }
+            String sql = dialect.dropPrimaryKeySql(dest.qualifiedName());
+            LOG.info("The primary key of " + dest.qualifiedName() + " is dropped: " + sql);
+            execute(conn, sql);
+        }
+        String sql = dialect.addPrimaryKeySql(dest.qualifiedName(), keys);
+        LOG.info("The primary key of " + dest.qualifiedName() + " is " + keys + ": " + sql);
+        execute(conn, sql);
+    }
+
+    /**
+     * Applies the DDL of the source to the destination.
+     *
+     * @param conn   the connection to the destination
+     * @param record the DDL
+     * @param group  the group of the DDL
+     * @throws SQLException when the DDL fails and the policy is {@code fail}
+     */
+    protected void applyDdl(Connection conn, SinkRecord record, Group group) throws SQLException {
+        if (!options.applyDdl()) {
+            LOG.info("The DDL is not applied (apply-ddl is off): " + record.ddl());
+            return;
+        }
+        for (String sql : ddlStatements(record.ddl(), record, group.schema, group.table)) {
+            if (sql == null || sql.isBlank()) {
+                continue;
+            }
+            try {
+                LOG.info("The DDL is applied: " + sql);
+                execute(conn, sql);
+            } catch (SQLException e) {
+                if (!options.ddlSkip()) {
+                    throw e;
+                }
+                LOG.log(Level.SEVERE, "The DDL is skipped: " + sql, e);
+            }
+        }
+    }
+
+    /**
+     * The statements that apply a DDL of the source to the destination.
+     *
+     * <p>One DDL of the source can need more than one statement (a table with an index, for
+     * instance), so the DDL is translated into a list of statements.
+     *
+     * @param ddl        the statement of the source
+     * @param record     the DDL
+     * @param schema     the schema of the destination
+     * @param table      the table of the destination
+     * @return the statements to execute, empty when there is nothing to do
+     */
+    protected List<String> ddlStatements(String ddl, SinkRecord record, String schema, String table) {
+        String sql = rewriteDdl(ddl, record, schema, table);
+        if (sql == null || sql.isBlank()) {
+            return List.of();
+        }
+        return List.of(sql);
+    }
+
+    /**
+     * Rewrites the name of the table of a DDL, so that it names the table of the destination.
+     *
+     * @param ddl        the statement of the source
+     * @param record     the DDL
+     * @param schema     the schema of the destination
+     * @param table      the table of the destination
+     * @return the statement, rewritten
+     */
+    protected String rewriteDdl(String ddl, SinkRecord record, String schema, String table) {
+        return DdlRewriter.rewrite(dialect, ddl, record.database(), record.table(), schema, table);
+    }
+
+    /**
+     * The schema of the source of a change.
+     *
+     * <p>It is the schema of the {@code cdc.schema} header; a message of a capture that does not
+     * publish the header (an older version) falls back to the types that the values suggest.
+     *
+     * @param record the change
+     * @return the schema of the source, never {@code null}
+     */
+    protected TableSchemaInfo schemaOf(SinkRecord record) {
+        TableSchemaInfo schema = record.schema();
+        if (schema != null && !schema.isEmpty()) {
+            return schema;
+        }
+        return infer(record.row());
+    }
+
+    /**
+     * Derives a schema out of the values of a row.
+     *
+     * <p>It is the fallback for the messages that carry no {@code cdc.schema} header: the types
+     * are guessed out of the Java types of the values, so the table of the destination is built
+     * out of texts and numbers. The primary key is not known either, so the technical key column
+     * is used.
+     *
+     * @param row the row of the change
+     * @return the schema
+     */
+    public static TableSchemaInfo infer(Map<String, Object> row) {
+        List<ColumnSchema> columns = new ArrayList<>();
+        if (row != null) {
+            for (Map.Entry<String, Object> entry : row.entrySet()) {
+                String name = entry.getKey();
+                if (RowConstants.SYNC_TS.equals(name)) {
+                    continue;
+                }
+                columns.add(new ColumnSchema(name, family(entry.getValue()), 0, 0, 0, 0, true, false, false));
+            }
+        }
+        return new TableSchemaInfo(columns, List.of());
+    }
+
+    /**
+     * The type family a value suggests.
+     *
+     * @param value the value
+     * @return the family
+     */
+    private static String family(Object value) {
+        if (value == null) {
+            return ColumnSchema.TEXT;
+        }
+        if (value instanceof Boolean) {
+            return ColumnSchema.TINYINT;
+        }
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            return ColumnSchema.INT;
+        }
+        if (value instanceof Long || value instanceof java.math.BigInteger) {
+            return ColumnSchema.BIGINT;
+        }
+        if (value instanceof java.math.BigDecimal) {
+            return ColumnSchema.DECIMAL;
+        }
+        if (value instanceof Float) {
+            return ColumnSchema.FLOAT;
+        }
+        if (value instanceof Double) {
+            return ColumnSchema.DOUBLE;
+        }
+        if (value instanceof byte[]) {
+            return ColumnSchema.BLOB;
+        }
+        return ColumnSchema.TEXT;
+    }
+
+    /**
+     * The columns the conflict target of the upsert is made of.
+     *
+     * @param source the schema of the source
+     * @return the names of the columns
+     */
+    protected List<String> keyColumns(TableSchemaInfo source) {
+        return planner.keyColumns(source);
+    }
+
+    /**
+     * Builds the plan of a change: the columns that are written and the conflict target.
+     *
+     * @param record the change
+     * @param source the schema of the source
+     * @param dest   the table of the destination
+     * @return the plan
+     */
+    protected WritePlan plan(SinkRecord record, TableSchemaInfo source, DestTable dest) {
+        return planner.plan(record, source, dest);
+    }
+
+    /**
+     * Groups the records of a batch by the table of the destination.
+     *
+     * @param records the records of the batch
+     * @return the groups, in the order of the batch
+     */
+    private List<Group> group(List<SinkRecord> records) {
+        Map<String, Group> groups = new LinkedHashMap<>();
+        for (SinkRecord record : records) {
+            String schema = options.schemaOr(record.database());
+            String table = options.tableName(record.table());
+            String key = schema + "." + table;
+            Group group = groups.get(key);
+            if (group == null) {
+                group = new Group(schema, table);
+                groups.put(key, group);
+            }
+            group.records.add(record);
+        }
+        return new ArrayList<>(groups.values());
+    }
+
+    /**
+     * Forgets the metadata of a table, e.g. after a DDL that changed it.
+     *
+     * @param group the group of the table
+     */
+    private void forget(Group group) {
+        String key = group.schema + "." + group.table;
+        tables.remove(key);
+        synced.remove(key);
+    }
+
+    /**
+     * Forgets the metadata of every table, e.g. after a transaction that was rolled back.
+     */
+    private void forgetAll() {
+        tables.clear();
+        synced.clear();
+    }
+
+    /**
+     * @return the connection to the destination, opened again when it is broken
+     * @throws SQLException when the destination cannot be reached
+     */
+    protected Connection connection() throws SQLException {
+        if (connection == null || connection.isClosed() || !connection.isValid(2)) {
+            LOG.warning("The connection to the destination is broken, it is opened again");
+            connection = connect(options);
+            tables.clear();
+            synced.clear();
+        }
+        return connection;
+    }
+
+    /**
+     * Executes a statement of the DDL.
+     *
+     * @param conn the connection to the destination
+     * @param sql  the statement
+     * @throws SQLException when the statement fails
+     */
+    protected static void execute(Connection conn, String sql) throws SQLException {
+        try (Statement statement = conn.createStatement()) {
+            statement.execute(sql);
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "The statement failed: " + sql, e);
+            throw e;
+        }
+    }
+
+    /**
+     * Rolls the transaction back.
+     *
+     * @param conn the connection to the destination
+     */
+    private static void rollback(Connection conn) {
+        try {
+            conn.rollback();
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "The transaction cannot be rolled back", e);
+        }
+    }
+
+    /**
+     * Restores the mode of the connection.
+     *
+     * @param conn       the connection to the destination
+     * @param autoCommit the mode before the batch
+     */
+    private static void restore(Connection conn, boolean autoCommit) {
+        try {
+            conn.setAutoCommit(autoCommit);
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "The mode of the connection cannot be restored", e);
+        }
+    }
+
+    /**
+     * Whether two lists of columns are the same.
+     *
+     * @param left  the first list
+     * @param right the second list
+     * @return whether the lists hold the same columns
+     */
+    private static boolean sameKeys(List<String> left, List<String> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (int i = 0; i < left.size(); i++) {
+            if (!left.get(i).equalsIgnoreCase(right.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The name of the constraint of the technical key column.
+     *
+     * @param dest   the table of the destination
+     * @param column the column of the constraint
+     * @return the name of the constraint
+     */
+    private static String constraintName(DestTable dest, String column) {
+        String name = ("uk_" + dest.table() + "_" + column).toLowerCase(Locale.ROOT);
+        return name.length() > 60 ? name.substring(0, 60) : name;
+    }
+
+    @Override
+    public void close() throws Exception {
+        Connection conn = connection;
+        connection = null;
+        if (conn != null && !conn.isClosed()) {
+            conn.close();
+        }
+    }
+
+    /**
+     * The records of one table of the destination.
+     */
+    protected static final class Group {
+
+        protected final String schema;
+
+        protected final String table;
+
+        protected final List<SinkRecord> records = new ArrayList<>();
+
+        Group(String schema, String table) {
+            this.schema = schema;
+            this.table = table;
+        }
+    }
+
+    /**
+     * One change to write, with the plan of the columns it is written to.
+     */
+    protected static final class Action {
+
+        /**
+         * The change.
+         */
+        public final SinkRecord record;
+
+        /**
+         * The plan of the columns the change is written to.
+         */
+        public final WritePlan plan;
+
+        Action(SinkRecord record, WritePlan plan) {
+            this.record = record;
+            this.plan = plan;
+        }
+    }
+}

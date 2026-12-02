@@ -1,0 +1,304 @@
+package com.dyrnq.cdc.sink.jdbc;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.sink.SinkContext;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+
+/**
+ * Tests of the landing into a JDBC database.
+ *
+ * <p>They run against the MySQL and the PostgreSQL of the local machine; the databases that are
+ * not available are skipped.
+ */
+class JdbcSinkLandingTest {
+
+    private static final String SCHEMA = "cdc_landing_test";
+
+    /**
+     * A name that is longer than the VARCHAR(64) of the destination.
+     */
+    private static final String LONG_NAME = "a name that is much much much longer than the column of the destination";
+
+    private static final TableSchemaInfo ORDER = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
+            List.of("id"));
+
+    static Stream<TestDatabases.Database> databases() {
+        return TestDatabases.all().stream();
+    }
+
+    @BeforeEach
+    void removeTheSchema() {
+        for (TestDatabases.Database database : TestDatabases.all()) {
+            TestDatabases.drop(database, SCHEMA);
+        }
+    }
+
+    private static void assumeAvailable(TestDatabases.Database database) {
+        try (Connection c = TestDatabases.connect(database)) {
+            assertNotNull(c);
+        } catch (SQLException e) {
+            Assumptions.assumeTrue(false, "the local " + database.name() + " is unavailable, skipping");
+        }
+    }
+
+    private static JdbcSinkWriter writer(TestDatabases.Database database, String... options) throws Exception {
+        Map<String, String> values = new LinkedHashMap<>();
+        values.put("url", database.url());
+        values.put("username", database.username());
+        values.put("password", database.password());
+        values.put("schema", SCHEMA);
+        for (int i = 0; i < options.length; i += 2) {
+            values.put(options[i], options[i + 1]);
+        }
+        SinkContext context = new SinkContext("jdbc", "test", List.of(), "", SpiOptions.of(values));
+        return new JdbcSinkWriter(context);
+    }
+
+    private static Map<String, Object> row(Object id, String name, String amount, String createdAt) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("name", name);
+        row.put("amount", amount);
+        row.put("created_at", createdAt);
+        row.put("f_ts", 1700000000000L);
+        return row;
+    }
+
+    private static SinkRecord change(
+            OpType op, String table, Map<String, Object> row, TableSchemaInfo schema, String key) {
+        return new SinkRecord("flink.demo." + table, key, op, "demo", table, "", 1700000000000L, row, schema);
+    }
+
+    private static Object query(TestDatabases.Database database, String sql) throws SQLException {
+        try (Connection c = TestDatabases.connect(database);
+                Statement statement = c.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            if (!rs.next()) {
+                return null;
+            }
+            Object value = rs.getObject(1);
+            return value;
+        }
+    }
+
+    private static String table(TestDatabases.Database database, String table) {
+        return "mysql".equals(database.name())
+                ? "`" + SCHEMA + "`.`" + table + "`"
+                : "\"" + SCHEMA + "\".\"" + table + "\"";
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the table is created out of the schema and the row is written")
+    void theTableIsCreated(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+        assertEquals("first", query(database, "SELECT name FROM " + table(database, "t_order")));
+        assertEquals("10.50", String.valueOf(query(database, "SELECT amount FROM " + table(database, "t_order"))));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the same batch written twice leaves one row")
+    void theLandingIsIdempotent(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        List<SinkRecord> batch = List.of(
+                change(OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1"));
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(batch);
+            writer.write(batch);
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an update overwrites the row")
+    void anUpdateOverwritesTheRow(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            writer.write(List.of(change(
+                    OpType.UPDATE_AFTER,
+                    "t_order",
+                    row(1L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                    ORDER,
+                    "1")));
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+        assertEquals("second", query(database, "SELECT name FROM " + table(database, "t_order")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a delete removes the row")
+    void aDeleteRemovesTheRow(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            writer.write(List.of(change(
+                    OpType.DELETE, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+        }
+        assertEquals(0, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a table without a primary key lands in the technical key column")
+    void theTechnicalKeyColumn(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_event", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), source, "1")));
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_event", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), source, "1")));
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_event"));
+        assertEquals(
+                "1", query(database, "SELECT " + JdbcSinkOptions.KEY_COLUMN + " FROM " + table(database, "t_event")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a column that is missing in the destination is added")
+    void aColumnIsAdded(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+        }
+        // the source has got a new column
+        TableSchemaInfo extended = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                        new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                        new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false),
+                        new ColumnSchema("note", ColumnSchema.VARCHAR, 128, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        try (JdbcSinkWriter writer = writer(database)) {
+            Map<String, Object> row = row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z");
+            row.put("note", "a note");
+            writer.write(List.of(change(OpType.UPDATE_AFTER, "t_order", row, extended, "1")));
+        }
+        assertEquals("a note", query(database, "SELECT note FROM " + table(database, "t_order")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the DDL of the source is applied when the option is on")
+    void theDdlIsApplied(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        String ddl = "mysql".equals(database.name())
+                ? "ALTER TABLE `t_order` ADD COLUMN `note` VARCHAR(128)"
+                : "ALTER TABLE \"t_order\" ADD COLUMN \"note\" VARCHAR(128)";
+        try (JdbcSinkWriter writer = writer(database, "apply-ddl", "true")) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            writer.write(List.of(new SinkRecord(
+                    "flink.demo.t_order", "", OpType.DDL, "demo", "t_order", ddl, 1700000000000L, Map.of())));
+        }
+        // the type is spelled differently by the two databases (varchar / character varying)
+        assertTrue(columnType(database, "t_order", "note").contains("char"), "the column is added by the DDL");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a row that does not fit fails the batch")
+    void aRowThatDoesNotFit(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(2L, LONG_NAME, "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "2"))));
+        }
+        // the failed batch is rolled back: only the first row is there
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a row that does not fit is skipped when the policy is skip")
+    void aRowThatDoesNotFitIsSkipped(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database, "error-policy", "skip")) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            writer.write(List.of(
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(2L, LONG_NAME, "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "2"),
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "3")));
+        }
+        // the row that did not fit is skipped, the other one is written
+        assertEquals(2, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    /**
+     * The type of a column of the destination.
+     *
+     * @param database the database
+     * @param table    the name of the table
+     * @param column   the name of the column
+     * @return the type, in lower case
+     * @throws SQLException when the metadata cannot be read
+     */
+    private static String columnType(TestDatabases.Database database, String table, String column) throws SQLException {
+        boolean mysql = "mysql".equals(database.name());
+        try (Connection c = TestDatabases.connect(database);
+                ResultSet rs =
+                        c.getMetaData().getColumns(mysql ? SCHEMA : null, mysql ? null : SCHEMA, table, column)) {
+            assertTrue(rs.next(), "the column " + column + " does not exist in " + table);
+            return rs.getString("TYPE_NAME").toLowerCase(Locale.ROOT);
+        }
+    }
+}

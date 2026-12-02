@@ -1,0 +1,271 @@
+package com.dyrnq.cdc.sink.es;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
+import java.util.Map;
+import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.RowConstants;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+/**
+ * The documents of the changes, and the bulk request that carries them.
+ *
+ * <p>The body of a message only carries the values of a row, rendered by the rules of the
+ * capture: a date is a string, a binary value is a base64 string, a decimal is an exact
+ * decimal. The <b>schema</b> of the source (the header {@code cdc.schema}) says how the value
+ * has to be read, so that the document holds the value itself and not its text.
+ *
+ * <p>The identifier of a document is the key of the message: the values of the primary key
+ * joined with {@code |}. It is the identifier of the row, so writing the same message twice
+ * lands on the same document (the landing is idempotent, as the at-least-once semantics of the
+ * sink require).
+ */
+public final class EsDocuments {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
+
+    private EsDocuments() {}
+
+    /**
+     * The identifier of the document of a change.
+     *
+     * <p>It is the key of the message. A message without a key (a table without a primary key
+     * and a capture that does not build one) gets the digest of the row, so that the same row
+     * always lands on the same document.
+     *
+     * @param record the change
+     * @return the identifier of the document
+     */
+    public static String idOf(SinkRecord record) {
+        if (record.key() != null && !record.key().isEmpty()) {
+            return record.key();
+        }
+        return digest(record.row());
+    }
+
+    /**
+     * The digest of the content of a row.
+     *
+     * @param row the row
+     * @return the digest, as a hexadecimal text
+     */
+    public static String digest(Map<String, Object> row) {
+        StringBuilder sb = new StringBuilder();
+        row.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(entry -> sb.append(entry.getKey())
+                        .append('=')
+                        .append(entry.getValue())
+                        .append('\n'));
+        try {
+            byte[] hash =
+                    MessageDigest.getInstance("SHA-1").digest(sb.toString().getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                out.append(Character.forDigit((b >> 4) & 0xF, 16));
+                out.append(Character.forDigit(b & 0xF, 16));
+            }
+            return out.toString();
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-1 is part of every runtime
+            throw new IllegalStateException("The digest of the row cannot be computed", e);
+        }
+    }
+
+    /**
+     * The document of a change.
+     *
+     * @param record     the change
+     * @param includeMeta whether the metadata of the change is added to the document
+     * @param includeFts  whether the column of the timestamp of the materialization is written to
+     *                    the document
+     * @return the document
+     */
+    public static ObjectNode document(SinkRecord record, boolean includeMeta, boolean includeFts) {
+        ObjectNode document = NODES.objectNode();
+        TableSchemaInfo schema = record.schema();
+        for (Map.Entry<String, Object> entry : record.row().entrySet()) {
+            if (!includeFts && RowConstants.SYNC_TS.equals(entry.getKey())) {
+                continue;
+            }
+            ColumnSchema column = schema == null ? null : schema.column(entry.getKey());
+            document.set(entry.getKey(), value(column, entry.getValue()));
+        }
+        if (includeMeta) {
+            ObjectNode meta = document.putObject(EsSinkOptions.META_FIELD);
+            meta.put("op", record.op() == null ? "" : record.op().name().toLowerCase(java.util.Locale.ROOT));
+            meta.put("ts", record.ts());
+            meta.put("db", record.database());
+            meta.put("table", record.table());
+            meta.put("source", record.topic());
+            meta.put("key", record.key() == null ? "" : record.key());
+        }
+        return document;
+    }
+
+    /**
+     * The value of a column, as it is written in the document.
+     *
+     * <p>The schema of the source decides how the value is read: a binary value is a base64
+     * string (the {@code binary} of Elasticsearch is a base64 text as well), a JSON document is
+     * a base64 string that holds a JSON text, a time is a text of the wall clock.
+     *
+     * @param column the schema of the column of the source, {@code null} when it is not known
+     * @param value  the value of the row
+     * @return the value of the document
+     */
+    public static JsonNode value(ColumnSchema column, Object value) {
+        if (value == null) {
+            return NODES.nullNode();
+        }
+        if (column == null) {
+            return text(value);
+        }
+        switch (column.type()) {
+            case ColumnSchema.BLOB:
+            case ColumnSchema.BIT:
+            case ColumnSchema.GEOMETRY:
+                // the binary of Elasticsearch is a base64 text
+                return NODES.textNode(String.valueOf(value));
+            case ColumnSchema.JSON:
+                return json(value);
+            case ColumnSchema.TIME:
+                return NODES.numberNode(millisOfMidnight(String.valueOf(value)));
+            case ColumnSchema.DECIMAL:
+                return NODES.numberNode(decimal(value));
+            case ColumnSchema.DATE:
+            case ColumnSchema.DATETIME:
+                return NODES.textNode(String.valueOf(value));
+            default:
+                return text(value);
+        }
+    }
+
+    /**
+     * A value that is neither a binary nor a JSON document.
+     *
+     * @param value the value
+     * @return the value of the document
+     */
+    private static JsonNode text(Object value) {
+        if (value instanceof Byte
+                || value instanceof Short
+                || value instanceof Integer
+                || value instanceof Long
+                || value instanceof java.math.BigInteger) {
+            return NODES.numberNode(((Number) value).longValue());
+        }
+        if (value instanceof Number number) {
+            return NODES.numberNode(number.doubleValue());
+        }
+        if (value instanceof Boolean bool) {
+            return NODES.booleanNode(bool);
+        }
+        return NODES.textNode(String.valueOf(value));
+    }
+
+    /**
+     * A JSON document: the capture renders it as a base64 string.
+     *
+     * @param value the value
+     * @return the document of the value
+     */
+    private static JsonNode json(Object value) {
+        String text = String.valueOf(value);
+        String decoded = text;
+        try {
+            decoded = new String(Base64.getDecoder().decode(text), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            // the value is not a base64 string: it is the JSON text itself
+        }
+        try {
+            return MAPPER.readTree(decoded);
+        } catch (Exception e) {
+            // the value is not a JSON document: it is stored as a text
+            return NODES.textNode(decoded);
+        }
+    }
+
+    /**
+     * A decimal: the capture renders it as an exact decimal text.
+     *
+     * @param value the value
+     * @return the value of the document
+     */
+    private static double decimal(Object value) {
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        try {
+            return Double.parseDouble(String.valueOf(value));
+        } catch (NumberFormatException e) {
+            return 0d;
+        }
+    }
+
+    /**
+     * The number of milliseconds since the midnight of a time.
+     *
+     * <p>The capture renders a time as a text of the wall clock ({@code 10:20:30.123456Z}).
+     *
+     * @param value the value
+     * @return the number of milliseconds
+     */
+    public static long millisOfMidnight(String value) {
+        String text = value.trim();
+        if (text.endsWith("Z")) {
+            text = text.substring(0, text.length() - 1);
+        }
+        String[] parts = text.split(":");
+        try {
+            long hours = Long.parseLong(parts[0]);
+            long minutes = parts.length > 1 ? Long.parseLong(parts[1]) : 0;
+            double seconds = parts.length > 2 ? Double.parseDouble(parts[2]) : 0d;
+            return (hours * 3600L + minutes * 60L) * 1000L + Math.round(seconds * 1000d);
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Appends one change to the body of a bulk request.
+     *
+     * <p>The body is the NDJSON of Elasticsearch: one line per action, one line per document. A
+     * delete has no document.
+     *
+     * @param sb          the buffer
+     * @param index       the name of the index
+     * @param record      the change
+     * @param includeMeta whether the metadata of the change is added to the document
+     * @param includeFts  whether the column of the timestamp of the materialization is written to
+     *                    the document
+     */
+    public static void append(
+            StringBuilder sb, String index, SinkRecord record, boolean includeMeta, boolean includeFts) {
+        String id = idOf(record);
+        if (record.op() == OpType.DELETE) {
+            ObjectNode action = NODES.objectNode();
+            ObjectNode delete = action.putObject("delete");
+            delete.put("_index", index);
+            delete.put("_id", id);
+            sb.append(action.toString()).append('\n');
+            return;
+        }
+        ObjectNode action = NODES.objectNode();
+        ObjectNode indexAction = action.putObject("index");
+        indexAction.put("_index", index);
+        indexAction.put("_id", id);
+        sb.append(action.toString()).append('\n');
+        sb.append(document(record, includeMeta, includeFts).toString()).append('\n');
+    }
+}

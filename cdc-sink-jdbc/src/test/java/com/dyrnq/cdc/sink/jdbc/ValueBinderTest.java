@@ -1,0 +1,148 @@
+package com.dyrnq.cdc.sink.jdbc;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.PreparedStatement;
+import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.Base64;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.ColumnSchema;
+
+/**
+ * Tests of the binding of the values of a row to the parameters of a statement.
+ *
+ * <p>The capture renders the values as text (a date is {@code "2024-01-15"}, a binary value is a
+ * base64 string), the destination expects the Java types of its driver.
+ */
+class ValueBinderTest {
+
+    private final RecordingStatement recorder = new RecordingStatement();
+
+    private final PreparedStatement statement = recorder.statement();
+
+    private static ColumnSchema column(String type) {
+        return new ColumnSchema("c", type, 0, 0, 0, 0, true, false, false);
+    }
+
+    @Test
+    @DisplayName("a date is bound as a date")
+    void aDate() throws Exception {
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.DATE), null, "2024-01-15");
+        assertEquals(LocalDate.of(2024, 1, 15), recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a date and a time is bound as a date and a time")
+    void aDateTime() throws Exception {
+        new ValueBinder(new MysqlDialect())
+                .bind(statement, 1, column(ColumnSchema.DATETIME), null, "2024-01-15T10:20:30.123Z");
+        assertEquals(LocalDateTime.of(2024, 1, 15, 10, 20, 30, 123_000_000), recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a date and a time without the marker is bound as well")
+    void aDateTimeWithoutTheMarker() throws Exception {
+        new ValueBinder(new MysqlDialect())
+                .bind(statement, 1, column(ColumnSchema.DATETIME), null, "2024-01-15T10:20:30");
+        assertEquals(LocalDateTime.of(2024, 1, 15, 10, 20, 30), recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a time is bound as a time")
+    void aTime() throws Exception {
+        new ValueBinder(new PostgresDialect()).bind(statement, 1, column(ColumnSchema.TIME), null, "10:20:30.00000Z");
+        assertEquals(LocalTime.of(10, 20, 30), recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("MySQL understands a time that is longer than a day")
+    void aLongTimeInMySql() throws Exception {
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.TIME), null, "25:00:00.00000Z");
+        assertEquals("25:00:00.00000", recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a binary value is decoded")
+    void aBinaryValue() throws Exception {
+        byte[] bytes = "hello".getBytes(StandardCharsets.UTF_8);
+        String base64 = Base64.getEncoder().encodeToString(bytes);
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.BLOB), null, base64);
+        assertArrayEquals(bytes, (byte[]) recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a JSON document is decoded")
+    void aJsonDocument() throws Exception {
+        String json = "{\"a\":1}";
+        String base64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.JSON), null, base64);
+        assertEquals(json, recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a JSON document is bound as an object in PostgreSQL")
+    void aJsonDocumentInPostgres() throws Exception {
+        String json = "{\"a\":1}";
+        String base64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        new ValueBinder(new PostgresDialect()).bind(statement, 1, column(ColumnSchema.JSON), null, base64);
+        assertEquals(json, recorder.value(1));
+        assertEquals(Types.OTHER, recorder.type(1));
+    }
+
+    @Test
+    @DisplayName("a decimal keeps its exact value")
+    void aDecimal() throws Exception {
+        new ValueBinder(new MysqlDialect())
+                .bind(statement, 1, column(ColumnSchema.DECIMAL), null, new BigDecimal("1234.5600"));
+        assertEquals(new BigDecimal("1234.5600"), recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a number that is written as text is bound as a number")
+    void aNumberThatIsWrittenAsText() throws Exception {
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.INT), null, "42");
+        assertEquals(42, recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a null is bound as a null of the type of the column")
+    void aNull() throws Exception {
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.VARCHAR), null, null);
+        assertNull(recorder.value(1));
+        assertEquals(Types.VARCHAR, recorder.type(1));
+    }
+
+    @Test
+    @DisplayName("the destination decides how the value is bound")
+    void theDestinationDecides() throws Exception {
+        // an INT of the source lands in a VARCHAR of the destination
+        new ValueBinder(new MysqlDialect())
+                .bind(statement, 1, column(ColumnSchema.INT), column(ColumnSchema.VARCHAR), 42);
+        assertEquals("42", recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a value that does not fit is refused")
+    void aValueThatDoesNotFit() {
+        ValueBinder binder = new ValueBinder(new MysqlDialect());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> binder.bind(statement, 1, column(ColumnSchema.INT), null, "not a number"));
+    }
+
+    @Test
+    @DisplayName("the marker of the time of the day is removed")
+    void theMarkerOfTheTime() {
+        assertEquals("10:20:30.00000", ValueBinder.cleanTime("10:20:30.00000Z"));
+        assertEquals("10:20:30", ValueBinder.cleanTime(" 10:20:30 "));
+    }
+}

@@ -1,0 +1,134 @@
+package com.dyrnq.cdc.sink.es;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+/**
+ * Tests of the documents of the changes and of the bulk request that carries them.
+ */
+class EsDocumentsTest {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final TableSchemaInfo SCHEMA = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("payload", ColumnSchema.JSON, 0, 0, 0, 0, true, false, false),
+                    new ColumnSchema("data", ColumnSchema.BLOB, 0, 0, 0, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false),
+                    new ColumnSchema("created_time", ColumnSchema.TIME, 0, 0, 0, 3, true, false, false)),
+            List.of("id"));
+
+    private static Map<String, Object> row() {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 42L);
+        row.put("name", "first");
+        row.put("amount", "10.50");
+        row.put("created_at", "2024-01-15T10:20:30.123Z");
+        row.put("created_time", "10:20:30.123456Z");
+        row.put("f_ts", 1700000000000L);
+        return row;
+    }
+
+    private static SinkRecord record(OpType op, String key, Map<String, Object> row) {
+        return new SinkRecord("flink.demo.t_order", key, op, "demo", "t_order", "", 1700000000000L, row, SCHEMA);
+    }
+
+    private static String bulk(SinkRecord record) {
+        StringBuilder sb = new StringBuilder();
+        EsDocuments.append(sb, "demo.t_order", record, true, false);
+        return sb.toString();
+    }
+
+    @Test
+    @DisplayName("the identifier of a document is the key of the message")
+    void theIdentifier() {
+        assertEquals("42", EsDocuments.idOf(record(OpType.INSERT, "42", row())));
+    }
+
+    @Test
+    @DisplayName("a message without a key gets the digest of the row")
+    void noKey() {
+        String first = EsDocuments.idOf(record(OpType.INSERT, null, row()));
+        String second = EsDocuments.idOf(record(OpType.INSERT, "", row()));
+        assertEquals(first, second);
+        assertEquals(40, first.length());
+    }
+
+    @Test
+    @DisplayName("the values keep their type")
+    void theValues() throws Exception {
+        Map<String, Object> values = new LinkedHashMap<>(row());
+        values.put("payload", Base64.getEncoder().encodeToString("{\"a\":1}".getBytes(StandardCharsets.UTF_8)));
+        values.put("data", Base64.getEncoder().encodeToString(new byte[] {1, 2, (byte) 0xFF}));
+        JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", values), false, false);
+        assertEquals(42, document.path("id").asLong());
+        assertEquals("first", document.path("name").asText());
+        assertEquals(10.5, document.path("amount").asDouble());
+        assertEquals(1, document.path("payload").path("a").asInt());
+        assertEquals("AQL/", document.path("data").asText());
+        assertEquals("2024-01-15T10:20:30.123Z", document.path("created_at").asText());
+        assertEquals(37230123, document.path("created_time").asLong());
+    }
+
+    @Test
+    @DisplayName("the column of the timestamp of the materialization is left out")
+    void theTimestampOfTheMaterialization() {
+        JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", row()), false, false);
+        assertFalse(document.has("f_ts"));
+        JsonNode withFts = EsDocuments.document(record(OpType.INSERT, "42", row()), false, true);
+        assertTrue(withFts.has("f_ts"));
+    }
+
+    @Test
+    @DisplayName("the metadata of the change is added to the document")
+    void theMetadata() throws Exception {
+        JsonNode document = EsDocuments.document(record(OpType.UPDATE_AFTER, "42", row()), true, false);
+        JsonNode meta = document.path("__cdc");
+        assertEquals("update_after", meta.path("op").asText());
+        assertEquals("demo", meta.path("db").asText());
+        assertEquals("t_order", meta.path("table").asText());
+        assertEquals("flink.demo.t_order", meta.path("source").asText());
+        assertEquals("42", meta.path("key").asText());
+        assertEquals(1700000000000L, meta.path("ts").asLong());
+    }
+
+    @Test
+    @DisplayName("the bulk request holds an action and a document per change")
+    void theBulkRequest() throws Exception {
+        String[] lines = bulk(record(OpType.INSERT, "42", row())).split("\n");
+        assertEquals(2, lines.length);
+        JsonNode action = MAPPER.readTree(lines[0]);
+        assertEquals("demo.t_order", action.path("index").path("_index").asText());
+        assertEquals("42", action.path("index").path("_id").asText());
+        JsonNode document = MAPPER.readTree(lines[1]);
+        assertEquals(42, document.path("id").asLong());
+    }
+
+    @Test
+    @DisplayName("a delete holds no document")
+    void aDelete() throws Exception {
+        String[] lines = bulk(record(OpType.DELETE, "42", row())).split("\n");
+        assertEquals(1, lines.length);
+        JsonNode action = MAPPER.readTree(lines[0]);
+        assertEquals("demo.t_order", action.path("delete").path("_index").asText());
+        assertEquals("42", action.path("delete").path("_id").asText());
+    }
+}

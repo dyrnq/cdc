@@ -1,0 +1,240 @@
+package com.dyrnq.cdc.sink.postgresql;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.sink.SinkContext;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+
+/**
+ * Tests of the landing into a PostgreSQL.
+ *
+ * <p>They run against the PostgreSQL of the local machine; the database is skipped when it is not
+ * available.
+ */
+class PostgresLandingTest {
+
+    private static final String URL = "jdbc:postgresql://127.0.0.1:5432/postgres";
+
+    private static final String USER = "postgres";
+
+    private static final String PASSWORD = "postgres";
+
+    private static final String SCHEMA = "cdc_pg_landing_test";
+
+    private static final TableSchemaInfo ORDER = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
+            List.of("id"));
+
+    private static void assumeAvailable() {
+        try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD)) {
+            assertTrue(c.isValid(2));
+        } catch (SQLException e) {
+            Assumptions.assumeTrue(false, "the local PostgreSQL is unavailable, skipping");
+        }
+    }
+
+    @BeforeEach
+    void removeTheSchema() {
+        try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
+                Statement statement = c.createStatement()) {
+            statement.execute("DROP SCHEMA IF EXISTS \"" + SCHEMA + "\" CASCADE");
+        } catch (SQLException e) {
+            // the schema does not exist: nothing to remove
+        }
+    }
+
+    private static PostgresSinkWriter writer(String... options) throws Exception {
+        Map<String, String> values = new LinkedHashMap<>();
+        values.put("url", URL);
+        values.put("username", USER);
+        values.put("password", PASSWORD);
+        values.put("schema", SCHEMA);
+        for (int i = 0; i < options.length; i += 2) {
+            values.put(options[i], options[i + 1]);
+        }
+        SinkContext context = new SinkContext("postgresql", "test", List.of(), "", SpiOptions.of(values));
+        return new PostgresSinkWriter(context);
+    }
+
+    private static Map<String, Object> row(long id, String name) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("name", name);
+        row.put("amount", "10.50");
+        row.put("created_at", "2024-01-15T10:20:30.123Z");
+        row.put("f_ts", 1700000000000L);
+        return row;
+    }
+
+    private static SinkRecord change(OpType op, String table, Map<String, Object> row, String key) {
+        return new SinkRecord("flink.demo." + table, key, op, "demo", table, "", 1700000000000L, row, ORDER);
+    }
+
+    private static Object query(String sql) throws SQLException {
+        try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
+                Statement statement = c.createStatement();
+                ResultSet rs = statement.executeQuery(sql)) {
+            if (!rs.next()) {
+                return null;
+            }
+            return rs.getObject(1);
+        }
+    }
+
+    private static int count(String table) throws SQLException {
+        return ((Number) query("SELECT COUNT(*) FROM \"" + SCHEMA + "\".\"" + table + "\"")).intValue();
+    }
+
+    @Test
+    @DisplayName("the rows are written with COPY and the table is created out of the schema")
+    void theRowsAreWrittenWithCopy() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+        }
+        assertEquals(5, count("t_order"));
+        assertEquals("name 3", query("SELECT name FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3"));
+        assertEquals("10.50", String.valueOf(query("SELECT amount FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3")));
+    }
+
+    @Test
+    @DisplayName("the fast path and the ordinary path give the same result")
+    void theFastPathAndTheOrdinaryPath() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer("copy", "false")) {
+            writer.write(batch);
+        }
+        assertEquals(5, count("t_order"));
+        assertEquals("name 3", query("SELECT name FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3"));
+    }
+
+    @Test
+    @DisplayName("the same batch written twice leaves one row")
+    void theLandingIsIdempotent() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+            writer.write(batch);
+        }
+        assertEquals(5, count("t_order"));
+    }
+
+    @Test
+    @DisplayName("an update overwrites the row")
+    void anUpdateOverwritesTheRow() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+            writer.write(List.of(change(OpType.UPDATE_AFTER, "t_order", row(3L, "changed"), "3")));
+        }
+        assertEquals(5, count("t_order"));
+        assertEquals("changed", query("SELECT name FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3"));
+    }
+
+    @Test
+    @DisplayName("a delete removes the row")
+    void aDeleteRemovesTheRow() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+            writer.write(List.of(change(OpType.DELETE, "t_order", row(3L, "name 3"), "3")));
+        }
+        assertEquals(4, count("t_order"));
+    }
+
+    @Test
+    @DisplayName("a table without a primary key lands in the technical key column")
+    void theTechnicalKeyColumn() throws Exception {
+        assumeAvailable();
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            batch.add(new SinkRecord(
+                    "flink.demo.t_event",
+                    String.valueOf(i),
+                    OpType.INSERT,
+                    "demo",
+                    "t_event",
+                    "",
+                    1700000000000L,
+                    row(i, "name " + i),
+                    source));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+        }
+        assertEquals(3, count("t_event"));
+        assertEquals("2", query("SELECT __cdc_key FROM \"" + SCHEMA + "\".\"t_event\" WHERE id = 2"));
+    }
+
+    @Test
+    @DisplayName("the DDL of MySQL is translated and applied")
+    void theDdlIsTranslated() throws Exception {
+        assumeAvailable();
+        String ddl = "ALTER TABLE `demo`.`t_order` ADD COLUMN `note` VARCHAR(128) NOT NULL";
+        try (PostgresSinkWriter writer = writer("apply-ddl", "true")) {
+            writer.write(List.of(change(OpType.INSERT, "t_order", row(1L, "first"), "1")));
+            writer.write(List.of(new SinkRecord(
+                    "flink.demo.t_order", "", OpType.DDL, "demo", "t_order", ddl, 1700000000000L, Map.of())));
+        }
+        assertEquals("character varying", columnType("t_order", "note"));
+        // the row that was written before the column existed gets the default of MySQL
+        assertEquals("", query("SELECT note FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 1"));
+    }
+
+    /**
+     * The type of a column of the destination.
+     *
+     * @param table  the name of the table
+     * @param column the name of the column
+     * @return the type, as PostgreSQL names it
+     * @throws SQLException when the column cannot be read
+     */
+    private static String columnType(String table, String column) throws SQLException {
+        Object type = query("SELECT data_type FROM information_schema.columns WHERE table_schema = '" + SCHEMA
+                + "' AND table_name = '" + table + "' AND column_name = '" + column + "'");
+        return type == null ? null : String.valueOf(type);
+    }
+}
