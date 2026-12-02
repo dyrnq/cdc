@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.dyrnq.cdc</groupId>
+        <artifactId>cdc-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>cdc-mq</artifactId>
+    <packaging>jar</packaging>
+    <name>cdc-mq</name>
+    <description>The wire format of the CDC messages (the JSON codec); the queue implementations live in cdc-mq-kafka / cdc-mq-redis / cdc-mq-rocketmq</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-model</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.dyrnq.cdc</groupId>
+            <artifactId>cdc-spi</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+    </dependencies>
+</project>

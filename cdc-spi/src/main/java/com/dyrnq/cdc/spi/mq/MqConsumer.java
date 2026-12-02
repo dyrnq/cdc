@@ -1,0 +1,100 @@
+package com.dyrnq.cdc.spi.mq;
+
+import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Message consumer SPI.
+ *
+ * <p>The consumption offset is managed by the implementation itself (a group offset for
+ * Kafka, the pending list of a consumer group for the Redis Streams).
+ */
+public interface MqConsumer extends AutoCloseable {
+
+    /**
+     * Subscribe to topics.
+     *
+     * @param topics the topics to subscribe to
+     * @throws Exception if the subscription fails
+     */
+    void subscribe(Collection<String> topics) throws Exception;
+
+    /**
+     * Subscribe to topics by regular expression.
+     *
+     * <p>Not supported by default, the caller should fall back to
+     * {@link #subscribe(Collection)}.
+     *
+     * @param pattern the topic regular expression
+     * @throws Exception if the subscription fails
+     */
+    default void subscribeByPattern(String pattern) throws Exception {
+        throw new UnsupportedOperationException(
+                "This implementation does not support subscribing by regular expression: " + pattern);
+    }
+
+    /**
+     * Poll a batch of messages. An empty list is returned when no message is fetched
+     * before the timeout.
+     *
+     * @param timeout the maximum wait time
+     * @return the list of messages
+     * @throws Exception if the polling fails
+     */
+    List<MqMessage> poll(Duration timeout) throws Exception;
+
+    /**
+     * Commit the consumption offset.
+     *
+     * <p>The sink calls it once the batch it polled has been processed: the offset is only
+     * advanced past a message that has been landed, so a crash in between replays the batch
+     * (at-least-once) instead of losing it.
+     *
+     * @throws Exception if the commit fails
+     */
+    void commit() throws Exception;
+
+    /**
+     * Refresh the subscription: pick up the topics that appeared since the last call.
+     *
+     * <p>Some brokers have no server side subscription by pattern, so the implementation
+     * resolves the topics itself (Redis Streams reads the registry of the topics, RocketMQ asks
+     * the name server). The sink calls it periodically, so that the topics created while it runs are
+     * consumed as well.
+     *
+     * @throws Exception if the refresh fails
+     */
+    default void refresh() throws Exception {
+        // An implementation with a server side subscription has nothing to do
+    }
+
+    /**
+     * The offsets already committed by this consumer group.
+     *
+     * <p>Used for operational display; an implementation that does not expose them returns an
+     * empty map.
+     *
+     * @return topic -&gt; partition -&gt; offset
+     * @throws Exception if the offsets cannot be read
+     */
+    default Map<String, Map<String, Long>> committedOffsets() throws Exception {
+        return Map.of();
+    }
+
+    /**
+     * The set of currently subscribed topics.
+     *
+     * <p>Used for operational display; an implementation may return an empty collection
+     * to mean "not exposed".
+     *
+     * @return the set of topics
+     */
+    default Collection<String> subscribedTopics() {
+        return List.of();
+    }
+
+    @Override
+    void close() throws Exception;
+}

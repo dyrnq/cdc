@@ -1,0 +1,81 @@
+package com.dyrnq.cdc.spi.offset;
+
+import java.io.Closeable;
+import com.dyrnq.cdc.model.BinlogOffset;
+
+/**
+ * Storage of the consumed offset (the "breakpoint").
+ *
+ * <p>This is one of the two extension points of the CDC; the implementations are discovered with
+ * the Java SPI (see {@link OffsetStoreProvider}), so a storage for ZooKeeper, etcd or Redis can be
+ * added by dropping a jar into the classpath — no change of the capture itself is needed.
+ *
+ * <p>Two implementations ship with the CDC:
+ * <ul>
+ *     <li>{@code file} — a local file, for the single instance deployment;</li>
+ *     <li>{@code jdbc} — a row in a table of a JDBC database (the source MySQL by default), shared
+ *         by all the replicas of the same job; this is what makes the failover work.</li>
+ * </ul>
+ *
+ * <p>The offset is written <b>after</b> the batch has been delivered to the MQ (see the publisher of
+ * the capture), so a restart replays at most the last batch.
+ */
+public interface OffsetStore extends Closeable {
+
+    /**
+     * Reads the offset.
+     *
+     * @return the offset, or {@code null} when there is none (or it is not usable)
+     */
+    BinlogOffset load();
+
+    /**
+     * Saves the offset.
+     *
+     * @param offset the offset; {@code null} means "ignore"
+     * @throws OffsetFencedException when the write was rejected because another replica has taken
+     *         over the leadership
+     */
+    void save(BinlogOffset offset);
+
+    /**
+     * Starts a new leadership term.
+     *
+     * <p>A shared implementation bumps a fencing token in the storage: an offset written by a
+     * leader that has been replaced is then rejected instead of overwriting the offset of the new
+     * leader. A storage that is not shared (a local file) returns 0 and ignores the term.
+     *
+     * @return the fencing token of the new term
+     */
+    long beginTerm();
+
+    /**
+     * @return the type of the storage ({@code file} / {@code jdbc} / ...)
+     */
+    String type();
+
+    /**
+     * The fencing token of the current leadership term.
+     *
+     * @return the token, or 0 when the storage does not use one
+     */
+    default long epoch() {
+        return 0L;
+    }
+
+    /**
+     * Whether the storage is shared by all the replicas of the same job.
+     *
+     * <p>The HA mode requires a shared storage: a standby that takes over has to see the offset of
+     * the leader it replaces. A local file would leave it with a stale (or missing) position: it
+     * would either replay a part of the stream or skip a part of it.
+     *
+     * @return {@code true} when every replica of the same job sees the same offset
+     */
+    default boolean shared() {
+        return false;
+    }
+
+    @Override
+    default void close() {}
+}

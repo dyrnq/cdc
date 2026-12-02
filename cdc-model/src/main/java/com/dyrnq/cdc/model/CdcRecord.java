@@ -1,0 +1,224 @@
+package com.dyrnq.cdc.model;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * A change record produced by the capture kernel - the envelope passed around
+ * inside the capture process.
+ *
+ * <p>It carries everything needed for both the body ({@code op} + {@code row})
+ * and the headers ({@code db}/{@code table}/{@code op}/{@code offset}/{@code gtid}/
+ * {@code ts}/{@code ddl}); cdc-capture splits it into the MQ message value and headers.
+ */
+public class CdcRecord {
+
+    /**
+     * Database name.
+     */
+    private String db;
+
+    /**
+     * Table name.
+     */
+    private String table;
+
+    /**
+     * Change type.
+     */
+    private OpType op;
+
+    /**
+     * Row data. Key order matches the table column order, {@code f_ts} comes last.
+     */
+    private Map<String, Object> row = new LinkedHashMap<>();
+
+    /**
+     * Message key (primary key column values joined with {@code |}); may be {@code null}.
+     */
+    private String key;
+
+    /**
+     * Binlog offset.
+     */
+    private BinlogOffset offset;
+
+    /**
+     * GTID of the current transaction; empty when GTID is not enabled.
+     */
+    private String gtid = "";
+
+    /**
+     * Binlog event timestamp (epoch millis).
+     */
+    private long ts;
+
+    /**
+     * Raw DDL statement; only carried by {@link OpType#DDL} records.
+     */
+    private String ddl;
+
+    /**
+     * The schema of the table of the change; {@code null} when it is not known.
+     *
+     * <p>It is published in the header {@code cdc.schema}: the body only carries the values of
+     * the row, so without it a sink cannot tell a date from a text and cannot address a row by
+     * the names of its primary key columns.
+     */
+    private TableSchemaInfo schema;
+
+    public CdcRecord() {}
+
+    public CdcRecord(String db, String table, OpType op) {
+        this.db = db;
+        this.table = table;
+        this.op = op;
+    }
+
+    /**
+     * @return database name
+     */
+    public String getDb() {
+        return db;
+    }
+
+    /**
+     * @param db database name
+     */
+    public void setDb(String db) {
+        this.db = db;
+    }
+
+    /**
+     * @return table name
+     */
+    public String getTable() {
+        return table;
+    }
+
+    /**
+     * @param table table name
+     */
+    public void setTable(String table) {
+        this.table = table;
+    }
+
+    /**
+     * @return change type
+     */
+    public OpType getOp() {
+        return op;
+    }
+
+    /**
+     * @param op change type
+     */
+    public void setOp(OpType op) {
+        this.op = op;
+    }
+
+    /**
+     * @return row data
+     */
+    public Map<String, Object> getRow() {
+        return row;
+    }
+
+    /**
+     * @param row row data
+     */
+    public void setRow(Map<String, Object> row) {
+        this.row = row;
+    }
+
+    /**
+     * @return message key
+     */
+    public String getKey() {
+        return key;
+    }
+
+    /**
+     * @param key message key
+     */
+    public void setKey(String key) {
+        this.key = key;
+    }
+
+    /**
+     * @return binlog offset
+     */
+    public BinlogOffset getOffset() {
+        return offset;
+    }
+
+    /**
+     * @param offset binlog offset
+     */
+    public void setOffset(BinlogOffset offset) {
+        this.offset = offset;
+    }
+
+    /**
+     * @return GTID of the current transaction
+     */
+    public String getGtid() {
+        return gtid;
+    }
+
+    /**
+     * @param gtid GTID of the current transaction
+     */
+    public void setGtid(String gtid) {
+        this.gtid = gtid;
+    }
+
+    /**
+     * @return binlog event timestamp (epoch millis)
+     */
+    public long getTs() {
+        return ts;
+    }
+
+    /**
+     * @param ts binlog event timestamp (epoch millis)
+     */
+    public void setTs(long ts) {
+        this.ts = ts;
+    }
+
+    /**
+     * @return raw DDL statement
+     */
+    public String getDdl() {
+        return ddl;
+    }
+
+    /**
+     * @param ddl raw DDL statement
+     */
+    public void setDdl(String ddl) {
+        this.ddl = ddl;
+    }
+
+    /**
+     * @return the schema of the table of the change, {@code null} when it is not known
+     */
+    public TableSchemaInfo getSchema() {
+        return schema;
+    }
+
+    /**
+     * @param schema the schema of the table of the change
+     */
+    public void setSchema(TableSchemaInfo schema) {
+        this.schema = schema;
+    }
+
+    /**
+     * @return whether this is a DDL record
+     */
+    public boolean isDdl() {
+        return op == OpType.DDL;
+    }
+}

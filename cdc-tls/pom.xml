@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.dyrnq.cdc</groupId>
+        <artifactId>cdc-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>cdc-tls</artifactId>
+    <packaging>jar</packaging>
+    <name>cdc-tls</name>
+    <description>The TLS material of the connections to the brokers; zero runtime dependencies</description>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>no-runtime-deps</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>io.debezium:*</exclude>
+                                        <exclude>com.mysql:*</exclude>
+                                        <exclude>org.apache.kafka:*</exclude>
+                                        <exclude>com.fasterxml.jackson.core:*</exclude>
+                                        <exclude>org.noear:*</exclude>
+                                        <exclude>org.slf4j:*</exclude>
+                                        <exclude>com.google.code.gson:*</exclude>
+                                    </excludes>
+                                    <message>cdc-tls must have zero runtime dependencies.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
