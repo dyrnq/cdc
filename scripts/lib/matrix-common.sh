@@ -141,7 +141,17 @@ PY
 # The client of MySQL: the password is in the environment, so that the client does not warn about
 # it on the command line.
 mysql_root() {
-  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" "$@"
+  mysql_at "$MYSQL_HOST" "$MYSQL_PORT" "$@"
+}
+
+# The client of MySQL on a given server: mysql_at <host> <port> <args...>
+#
+# The source of the cells of the GTID mode is a server of its own: the driver talks to it before
+# the cell replaces the source of the cell.
+mysql_at() {
+  local host="$1" port="$2"
+  shift 2
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$host" -P"$port" -u"$MYSQL_ROOT_USER" "$@"
 }
 
 # The client of PostgreSQL: the binary of the host when it is installed, the one of the container

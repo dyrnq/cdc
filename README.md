@@ -1804,8 +1804,11 @@ reach the operator.
    availability (leader election), but they do not increase the throughput.
 2. **The GTID mode has not been validated in production yet**: the local MySQL has `gtid_mode=OFF`,
    so the first phase mainly uses file/pos; the `gtid-set` option is already reserved. The mode
-   itself was verified against a MySQL 8.0 with `gtid_mode=ON` (the first start, the reconnect and
-   the restart), but no deployment runs it yet. The `gtid-set` of the configuration is the position
+   itself is verified by the end-to-end test of the matrix: the cells of the GTID mode run against
+   a MySQL 8.0 with `gtid_mode=ON`, and they check the first start, the failover of the HA mode
+   and the restart of the capture (the set of the offset storage is merged into the set of the
+   configuration, so the capture resumes where the previous one stopped). No deployment runs it
+   yet. The `gtid-set` of the configuration is the position
    of the **first** start: the set of the offset storage is merged into it on every start, so a
    restart continues where the capture stopped (see
    [Offset resumption](#offset-resumption)).
@@ -2023,10 +2026,20 @@ is created on it, and the index and the column are dropped again. The landing th
 destination applies the DDL of the source to it, so the destination follows every step of the
 evolution and ends up with the schema of the source (the column and the index are gone).
 
+The capture reads the binlog of MySQL in one of two modes: the file/pos mode (the position is the
+name of the binlog file and the position in it) or the GTID mode (the position is the set of the
+transactions that the server has executed). The mode is not an axis of the matrix: the last
+component of the name of a cell says which mode it runs in (`mq/ha/sink/gtid`). The cells of the
+GTID mode are in every tier: they kill the leader and they kill the capture itself, and they
+check that the new leader and the capture that starts again read the offset storage back (the set
+of the storage is merged into the set of the configuration), that they resume after the
+transactions of the storage and that no row is lost and none is published twice.
+
 ```bash
 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
 MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array of the combinations
 MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # the whole matrix
+MATRIX_TIER=gtid ./scripts/matrix-e2e.sh                   # the cells of the GTID mode only
 MATRIX_CELLS=redis/jdbc/jdbc ./scripts/matrix-e2e.sh        # these combinations only
 ```
 
@@ -2045,13 +2058,15 @@ The script needs a running MySQL on 127.0.0.1:3306 (root/root), a running Redis 
 127.0.0.1:6379, a running PostgreSQL on 127.0.0.1:5432 for the cells that land in it, a running
 ZooKeeper on 127.0.0.1:2181 for the cells that use it, the built jars and the mysql and the psql
 clients. The Kafka and the Elasticsearch are started with docker when they are not there yet (and
-stopped at the end of the run).
+stopped at the end of the run). The cells of the GTID mode need a source that has the GTID mode of
+MySQL turned on: the script starts a MySQL of its own for them with docker (`127.0.0.1:3307`,
+`--gtid-mode=ON --enforce-gtid-consistency=ON`) and stops it at the end of the run.
 
 The run renders a **markdown summary** into `/tmp/cdc-matrix-e2e/report.md`: the matrix itself
-(one table per landing, the queue on the rows and the HA mode on the columns) and the summary of
-the run. When the CI runs it, the summary is appended to the summary of the job. The rendering
-itself is `scripts/matrix-e2e-report.py`, and the cells are driven by `scripts/matrix-e2e.sh`
-(the adapters of the three axes are in `scripts/lib/matrix-*.sh`).
+(one table per landing, the queue on the rows and the HA mode on the columns), the cells of the
+GTID mode and the summary of the run. When the CI runs it, the summary is appended to the summary
+of the job. The rendering itself is `scripts/matrix-e2e-report.py`, and the cells are driven by
+`scripts/matrix-e2e.sh` (the adapters of the axes are in `scripts/lib/matrix-*.sh`).
 
 The continuous integration runs the pairwise array on every pull request and the whole matrix
 every night.
@@ -2090,7 +2105,7 @@ cdc/
 ├── scripts/sink-e2e-report.py the summary report of the end-to-end verification of the landings
 ├── scripts/matrix-e2e.sh   the end-to-end verification of the combinations (the queue, the HA mode, the landing)
 ├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
-├── scripts/lib/            the adapters of the three axes of the matrix (the queue, the HA mode, the landing)
+├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode)
 ├── .github/workflows/      the continuous integration (the build, the chaos test, the backends, the matrix)
 └── cdc-capture/Dockerfile, cdc-sink/Dockerfile
 ```

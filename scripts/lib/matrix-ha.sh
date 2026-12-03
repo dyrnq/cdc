@@ -188,6 +188,36 @@ ha_shared_epoch() {
   esac
 }
 
+# The set of the transactions of the shared offset: ha_shared_gtid <ha>
+#
+# It is the position of the capture in the GTID mode: the set of the storage is merged into the
+# set of the configuration on every start.
+ha_shared_gtid() {
+  case "$1" in
+    none)
+      # The single instance deployment: the offset lives in a file of the process.
+      python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        offset = json.load(f)
+except Exception:
+    sys.exit(0)
+print(offset.get("gtid") or "")
+' "$CELL_DIR/offset.json" 2>/dev/null || true
+      ;;
+    jdbc)
+      mysql_root -N -B -e "SELECT gtid FROM cdc.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'" 2>/dev/null
+      ;;
+    zookeeper)
+      zk_get "$ZK_OFFSET_PATH" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("gtid") or "")' 2>/dev/null
+      ;;
+    redis)
+      redis_hget "$REDIS_OFFSET_KEY" gtid
+      ;;
+  esac
+}
+
 # The role of a replica of the capture: leader / standby / unreachable.
 ha_role() {
   local role

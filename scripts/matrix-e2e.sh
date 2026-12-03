@@ -17,9 +17,16 @@
 # over to: the capture is killed and started again there, and it has to resume from its file (the
 # rows it published before the crash must not be published again).
 #
-#   MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # 8 cells, the key combinations
-#   MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # 16 cells, the pairwise array
-#   MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # 48 cells, the whole matrix
+# A cell can also read the binlog in the GTID mode (the position is the set of the transactions
+# that the server has executed, and not the file and the position in the binlog): the last
+# component of the name of the cell says it (mq/ha/sink/gtid). The GTID mode needs a source that
+# has the GTID mode of MySQL turned on: the driver starts one with docker for those cells (the
+# source of the other cells does not need it).
+#
+#   MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
+#   MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array
+#   MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # the whole matrix
+#   MATRIX_TIER=gtid ./scripts/matrix-e2e.sh                   # the cells of the GTID mode only
 #   MATRIX_CELLS=redis/jdbc/jdbc,redis/none/log ./scripts/matrix-e2e.sh   # these cells only
 #
 # The cells are isolated from each other: every cell has its own database of the source, its own
@@ -47,7 +54,9 @@
 #                                  not installed on the host
 #   REDIS_HOST, REDIS_PORT         the Redis of the queue (default 127.0.0.1:6379)
 #   MATRIX_ES_URL                  the cluster of Elasticsearch (default http://127.0.0.1:9200)
-#   MATRIX_TIER                    smoke | pr | full (default pr)
+#   GTID_HOST, GTID_PORT           the source of the cells of the GTID mode (default
+#                                  127.0.0.1:3307)
+#   MATRIX_TIER                    smoke | pr | full | gtid (default pr)
 #   MATRIX_CELLS                   the cells of the run, comma separated (overrides the tier)
 #   MATRIX_PARALLEL                the cells that run at the same time (default 1)
 #   MATRIX_WORK                    the directory of the run (default /tmp/cdc-matrix-e2e)
@@ -62,6 +71,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib/matrix-ha.sh"
 # shellcheck source=scripts/lib/matrix-sink.sh
 . "$ROOT/scripts/lib/matrix-sink.sh"
+# shellcheck source=scripts/lib/matrix-gtid.sh
+. "$ROOT/scripts/lib/matrix-gtid.sh"
 
 CAPTURE_JAR="$ROOT/cdc-capture/target/cdc-capture.jar"
 SINK_JAR="$ROOT/cdc-sink/target/cdc-sink.jar"
@@ -138,25 +149,30 @@ STARTED_ES=0
 #          the 12 pairs of the queue and of the HA mode, the 12 pairs of the queue and of the
 #          landing and the 16 pairs of the HA mode and of the landing are all covered
 #   full   48 cells: the whole matrix
+#   gtid   the cells of the GTID mode only
+#
+# The cells of the GTID mode are in every tier: they are the ones that prove that the capture
+# reads the offset storage back when it reads the binlog in the GTID mode.
 tier_cells() {
+  local cells=()
   case "$1" in
     smoke)
-      cat <<'EOF'
-redis/none/log
-redis/jdbc/jdbc
-kafka/none/postgresql
-kafka/redis/es
-rocketmq/jdbc/log
-rocketmq/zookeeper/jdbc
-redis/zookeeper/es
-kafka/redis/jdbc
-EOF
+      cells=(
+        redis/none/log
+        redis/jdbc/jdbc
+        kafka/none/postgresql
+        kafka/redis/es
+        rocketmq/jdbc/log
+        rocketmq/zookeeper/jdbc
+        redis/zookeeper/es
+        kafka/redis/jdbc
+      )
       ;;
     pr)
       local h s
       for h in 0 1 2 3; do
         for s in 0 1 2 3; do
-          printf '%s/%s/%s\n' "${MQ_AXIS[$(( (h + s) % 3 ))]}" "${HA_AXIS[$h]}" "${SINK_AXIS[$s]}"
+          cells+=("${MQ_AXIS[$(( (h + s) % 3 ))]}/${HA_AXIS[$h]}/${SINK_AXIS[$s]}")
         done
       done
       ;;
@@ -165,16 +181,23 @@ EOF
       for mq in "${MQ_AXIS[@]}"; do
         for ha in "${HA_AXIS[@]}"; do
           for sink in "${SINK_AXIS[@]}"; do
-            printf '%s/%s/%s\n' "$mq" "$ha" "$sink"
+            cells+=("$mq/$ha/$sink")
           done
         done
       done
       ;;
+    gtid)
+      cells=($GTID_CELLS)
+      ;;
     *)
-      echo "unknown tier: $1 (smoke, pr or full)" >&2
+      echo "unknown tier: $1 (smoke, pr, full or gtid)" >&2
       return 1
       ;;
   esac
+  if [ "$1" != "gtid" ]; then
+    cells+=($GTID_CELLS)
+  fi
+  printf '%s\n' "${cells[@]}"
 }
 
 # ---------------------------------------------------------------------------
@@ -383,12 +406,22 @@ ddl_phase() {
 # a cell
 # ---------------------------------------------------------------------------
 
-# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <index>
+# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <position> <index>
+#
+# The position mode of the capture is "pos" (the file and the position in the binlog) or "gtid"
+# (the set of the transactions that the server has executed).
 #
 # The cell runs in a subshell: its variables, its processes and its trap belong to it alone.
 run_cell() {
-  local mq="$1" ha="$2" sink="$3" idx="$4"
-  local cell="${mq}_${ha}_${sink}"
+  local mq="$1" ha="$2" sink="$3" position="$4" idx="$5"
+  [ -n "$position" ] || position="pos"
+  # The cells of the GTID mode have their own names: they do not share the database, the topic,
+  # the offset table and the lock with the cells of the other position mode.
+  local suffix=""
+  if [ "$position" = "gtid" ]; then
+    suffix="_gtid"
+  fi
+  local cell="${mq}_${ha}_${sink}${suffix}"
   local started
   started=$(date +%s)
 
@@ -402,22 +435,29 @@ run_cell() {
   # ---------------------------------------------------------------------------
   # the identity of the cell: everything it touches belongs to it alone
   # ---------------------------------------------------------------------------
+  # The source of the cells of the GTID mode is a server of its own: it has the GTID mode of
+  # MySQL turned on. It is also the destination of the landing of the cell and the storage of
+  # the shared offset of its HA mode.
+  if [ "$position" = "gtid" ]; then
+    MYSQL_HOST="$GTID_HOST"
+    MYSQL_PORT="$GTID_PORT"
+  fi
   # The database of the source (the capture includes only this one, so the cells that run at the
   # same time do not see the tables of each other).
-  DB="mx_${mq}_${ha}_${sink}"
+  DB="mx_${mq}_${ha}_${sink}${suffix}"
   TABLE="t_order"
   # The destination: a database of MySQL, a schema of PostgreSQL or the index of Elasticsearch.
   # It is not the database of the source: the fixture of the cell empties it.
-  DEST="mxd_${mq}_${ha}_${sink}"
+  DEST="mxd_${mq}_${ha}_${sink}${suffix}"
   # The prefix of the keys of the Redis (the queue and the HA mode of the Redis).
-  CELL_PREFIX="mx-${mq}-${ha}-${sink}:"
+  CELL_PREFIX="mx-${mq}-${ha}-${sink}${suffix}:"
   # The table of the shared offset of the jdbc backend.
-  OFFSET_TABLE="cdc_offset_${mq}_${ha}_${sink}"
+  OFFSET_TABLE="cdc_offset_${mq}_${ha}_${sink}${suffix}"
   # The name of the lock of the election.
-  LOCK_NAME="cdc-mx-${mq}-${ha}-${sink}"
+  LOCK_NAME="cdc-mx-${mq}-${ha}-${sink}${suffix}"
   SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
   # The paths of the zookeeper backend.
-  ZK_ROOT="/cdc-mx/${mq}-${ha}-${sink}"
+  ZK_ROOT="/cdc-mx/${mq}-${ha}-${sink}${suffix}"
   ZK_OFFSET_PATH="$ZK_ROOT/offset"
   ZK_ELECTION_PATH="$ZK_ROOT/election"
   # The keys of the Redis of the HA mode.
@@ -462,7 +502,7 @@ run_cell() {
     local rc=$?
     kill -9 "$CAPTURE_PID_A" "$CAPTURE_PID_B" "$SINK_PID" 2>/dev/null || true
     if [ "$rc" != "0" ] && [ ! -f "$CELLS_DIR/$cell.tsv" ]; then
-      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the cell stopped with the exit code $rc"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the cell stopped with the exit code $rc"
     fi
   }
   trap cell_cleanup EXIT
@@ -480,6 +520,23 @@ run_cell() {
     prepare_offset_table
   fi
   sink_prepare "$sink"
+
+  # The position of the first start of the capture in the GTID mode: the set of the transactions
+  # that the source has executed. It is read after the fixture, so that the DDL of the fixture is
+  # not captured again.
+  local gtid_set=""
+  if [ "$position" = "gtid" ]; then
+    gtid_set=$(gtid_executed)
+    if [ -n "$gtid_set" ]; then
+      pass "the source has the GTID mode of MySQL turned on ($gtid_set)"
+    else
+      fail "the source does not have the GTID mode of MySQL turned on" \
+           "the set of the executed transactions of $MYSQL_HOST:$MYSQL_PORT is empty"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" \
+        "the source does not have the GTID mode of MySQL turned on"
+      return 1
+    fi
+  fi
 
   # ---------------------------------------------------------------------------
   # 2. the add-on jars
@@ -522,6 +579,12 @@ run_cell() {
     )
     CAPTURE_ARGS+=("${MQ_ARGS[@]}")
     CAPTURE_ARGS+=("${HA_ARGS[@]}")
+    if [ "$position" = "gtid" ]; then
+      # The position of the first start: the set of the transactions that the source has executed.
+      # The set of the offset storage is merged into it on every start, so that the capture
+      # resumes where the previous one stopped.
+      CAPTURE_ARGS+=("--cdc.capture.mysql.gtid-set=$gtid_set")
+    fi
     if [ "$ha" != "none" ]; then
       # A fast takeover: the standby retries every second and the leader checks its lease every
       # two seconds.
@@ -535,7 +598,7 @@ run_cell() {
   for port in "$CAPTURE_PORT_A" "$CAPTURE_PORT_B" "$SINK_PORT"; do
     if ! wait_for_port_free 127.0.0.1 "$port" 60; then
       fail "the port $port is not free" "something is still listening on the port $port"
-      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the port $port is not free"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the port $port is not free"
       return 1
     fi
   done
@@ -592,7 +655,7 @@ run_cell() {
     fail "the capture did not come up" \
          "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not come up"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up"
     return 1
   fi
   CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -602,7 +665,7 @@ run_cell() {
     fail "the capture did not connect to MySQL" \
          "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not connect to MySQL"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not connect to MySQL"
     return 1
   fi
   pass "the capture is connected to $MYSQL_HOST:$MYSQL_PORT"
@@ -613,7 +676,7 @@ run_cell() {
       fail "the second replica did not come up" \
            "$(capture_failure_reason "$CELL_DIR/capture-b.log" "$MYSQL_HOST:$MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-b.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the second replica did not come up"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the second replica did not come up"
       return 1
     fi
     CAPTURE_PORT_B="$STARTED_CAPTURE_PORT"
@@ -715,18 +778,25 @@ run_cell() {
     fi
 
     # The new leader resumes from the shared offset.
-    local start_offset
-    start_offset=$(json_get "localhost:$standby_port/status" startOffset)
-    if [ -z "$position_before" ]; then
-      fail "the shared offset is empty" "the leader did not write the shared offset"
+    if [ "$position" = "gtid" ]; then
+      # In the GTID mode the position is the set of the transactions: the new leader has to start
+      # in the GTID mode, and its set has to cover the set of the shared offset (the offset
+      # storage is read back in the GTID mode).
+      gtid_resume_check "$standby_port" "$ha" "the new leader"
     else
-      case "$start_offset" in
-        *"$position_before (resume)"*)
-          pass "the new leader resumed from the shared offset" ;;
-        *)
-          fail "the new leader did not resume from the shared offset" \
-               "the new leader starts at $start_offset, the shared offset was at $position_before" ;;
-      esac
+      local start_offset
+      start_offset=$(json_get "localhost:$standby_port/status" startOffset)
+      if [ -z "$position_before" ]; then
+        fail "the shared offset is empty" "the leader did not write the shared offset"
+      else
+        case "$start_offset" in
+          *"$position_before (resume)"*)
+            pass "the new leader resumed from the shared offset" ;;
+          *)
+            fail "the new leader did not resume from the shared offset" \
+                 "the new leader starts at $start_offset, the shared offset was at $position_before" ;;
+        esac
+      fi
     fi
 
     leader_port="$standby_port"
@@ -767,7 +837,7 @@ run_cell() {
       fail "the capture did not come up again" \
            "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$MYSQL_HOST:$MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not come up again"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up again"
       return 1
     fi
     CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -783,15 +853,22 @@ run_cell() {
     fi
 
     # The capture resumes from the file of its offset.
-    local start_offset
-    start_offset=$(json_get "localhost:$CAPTURE_PORT_A/status" startOffset)
-    case "$start_offset" in
-      *"$saved (resume)"*)
-        pass "the capture resumed from the offset of the file" ;;
-      *)
-        fail "the capture did not resume from the offset of the file" \
-             "the capture starts at $start_offset, the file held $saved" ;;
-    esac
+    if [ "$position" = "gtid" ]; then
+      # In the GTID mode the position is the set of the transactions: the capture has to start in
+      # the GTID mode, and its set has to cover the set of the file (the offset storage is read
+      # back in the GTID mode).
+      gtid_resume_check "$CAPTURE_PORT_A" none "the capture"
+    else
+      local start_offset
+      start_offset=$(json_get "localhost:$CAPTURE_PORT_A/status" startOffset)
+      case "$start_offset" in
+        *"$saved (resume)"*)
+          pass "the capture resumed from the offset of the file" ;;
+        *)
+          fail "the capture did not resume from the offset of the file" \
+               "the capture starts at $start_offset, the file held $saved" ;;
+      esac
+    fi
 
     # The file of the offset is still readable, and the offset did not move backwards.
     local after
@@ -897,7 +974,7 @@ run_cell() {
   if ! start_sink; then
     fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT"
     tail -20 "$CELL_DIR/sink.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the sink did not come up"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the sink did not come up"
     return 1
   fi
 
@@ -992,7 +1069,7 @@ run_cell() {
   # ---------------------------------------------------------------------------
   # 10. the result
   # ---------------------------------------------------------------------------
-  cell_result "$cell" "$mq" "$ha" "$sink" "$started" ""
+  cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" ""
   return 0
 }
 
@@ -1008,14 +1085,14 @@ wait_for_published() {
 }
 
 # The result of the cell, in the file the report reads:
-# cell_result <cell> <mq> <ha> <sink> <start> <detail>
+# cell_result <cell> <mq> <ha> <sink> <position> <start> <detail>
 cell_result() {
-  local cell="$1" mq="$2" ha="$3" sink="$4" started="$5" detail="$6"
+  local cell="$1" mq="$2" ha="$3" sink="$4" position="$5" started="$6" detail="$7"
   local status="ok" seconds=$(( $(date +%s) - started ))
   [ "$CELL_FAILED" = "1" ] && status="failed"
   [ -n "$detail" ] || detail="${CELL_DETAIL:-}"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$cell" "$mq" "$ha" "$sink" "$status" "$seconds" "$detail" > "$CELLS_DIR/$cell.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$cell" "$mq" "$ha" "$sink" "$position" "$status" "$seconds" "$detail" > "$CELLS_DIR/$cell.tsv"
 }
 
 # ---------------------------------------------------------------------------
@@ -1033,13 +1110,14 @@ run_cells() {
 
 # The preconditions of the run: preconditions <cells...>
 preconditions() {
-  local cell mq ha sink
-  local need_pg=0 need_zk=0 need_es=0 need_redis=0 need_kafka=0 need_rocketmq=0
+  local cell mq ha sink position
+  local need_pg=0 need_zk=0 need_es=0 need_redis=0 need_kafka=0 need_rocketmq=0 need_gtid=0
   for cell in "$@"; do
-    IFS=/ read -r mq ha sink <<< "$cell"
+    IFS=/ read -r mq ha sink position <<< "$cell"
     case "$sink" in postgresql) need_pg=1 ;; es) need_es=1 ;; esac
     case "$ha" in zookeeper) need_zk=1 ;; esac
     case "$mq" in redis) need_redis=1 ;; kafka) need_kafka=1 ;; rocketmq) need_rocketmq=1 ;; esac
+    case "$position" in gtid) need_gtid=1 ;; esac
   done
 
   [ -f "$CAPTURE_JAR" ] || { echo "the capture jar is missing, run './mvnw clean package' first" >&2; exit 1; }
@@ -1097,6 +1175,9 @@ preconditions() {
   if [ "$need_es" = "1" ]; then
     es_prepare || { echo "the Elasticsearch is not there" >&2; exit 1; }
   fi
+  if [ "$need_gtid" = "1" ]; then
+    gtid_prepare || { echo "the source of the cells of the GTID mode is not there" >&2; exit 1; }
+  fi
   info "the preconditions are met"
 }
 
@@ -1120,10 +1201,10 @@ FAILED=0
 idx=0
 running=0
 for cell in "${CELLS[@]}"; do
-  IFS=/ read -r mq ha sink <<< "$cell"
+  IFS=/ read -r mq ha sink position <<< "$cell"
   log "the cell $cell"
   (
-    run_cell "$mq" "$ha" "$sink" "$idx"
+    run_cell "$mq" "$ha" "$sink" "$position" "$idx"
   ) > "$CELLS_DIR/$idx.log" 2>&1 &
   idx=$(( idx + 1 ))
   running=$(( running + 1 ))
@@ -1148,7 +1229,7 @@ fi
 python3 "$REPORT" "${REPORT_ARGS[@]}" || FAILED=1
 
 # The cells that failed are shown.
-while IFS=$'\t' read -r cell mq ha sink status seconds detail; do
+while IFS=$'\t' read -r cell mq ha sink position status seconds detail; do
   if [ "$status" = "failed" ]; then
     printf '\033[1;31m  FAIL\033[0m %s (%s)\n' "$cell" "$detail"
     FAILED=1
@@ -1159,6 +1240,7 @@ done < <(cat "$CELLS_DIR"/*.tsv 2>/dev/null || true)
 stop_kafka
 stop_rocketmq
 stop_es
+stop_gtid_server
 
 echo
 if [ "$FAILED" = "0" ]; then

@@ -32,7 +32,8 @@ def read_cells(directory):
     """Reads the result of the cells of the run.
 
     Every cell writes a file whose fields are tab separated: the name of the cell, the queue, the
-    HA mode, the landing, the status, the duration in seconds and the detail of a failure.
+    HA mode, the landing, the position mode of the capture, the status, the duration in seconds
+    and the detail of a failure.
 
     :param directory: the directory of the results
     :return: the cells, the name of the cell -> the result
@@ -48,14 +49,27 @@ def read_cells(directory):
                 if len(parts) < 5:
                     continue
                 name = parts[0]
+                if len(parts) >= 8:
+                    # the position mode of the capture is in the file
+                    position = parts[4]
+                    status = parts[5]
+                    seconds = parts[6]
+                    detail = parts[7]
+                else:
+                    # a run of an older version: the capture read the binlog in the file/pos mode
+                    position = "pos"
+                    status = parts[4]
+                    seconds = parts[5] if len(parts) > 5 else ""
+                    detail = parts[6] if len(parts) > 6 else ""
                 cells[name] = {
                     "name": name,
                     "queue": parts[1],
                     "mode": parts[2],
                     "landing": parts[3],
-                    "status": parts[4],
-                    "seconds": parts[5] if len(parts) > 5 else "",
-                    "detail": parts[6] if len(parts) > 6 else "",
+                    "position": position,
+                    "status": status,
+                    "seconds": seconds,
+                    "detail": detail,
                 }
     return cells
 
@@ -121,6 +135,9 @@ def build_report(cells):
             for mode in MODES:
                 cell = None
                 for candidate in cells.values():
+                    if candidate["position"] != "pos":
+                        # the cells of the GTID mode have a table of their own
+                        continue
                     if candidate["queue"] == queue and candidate["mode"] == mode \
                             and candidate["landing"] == landing:
                         cell = candidate
@@ -134,6 +151,22 @@ def build_report(cells):
                 row.append(mark_text)
             rows.append(row)
         out.append(section("The landing of the %s" % landing, rows))
+
+    # The cells of the GTID mode: the capture reads the binlog in the GTID mode (the position is
+    # the set of the transactions that the server has executed).
+    gtid_cells = [c for c in cells.values() if c["position"] == "gtid"]
+    if gtid_cells:
+        rows = [["the cell", "the queue", "the HA mode", "the landing", "the result", "the seconds"]]
+        for cell in gtid_cells:
+            rows.append([
+                cell["name"],
+                cell["queue"],
+                cell["mode"],
+                cell["landing"],
+                mark(cell),
+                cell["seconds"],
+            ])
+        out.append(section("The cells of the GTID mode", rows))
 
     duration = 0
     for cell in cells.values():
