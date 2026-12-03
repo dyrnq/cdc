@@ -446,6 +446,22 @@ fault_loop() {
     "$count" "$partition" "$timeout" "$latency" "$bandwidth" "$restart" > "$WORK/faults.stats"
 }
 
+# The container of the source: the first one of the images of MySQL that run on the machine.
+#
+# The image of the continuous integration is pinned (8.0.46), so the pinned one is looked for
+# first; the floating tag is tried as well, a development machine may run another one.
+find_mysql_container() {
+  local image container
+  for image in "${E2E_MYSQL_IMAGE:-mysql:8.0.46}" "mysql:8.0"; do
+    container=$(docker ps --filter "ancestor=$image" --format '{{.Names}}' 2>/dev/null | head -1)
+    if [ -n "$container" ]; then
+      echo "$container"
+      return 0
+    fi
+  done
+  return 0
+}
+
 # The source is restarted: the container of the source is stopped and started again.
 #
 # The container is the one of E2E_MYSQL_CONTAINER, or the first container of the image of MySQL
@@ -455,7 +471,7 @@ fault_loop() {
 restart_source() {
   local container="${E2E_MYSQL_CONTAINER:-}"
   if [ -z "$container" ]; then
-    container=$(docker ps --filter "ancestor=mysql:8.0" --format '{{.Names}}' 2>/dev/null | head -1)
+    container=$(find_mysql_container)
   fi
   if [ -z "$container" ]; then
     log "the source is not a container of docker: the restart of the source is skipped"

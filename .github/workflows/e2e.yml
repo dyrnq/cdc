@@ -4,6 +4,10 @@ name: e2e
 # switches the leadership over and over again under the load, the schema of the table changes
 # while the stream runs, and the sink lands the messages. At the end the state of the source
 # table is compared with the state the sink landed.
+#
+# The MySQL of the services is pinned to a patch version (8.0.46, the version of the local runs):
+# a floating tag lets the behaviour of the test drift with the upstream releases, and the binary
+# layout of the rows is verified against that version.
 on:
   push:
     branches: [main]
@@ -41,7 +45,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -118,7 +122,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -216,7 +220,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -288,7 +292,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -379,7 +383,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:
@@ -422,7 +426,7 @@ jobs:
     needs: build
     services:
       mysql:
-        image: mysql:8.0
+        image: mysql:8.0.46
         env:
           MYSQL_ROOT_PASSWORD: root
         ports:

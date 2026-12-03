@@ -44,7 +44,7 @@ GTID_CELLS="redis/jdbc/jdbc/gtid redis/none/jdbc/gtid"
 # The MySQL of the cells of the GTID mode: a single node with the GTID mode turned on.
 start_gtid_server() {
   command -v docker >/dev/null || { echo "docker is missing" >&2; return 1; }
-  local image="${MATRIX_MYSQL_IMAGE:-mysql:8.0}"
+  local image="${MATRIX_MYSQL_IMAGE:-mysql:8.0.46}"
   local name="${MATRIX_MYSQL_GTID_CONTAINER:-cdc-matrix-mysql-gtid}"
   log "starting the MySQL of the GTID mode (the image $image)"
   docker rm -f "$name" >/dev/null 2>&1 || true
