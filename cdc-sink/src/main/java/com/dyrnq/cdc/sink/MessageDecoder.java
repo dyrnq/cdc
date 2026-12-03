@@ -132,7 +132,9 @@ class MessageDecoder {
                     message.header(CdcHeaders.DDL),
                     tsOf(message),
                     body.getRow(),
-                    schemaOf(message)));
+                    schemaOf(message),
+                    body.getBefore(),
+                    body.getBeforeKey()));
         }
         return records;
     }

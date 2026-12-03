@@ -35,4 +35,34 @@ public class RowDecoder {
         }
         return values;
     }
+
+    /**
+     * Decodes one row, but only the columns that are in its image.
+     *
+     * <p>A column that is not in the image of the row is <b>not</b> a column whose value is
+     * NULL: its value is simply not known. The two are different, and the difference matters
+     * for the image before an update: the sink has to know which row the update replaces, so a
+     * column whose value is unknown cannot be used to address it.
+     *
+     * @param schema  table schema
+     * @param tableMap the TABLE_MAP definition of that table
+     * @param row     the row array aligned by column index
+     * @return column name to JSON value, the columns that are not in the image are not there
+     */
+    public Map<String, Object> decodePresent(TableSchema schema, TableMapEventData tableMap, Serializable[] row) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        List<ColumnMeta> columns = schema.getColumns();
+        int[] metas = tableMap == null ? null : tableMap.getColumnMetadata();
+        int length = row == null ? 0 : row.length;
+        for (int i = 0; i < columns.size(); i++) {
+            ColumnMeta column = columns.get(i);
+            if (i >= length || row[i] == AbsentValue.INSTANCE) {
+                // the column is not in the image of the row: its value is not known
+                continue;
+            }
+            int meta = metas != null && i < metas.length ? metas[i] : 0;
+            values.put(column.getName(), ValueConverter.convert(column, row[i], meta));
+        }
+        return values;
+    }
 }

@@ -39,6 +39,28 @@ public class CdcRecord {
     private String key;
 
     /**
+     * The image of the row before the change; {@code null} when the change has none.
+     *
+     * <p>Only an UPDATE carries it: it tells the sink which row the change replaces, so that a
+     * row whose identity changed (its primary key changed) is removed instead of being
+     * duplicated in the destination.
+     *
+     * <p>It holds the columns that are in the image of the binlog: <b>a column that is not in
+     * the map is not a column whose value is NULL</b>, it is a column whose value is unknown
+     * (the source sent a partial image, {@code binlog_row_image=MINIMAL}).
+     */
+    private Map<String, Object> before;
+
+    /**
+     * The key of the image before the change; {@code null} when it is not known.
+     *
+     * <p>It is the key of the message, computed the same way, but out of the image before the
+     * change. It is {@code null} when the capture does not build keys, and when the image before
+     * the change does not carry the columns the key is made of.
+     */
+    private String beforeKey;
+
+    /**
      * Binlog offset.
      */
     private BinlogOffset offset;
@@ -143,6 +165,34 @@ public class CdcRecord {
      */
     public void setKey(String key) {
         this.key = key;
+    }
+
+    /**
+     * @return the image of the row before the change, {@code null} when the change has none
+     */
+    public Map<String, Object> getBefore() {
+        return before;
+    }
+
+    /**
+     * @param before the image of the row before the change
+     */
+    public void setBefore(Map<String, Object> before) {
+        this.before = before;
+    }
+
+    /**
+     * @return the key of the image before the change, {@code null} when it is not known
+     */
+    public String getBeforeKey() {
+        return beforeKey;
+    }
+
+    /**
+     * @param beforeKey the key of the image before the change
+     */
+    public void setBeforeKey(String beforeKey) {
+        this.beforeKey = beforeKey;
     }
 
     /**

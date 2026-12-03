@@ -343,6 +343,34 @@ change.
 - NULL columns in `row` **keep their key** (`"col":null`), they are not omitted.
 - DECIMAL is an exact decimal and **never uses scientific notation** (`12345.6789` rather than
   `1.23456789E+4`).
+- An UPDATE carries **the image of the row before the change** as well, in `before` and
+  `before_key` (see [The image before an update](#the-image-before-an-update)).
+
+### The image before an update
+
+An UPDATE publishes the image **after** the change (`row`), and the image **before** it
+(`before`):
+
+```bash
+{"op":2,"row":{"id":2,"name":"second","f_ts":1700000000000},
+ "before":{"id":1,"name":"first"},"before_key":"1"}
+```
+
+- `before` is the image of the row before the change, in the same rendering rules as `row` (it
+  carries no `f_ts`: it is the state of a row, not a row of its own);
+- `before_key` is the key of that image (the same rule as the key of the message: the primary key
+  joined with `|`, or the whole row when the table has no primary key).
+
+They answer the one question the after image cannot: **which row does this update replace?** A row
+whose identity changed (its primary key changed) cannot be landed with an upsert alone — the
+landing would write the new row next to the old one and the old row would stay for ever. With the
+image before the change the landing removes the row of the old identity and writes the new one.
+
+**A column that is not in `before` is not a column whose value is NULL**: it is a column whose
+value is not known (the source sent a partial image, `binlog_row_image=MINIMAL`). The same holds
+for `before_key`: it is absent when the identity of the row before the change cannot be computed.
+
+The other changes (an INSERT, a DELETE, a DDL) carry no `before` and no `before_key`.
 
 ### Key
 
@@ -351,6 +379,9 @@ primary key it can degrade to all columns or null
 (`--cdc.capture.mysql.key-strategy=PK|ALL|NONE`).
 The key decides the partition assignment: **rows with the same primary key always land in the same
 partition**, so a single-row change never gets reordered.
+
+The key of an UPDATE is the key of the row **after** the change; the key of the row before it is
+`before_key` (see [The image before an update](#the-image-before-an-update)).
 
 ### Headers
 
@@ -1221,10 +1252,22 @@ header, `null` when the message comes from a capture that does not publish it).
 the topic is in the CDC topic space (`flink.<db>.<table>`), and an implementation that maps the
 topics to something else (a physical table, a schema, an index) needs the real names.
 
+An UPDATE carries **the image of the row before the change** as well (`before()` and
+`beforeKey()`): it tells which row the change replaces, so that a row whose identity changed is
+removed instead of being duplicated in the destination. A column that is not in `before()` is a
+column whose value is not known, not a column whose value is NULL.
+
 The built-in landing is `log`: it writes every change to the log and nothing else.
 
 ```text
 [SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=42 ts=1700000000000 row={"id":42,"order_no":"A001"}
+```
+
+An update that changed the identity of its row carries the key of the row it replaces
+(`before_key`):
+
+```text
+[SINK] topic=flink.demo.t_order op=update_after db=demo table=t_order key=43 ts=1700000000001 before_key=42 row={"id":43,"order_no":"A002"}
 ```
 
 The row is only written when the option `log-payload` is on (it is on by default): it is the
@@ -1272,6 +1315,19 @@ The **conflict target** is the primary key of the source, or the columns of the 
 target, so the landing writes the key of the message into a **technical column `__cdc_key`** and
 puts a unique constraint on it (the key of a table without a primary key is the values of the row
 joined with `|`, see [the key](#key)).
+
+**An update whose row changed its identity** (its primary key changed) is landed in two steps: the
+row of the old identity is deleted, then the new row is written. Without the delete the row of the
+old primary key would stay in the destination next to the new one. The landing knows the old
+identity out of the image before the change (see
+[the image before an update](#the-image-before-an-update)): the values of the conflict target in
+`before`, or `before_key` when the conflict target is the technical column. The rows that wait
+are written before the delete, so that the order of the binlog is kept.
+
+When the old identity **cannot be known** (a capture that does not publish the image before the
+change, or a partial image of a table without a primary key), the change is **appended**: the row
+of the destination is not replaced, and the landing logs a warning once per table. It does not
+pretend that the row was replaced.
 
 The **evolution of the schema** follows the rules of Debezium, with one addition — a column that
 is too narrow is **widened** when that can be done without losing anything:
@@ -1324,6 +1380,10 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
   an underscore;
 - the **id of a document** is the key of the message (the primary key of the source), so a replay
   of a batch overwrites the document instead of creating a second one;
+- an **update whose row changed its identity** (its primary key changed) deletes the document of
+  the old identity before it writes the new one (the old id comes from the image before the change,
+  see [the image before an update](#the-image-before-an-update)); without that delete the index
+  would keep the document of the old id next to the new one;
 - the **document** holds the columns of the row, and the metadata of the change (`op`, `db`,
   `table`, `source`, `key`, `ts`) in an object `__cdc` when the option `include-meta` is on (it is
   on by default);
@@ -1688,6 +1748,16 @@ public class JdbcSinkWriter implements SinkWriter {
             upsert(record.database(), record.table(), record.key(), record.row());
         }
     }
+}
+```
+
+A landing that has to **replace** a row whose identity changed (its primary key changed) uses the
+image before the change: when `beforeKey()` is not the key of the change, the row of the old
+identity is removed before the new one is written.
+
+```java
+if (record.beforeKey() != null && !record.beforeKey().equals(record.key())) {
+    delete(record.database(), record.table(), record.beforeKey());
 }
 ```
 
@@ -2067,10 +2137,15 @@ reach the operator.
    [Offset resumption](#offset-resumption)).
 3. With **`binlog_row_image=MINIMAL`**, the row of an UPDATE only contains "the changed columns +
    the primary key columns", not the whole row (the Debezium connector behaves the same way).
-   `FULL` is recommended for the target database. With **`binlog_row_metadata=MINIMAL`** (the
-   default) the binlog carries no column names at all: the capture cannot rebuild the schema of a
-   position that lies before a DDL, so it blocks on the rows of that window until the source sends
-   the names (see [Table schema guard](#table-schema-guard)). `FULL` is recommended for the source.
+   `FULL` is recommended for the target database. The image **before** the change is partial as
+   well, so the identity of the row before it cannot always be computed: for a table **without a
+   primary key** the key is the whole row, and a partial image does not carry the columns that did
+   not change — such an update is appended (the landing logs a warning), the old row stays. A
+   table **with** a primary key is not affected: the primary key is always in the image.
+   With **`binlog_row_metadata=MINIMAL`** (the default) the binlog carries no column names at all:
+   the capture cannot rebuild the schema of a position that lies before a DDL, so it blocks on the
+   rows of that window until the source sends the names (see
+   [Table schema guard](#table-schema-guard)). `FULL` is recommended for the source.
 4. **`caching_sha2_password` + no TLS**: the connector does its authentication through its own
    path, so the JDBC `allowPublicKeyRetrieval` has no effect on it. If the target database uses
    `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.
@@ -2135,14 +2210,17 @@ reach the operator.
     implementations of the message queue).
 15. **A table of the source without a primary key has no conflict target**: the key of such a
     message is the values of the row joined with `|`, so the landing writes it into the technical
-    column `__cdc_key`. The consequence is that **an update of such a row lands as a new row**
-    (the key of the row before the update is a different one, so it is a different row of the
-    destination) and the row before the update stays. A table that has a primary key is the
-    supported case.
-16. **A primary key that changes in an UPDATE leaves the old row**: the capture publishes the
-    image **after** the update only (the image before it is never published), so the landing
-    upserts the row under the new key and the row under the old key stays in the destination. The
-    same holds for the Elasticsearch landing (the document of the old id stays).
+    column `__cdc_key`. The consequence is that the identity of such a row is the whole row: an
+    update that changes any column changes the identity, so the landing deletes the row of the old
+    identity and writes the new one. A table that has a primary key is the supported case — with
+    it, an update that does not change the primary key replaces the row in place.
+16. **A primary key that changes in an UPDATE is replaced, not duplicated**: the capture publishes
+    the image **before** the update as well (see
+    [the image before an update](#the-image-before-an-update)), so the landing deletes the row of
+    the old primary key and writes the new one (the Elasticsearch landing deletes the document of
+    the old id). The old identity is not known when the source sends a **partial image**
+    (`binlog_row_image=MINIMAL`) of a table without a primary key: the change is then **appended**
+    and the landing logs a warning once per table.
 17. **The translation of the DDL of MySQL into PostgreSQL has edges**: the foreign keys are dropped
     (the table they point at may not exist yet), the `ON UPDATE CURRENT_TIMESTAMP` is dropped (it
     would need a trigger), the table options (`ENGINE=`, `CHARSET=`, `COLLATE=`, `ROW_FORMAT=`)

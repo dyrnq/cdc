@@ -13,20 +13,22 @@
 #   4. the table of the destination is built out of the schema of the source (the cdc.schema
 #      header), so the types are the ones of the destination and not the ones of the source;
 #   5. an update lands as an upsert: the row is overwritten, it is not duplicated;
-#   6. a delete removes the row;
-#   7. a table of the source without a primary key lands in the technical key column
+#   6. an update that changes the primary key of its row replaces the row: the row of the old
+#      primary key is gone, the row of the new one is there;
+#   7. a delete removes the row;
+#   8. a table of the source without a primary key lands in the technical key column
 #      (__cdc_key);
-#   8. a column that is added in the source is added in the destinations;
-#   9. the sink commits its offsets;
-#  10. a message that cannot be decoded (a poison message) does not block the partition: it is
+#   9. a column that is added in the source is added in the destinations;
+#  10. the sink commits its offsets;
+#  11. a message that cannot be decoded (a poison message) does not block the partition: it is
 #      skipped, counted, written to the dead letter, and the messages behind it land all the same.
-#  11. a change that cannot be landed (a value that is too long for the column of the
+#  12. a change that cannot be landed (a value that is too long for the column of the
 #      destination) does not block the partition either: it goes to the dead letter, it is
 #      counted, and the changes behind it land all the same.
-#  12. two sinks of the same consumer group share the work: every message of the group is handled
+#  13. two sinks of the same consumer group share the work: every message of the group is handled
 #      by exactly one of them;
-#  13. a member of the group that dies does not stop the group: the other one goes on;
-#  14. the messages that a dead member had read but not acknowledged are taken over by the
+#  14. a member of the group that dies does not stop the group: the other one goes on;
+#  15. the messages that a dead member had read but not acknowledged are taken over by the
 #      survivors: no row is lost.
 #
 # A markdown summary of the run is rendered at the end: the checks, the state of the processes and
@@ -892,6 +894,13 @@ mysql_root "$DB" -e "INSERT INTO $TABLE(order_no, amount, qty, note) VALUES $VAL
 log "updating a row"
 mysql_root "$DB" -e "UPDATE $TABLE SET amount=999.0000, note='updated' WHERE order_no='SINK-02';"
 
+log "changing the primary key of a row"
+# the row of the old primary key has to be removed by the landing: without the image before the
+# change it would stay next to the row of the new primary key
+OLD_PK=$(mysql_root -N -B "$DB" -e "SELECT id FROM $TABLE WHERE order_no='SINK-04';")
+NEW_PK=$(( OLD_PK + 1000 ))
+mysql_root "$DB" -e "UPDATE $TABLE SET id=$NEW_PK WHERE order_no='SINK-04';"
+
 log "deleting a row"
 mysql_root "$DB" -e "DELETE FROM $TABLE WHERE order_no='SINK-03';"
 
@@ -911,9 +920,9 @@ log "adding a column to the table of the source"
 mysql_root "$DB" -e "ALTER TABLE $TABLE ADD COLUMN extra VARCHAR(32) NULL;"
 mysql_root "$DB" -e "UPDATE $TABLE SET extra='extra-1' WHERE order_no='SINK-01';"
 
-# the rows, the update, the delete, the rows of the table without a primary key, the DDL and the
-# update that follows it
-EXPECTED=$(( ROWS + 1 + 1 + NOPK_ROWS + 1 + 1 ))
+# the rows, the update, the update that changes the primary key, the delete, the rows of the table
+# without a primary key, the DDL and the update that follows it
+EXPECTED=$(( ROWS + 1 + 1 + 1 + NOPK_ROWS + 1 + 1 ))
 info "the test waits for $EXPECTED messages"
 write_workload
 
@@ -1405,6 +1414,29 @@ PG_DELETED=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE
 [ "$PG_DELETED" = "0" ] && pass "the deleted row is gone from PostgreSQL" \
                          "SINK-03 is not there" \
                          || fail "the deleted row is still in PostgreSQL" "$PG_DELETED rows still hold SINK-03"
+
+# the update that changed the primary key replaced the row: the row of the old primary key is
+# gone, the row of the new one is there
+MYSQL_OLD_PK=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE WHERE id=$OLD_PK;")
+PG_OLD_PK=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE id=$OLD_PK;")
+MYSQL_NEW_PK=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE WHERE id=$NEW_PK;")
+PG_NEW_PK=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE id=$NEW_PK;")
+[ "$MYSQL_OLD_PK" = "0" ] && pass "the row of the old primary key is gone from MySQL" \
+                            "the row $OLD_PK is not there" \
+                            || fail "the row of the old primary key is still in MySQL" \
+                                   "$MYSQL_OLD_PK rows still hold the primary key $OLD_PK"
+[ "$PG_OLD_PK" = "0" ] && pass "the row of the old primary key is gone from PostgreSQL" \
+                         "the row $OLD_PK is not there" \
+                         || fail "the row of the old primary key is still in PostgreSQL" \
+                                "$PG_OLD_PK rows still hold the primary key $OLD_PK"
+[ "$MYSQL_NEW_PK" = "1" ] && pass "the row of the new primary key is in MySQL" \
+                            "the row $NEW_PK is there" \
+                            || fail "the row of the new primary key is not in MySQL" \
+                                   "$MYSQL_NEW_PK rows hold the primary key $NEW_PK"
+[ "$PG_NEW_PK" = "1" ] && pass "the row of the new primary key is in PostgreSQL" \
+                         "the row $NEW_PK is there" \
+                         || fail "the row of the new primary key is not in PostgreSQL" \
+                                "$PG_NEW_PK rows hold the primary key $NEW_PK"
 
 log "checking the types of the destinations"
 # the types are the ones of the destination: the unsigned bigint of MySQL does not fit into the

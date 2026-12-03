@@ -83,6 +83,25 @@ public final class EsDocuments {
     }
 
     /**
+     * The identifier of the document of the row before a change.
+     *
+     * <p>It is the key of that row, the same way the identifier of the document is the key of
+     * the row. It is {@code null} when it is not known (the capture did not publish the image
+     * before the change, or it does not carry the columns the key is made of).
+     *
+     * @param record the change
+     * @return the identifier of the document of the row before the change, {@code null} when it
+     *         is not known
+     */
+    public static String oldIdOf(SinkRecord record) {
+        String beforeKey = record.beforeKey();
+        if (beforeKey == null || beforeKey.isEmpty()) {
+            return null;
+        }
+        return beforeKey;
+    }
+
+    /**
      * The document of a change.
      *
      * @param record     the change
@@ -243,6 +262,10 @@ public final class EsDocuments {
      * <p>The body is the NDJSON of Elasticsearch: one line per action, one line per document. A
      * delete has no document.
      *
+     * <p><b>An update whose row changed its identity</b> (its primary key changed) deletes the
+     * document of the old identity before it writes the new one: without the delete, the index
+     * would keep the document of the old identity next to the new one.
+     *
      * @param sb          the buffer
      * @param index       the name of the index
      * @param record      the change
@@ -254,12 +277,13 @@ public final class EsDocuments {
             StringBuilder sb, String index, SinkRecord record, boolean includeMeta, boolean includeFts) {
         String id = idOf(record);
         if (record.op() == OpType.DELETE) {
-            ObjectNode action = NODES.objectNode();
-            ObjectNode delete = action.putObject("delete");
-            delete.put("_index", index);
-            delete.put("_id", id);
-            sb.append(action.toString()).append('\n');
+            appendDelete(sb, index, id);
             return;
+        }
+        String oldId = oldIdOf(record);
+        if (oldId != null && !oldId.equals(id)) {
+            // the row changed its identity: the document of the old identity is removed
+            appendDelete(sb, index, oldId);
         }
         ObjectNode action = NODES.objectNode();
         ObjectNode indexAction = action.putObject("index");
@@ -267,5 +291,20 @@ public final class EsDocuments {
         indexAction.put("_id", id);
         sb.append(action.toString()).append('\n');
         sb.append(document(record, includeMeta, includeFts).toString()).append('\n');
+    }
+
+    /**
+     * Appends the action that removes a document.
+     *
+     * @param sb    the buffer
+     * @param index the name of the index
+     * @param id    the identifier of the document
+     */
+    private static void appendDelete(StringBuilder sb, String index, String id) {
+        ObjectNode action = NODES.objectNode();
+        ObjectNode delete = action.putObject("delete");
+        delete.put("_index", index);
+        delete.put("_id", id);
+        sb.append(action.toString()).append('\n');
     }
 }

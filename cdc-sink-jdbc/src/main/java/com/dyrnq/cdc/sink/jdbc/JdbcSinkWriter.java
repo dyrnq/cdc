@@ -121,6 +121,14 @@ public class JdbcSinkWriter implements SinkWriter {
     private Connection connection;
 
     /**
+     * The last table whose update could not be traced back to the row it replaces.
+     *
+     * <p>The warning about it is written once per table: the condition does not change from one
+     * row to the other.
+     */
+    private String lastUnknownIdentity = "";
+
+    /**
      * Creates the landing.
      *
      * @param context the context of the landing
@@ -295,6 +303,10 @@ public class JdbcSinkWriter implements SinkWriter {
      * before it are overwritten by it anyway, and PostgreSQL refuses a statement that touches the
      * same row twice ({@code ON CONFLICT DO UPDATE cannot affect row a second time}).
      *
+     * <p><b>An update whose row changed its identity</b> (its primary key changed) is written in
+     * two steps: the row the update replaces is deleted, then the new row is written. Without
+     * the delete, the row of the destination would keep the old primary key next to the new one.
+     *
      * @param conn    the connection to the destination
      * @param schema  the schema of the destination
      * @param table   the table of the destination
@@ -324,6 +336,7 @@ public class JdbcSinkWriter implements SinkWriter {
                 signature = null;
                 deleteRow(conn, schema, table, action);
             } else {
+                replace(conn, schema, table, action, pending);
                 pending.put(foldKey(action), action);
                 if (pending.size() >= options.batchSize()) {
                     flush(conn, schema, table, new ArrayList<>(pending.values()));
@@ -333,6 +346,169 @@ public class JdbcSinkWriter implements SinkWriter {
             }
         }
         flush(conn, schema, table, new ArrayList<>(pending.values()));
+    }
+
+    /**
+     * Removes the row that an update replaces, when the update changed its identity.
+     *
+     * <p>The identity of a row is the conflict target of the upsert: the primary key of the
+     * source, or the technical key column (the whole row) when the source table has no primary
+     * key. When the identity of the row before the change is not the identity of the row after
+     * it, the row of the destination that carries the old identity has to be removed: it is not
+     * the row the update writes.
+     *
+     * <p>The rows that wait are written before the delete, so that the order of the binlog is
+     * kept: the row that is deleted may have been written by an upsert of the same batch.
+     *
+     * @param conn    the connection to the destination
+     * @param schema  the schema of the destination
+     * @param table   the table of the destination
+     * @param action  the change
+     * @param pending the rows that wait to be written
+     * @throws Exception when the row cannot be deleted
+     */
+    private void replace(Connection conn, String schema, String table, Action action, Map<String, Action> pending)
+            throws Exception {
+        if (action.record.op() != OpType.UPDATE_AFTER) {
+            return;
+        }
+        List<Object> oldIdentity = beforeIdentity(action);
+        if (oldIdentity == null) {
+            // The row the update replaces cannot be identified: the row of the destination is
+            // not replaced, the change is appended. It has to be said, otherwise the destination
+            // silently keeps a row that the source does not have any more.
+            warnUnknownIdentity(action);
+            return;
+        }
+        if (sameIdentity(oldIdentity, identity(action))) {
+            // the row keeps its identity: the upsert replaces it
+            return;
+        }
+        flush(conn, schema, table, new ArrayList<>(pending.values()));
+        pending.clear();
+        deleteIdentity(conn, schema, table, action, oldIdentity);
+    }
+
+    /**
+     * The values of the conflict target of the row before the change.
+     *
+     * @param action the change
+     * @return the values, {@code null} when the identity of the row before the change is not
+     *         known (the capture did not publish the image before the change, or it does not
+     *         carry the columns of the conflict target)
+     */
+    private List<Object> beforeIdentity(Action action) {
+        WritePlan plan = action.plan;
+        if (plan.technicalKey) {
+            // the conflict target is the technical key column: it holds the key of the message
+            String beforeKey = action.record.beforeKey();
+            return beforeKey == null ? null : List.of(beforeKey);
+        }
+        Map<String, Object> before = action.record.before();
+        if (before.isEmpty()) {
+            return null;
+        }
+        List<Object> values = new ArrayList<>(plan.keyColumns.size());
+        for (String key : plan.keyColumns) {
+            if (!before.containsKey(key)) {
+                // the value of the column before the change is not known
+                return null;
+            }
+            values.add(before.get(key));
+        }
+        return values;
+    }
+
+    /**
+     * The values of the conflict target of the row after the change.
+     *
+     * @param action the change
+     * @return the values
+     */
+    private List<Object> identity(Action action) {
+        WritePlan plan = action.plan;
+        List<Object> values = new ArrayList<>(plan.keyColumns.size());
+        for (String key : plan.keyColumns) {
+            values.add(
+                    plan.technicalKey
+                            ? action.record.key()
+                            : action.record.row().get(key));
+        }
+        return values;
+    }
+
+    /**
+     * Whether two identities are the same.
+     *
+     * <p>The values are compared as texts: the image before the change and the image after it
+     * come from the same source, but the types of the JSON are not always the same (a number
+     * that does not fit in an integer is a long on one side and a decimal on the other).
+     *
+     * @param left  the first identity
+     * @param right the second identity
+     * @return whether they are the same
+     */
+    private static boolean sameIdentity(List<Object> left, List<Object> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (int i = 0; i < left.size(); i++) {
+            if (!text(left.get(i)).equals(text(right.get(i)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String text(Object value) {
+        return value == null ? "" : String.valueOf(value);
+    }
+
+    /**
+     * Deletes the row that an update replaces.
+     *
+     * @param conn     the connection to the destination
+     * @param schema   the schema of the destination
+     * @param table    the table of the destination
+     * @param action   the change
+     * @param identity the values of the conflict target of the row before the change
+     * @throws SQLException when the row cannot be deleted
+     */
+    private void deleteIdentity(Connection conn, String schema, String table, Action action, List<Object> identity)
+            throws SQLException {
+        WritePlan plan = action.plan;
+        String sql = dialect.deleteSql(dialect.qualifiedName(schema, table), plan.keyColumns);
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            int index = 1;
+            for (String key : plan.keyColumns) {
+                Object value = identity.get(index - 1);
+                binder.bind(statement, index, plan.source(key), plan.target(key), value);
+                index++;
+            }
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * Says that the row an update replaces could not be identified.
+     *
+     * <p>The line is written once per table: the condition does not change from one row to the
+     * other, and one line per row would drown the log.
+     *
+     * @param action the change
+     */
+    private void warnUnknownIdentity(Action action) {
+        String detail = action.record.database() + "." + action.record.table();
+        if (detail.equals(lastUnknownIdentity)) {
+            return;
+        }
+        lastUnknownIdentity = detail;
+        LOG.log(
+                Level.WARNING,
+                "The row that the update replaces cannot be identified, so the change is appended and the row of the"
+                        + " destination is not replaced: " + detail
+                        + ". The capture has to publish the image before the change (binlog_row_image=FULL),"
+                        + " and the table has to have a primary key.");
     }
 
     /**

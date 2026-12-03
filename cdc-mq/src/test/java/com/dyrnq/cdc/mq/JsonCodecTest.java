@@ -124,4 +124,66 @@ class JsonCodecTest {
         assertEquals("4", msg.header(CdcHeaders.OP));
         assertNotNull(msg.getValue());
     }
+
+    @Test
+    void encodesTheImageBeforeTheChange() throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 2);
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 1);
+
+        MessageBody body = new MessageBody(OpType.UPDATE_AFTER.code(), row, before, "1");
+        String json = new String(codec.encode(body), StandardCharsets.UTF_8);
+
+        assertEquals("{\"op\":2,\"row\":{\"id\":2},\"before\":{\"id\":1},\"before_key\":\"1\"}", json);
+    }
+
+    @Test
+    void aChangeWithoutAnImageBeforeItCarriesNoBeforeField() throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 2);
+
+        String json = new String(codec.encode(new MessageBody(OpType.INSERT.code(), row)), StandardCharsets.UTF_8);
+
+        assertEquals("{\"op\":0,\"row\":{\"id\":2}}", json);
+    }
+
+    @Test
+    void decodesTheImageBeforeTheChangeBackToModel() throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 2);
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 1);
+        before.put("name", "first");
+
+        MessageBody body = new MessageBody(OpType.UPDATE_AFTER.code(), row, before, "1");
+
+        MessageBody back = codec.decode(codec.encode(body));
+
+        assertEquals(1, back.getBefore().get("id"));
+        assertEquals("first", back.getBefore().get("name"));
+        assertEquals("1", back.getBeforeKey());
+    }
+
+    @Test
+    void anUpdateCarriesTheImageBeforeTheChangeInItsBody() throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 2);
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 1);
+
+        CdcRecord record = new CdcRecord("demo", "t_order", OpType.UPDATE_AFTER);
+        record.setRow(row);
+        record.setKey("2");
+        record.setBefore(before);
+        record.setBeforeKey("1");
+
+        MqMessage msg = codec.encode(record, Env.PROD);
+
+        String json = new String(msg.getValue(), StandardCharsets.UTF_8);
+        // the image before the change carries no f_ts: it is the state of the row before the
+        // change, not a row of its own
+        assertTrue(json.contains("\"before\":{\"id\":1}"), json);
+        assertTrue(json.contains("\"before_key\":\"1\""), json);
+    }
 }

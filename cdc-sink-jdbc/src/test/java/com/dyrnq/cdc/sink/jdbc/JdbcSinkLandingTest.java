@@ -52,6 +52,17 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id"));
 
+    /**
+     * The schema of a table whose primary key is made of two columns.
+     */
+    private static final TableSchemaInfo COMPOSITE = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
+            List.of("id", "name"));
+
     static Stream<TestDatabases.Database> databases() {
         return TestDatabases.all().stream();
     }
@@ -101,7 +112,40 @@ class JdbcSinkLandingTest {
 
     private static SinkRecord change(
             OpType op, String table, Map<String, Object> row, TableSchemaInfo schema, String key) {
-        return new SinkRecord("flink.demo." + table, key, op, "demo", table, "", 1700000000000L, row, schema);
+        return change(op, table, row, schema, key, null, null);
+    }
+
+    private static SinkRecord change(
+            OpType op,
+            String table,
+            Map<String, Object> row,
+            TableSchemaInfo schema,
+            String key,
+            Map<String, Object> before,
+            String beforeKey) {
+        return new SinkRecord(
+                "flink.demo." + table, key, op, "demo", table, "", 1700000000000L, row, schema, before, beforeKey);
+    }
+
+    /**
+     * The image of a row before a change.
+     *
+     * <p>It carries no {@code f_ts}: it is the state of the row before the change, not a row of
+     * its own.
+     *
+     * @param id        the identifier of the row
+     * @param name      the name of the row
+     * @param amount    the amount of the row
+     * @param createdAt the moment the row was created
+     * @return the image
+     */
+    private static Map<String, Object> before(Object id, String name, String amount, String createdAt) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("name", name);
+        row.put("amount", amount);
+        row.put("created_at", createdAt);
+        return row;
     }
 
     private static Object query(TestDatabases.Database database, String sql) throws SQLException {
@@ -181,6 +225,137 @@ class JdbcSinkLandingTest {
                     OpType.DELETE, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
         }
         assertEquals(0, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an update that changes the primary key removes the row it replaces")
+    void anUpdateThatChangesThePrimaryKey(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            writer.write(List.of(change(
+                    OpType.UPDATE_AFTER,
+                    "t_order",
+                    row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                    ORDER,
+                    "2",
+                    before(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                    "1")));
+        }
+        assertEquals(
+                1,
+                TestDatabases.count(database, SCHEMA, "t_order"),
+                "the row of the old primary key is still in the destination");
+        assertEquals(2L, ((Number) query(database, "SELECT id FROM " + table(database, "t_order"))).longValue());
+        assertEquals("second", query(database, "SELECT name FROM " + table(database, "t_order")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an update that changes the composite primary key removes the row it replaces")
+    void anUpdateThatChangesTheCompositePrimaryKey(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT,
+                    "t_order",
+                    row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                    COMPOSITE,
+                    "1|first")));
+            writer.write(List.of(change(
+                    OpType.UPDATE_AFTER,
+                    "t_order",
+                    row(1L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                    COMPOSITE,
+                    "1|second",
+                    before(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                    "1|first")));
+        }
+        assertEquals(
+                1,
+                TestDatabases.count(database, SCHEMA, "t_order"),
+                "the row of the old primary key is still in the destination");
+        assertEquals("second", query(database, "SELECT name FROM " + table(database, "t_order")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an update of a table without a primary key removes the row of the old identity")
+    void anUpdateWithoutAPrimaryKey(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT,
+                    "t_event",
+                    row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                    source,
+                    "1|first")));
+            writer.write(List.of(change(
+                    OpType.UPDATE_AFTER,
+                    "t_event",
+                    row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                    source,
+                    "2|second",
+                    before(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                    "1|first")));
+        }
+        assertEquals(
+                1,
+                TestDatabases.count(database, SCHEMA, "t_event"),
+                "the row of the old identity is still in the destination");
+        assertEquals(
+                "2|second",
+                query(database, "SELECT " + JdbcSinkOptions.KEY_COLUMN + " FROM " + table(database, "t_event")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the update that changes the primary key is idempotent")
+    void theUpdateThatChangesThePrimaryKeyIsIdempotent(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        List<SinkRecord> batch = List.of(change(
+                OpType.UPDATE_AFTER,
+                "t_order",
+                row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                ORDER,
+                "2",
+                before(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                "1"));
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            // the batch is delivered twice (the at-least-once semantics of the sink)
+            writer.write(batch);
+            writer.write(batch);
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"), "the row was written twice");
+        assertEquals("second", query(database, "SELECT name FROM " + table(database, "t_order")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an update whose row before it is not known does not remove the row of the old identity")
+    void anUpdateWithoutTheImageBeforeIt(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            // the capture did not publish the image before the change: the row the update replaces
+            // cannot be identified, so the change is appended
+            writer.write(List.of(change(
+                    OpType.UPDATE_AFTER,
+                    "t_order",
+                    row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                    ORDER,
+                    "2")));
+        }
+        assertEquals(
+                2,
+                TestDatabases.count(database, SCHEMA, "t_order"),
+                "the row of the old identity has to stay, the sink cannot know which one it is");
     }
 
     @ParameterizedTest(name = "{0}")

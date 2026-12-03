@@ -51,6 +51,12 @@ class EsDocumentsTest {
         return new SinkRecord("flink.demo.t_order", key, op, "demo", "t_order", "", 1700000000000L, row, SCHEMA);
     }
 
+    private static SinkRecord record(
+            OpType op, String key, Map<String, Object> row, Map<String, Object> before, String beforeKey) {
+        return new SinkRecord(
+                "flink.demo.t_order", key, op, "demo", "t_order", "", 1700000000000L, row, SCHEMA, before, beforeKey);
+    }
+
     private static String bulk(SinkRecord record) {
         StringBuilder sb = new StringBuilder();
         EsDocuments.append(sb, "demo.t_order", record, true, false);
@@ -130,5 +136,50 @@ class EsDocumentsTest {
         JsonNode action = MAPPER.readTree(lines[0]);
         assertEquals("demo.t_order", action.path("delete").path("_index").asText());
         assertEquals("42", action.path("delete").path("_id").asText());
+    }
+
+    @Test
+    @DisplayName("an update that changes the identity of its row removes the document of the old identity")
+    void anUpdateThatChangesTheIdentity() throws Exception {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 41L);
+        before.put("name", "first");
+
+        String[] lines =
+                bulk(record(OpType.UPDATE_AFTER, "42", row(), before, "41")).split("\n");
+
+        // the delete of the old document, then the action and the document of the new one
+        assertEquals(3, lines.length);
+        JsonNode delete = MAPPER.readTree(lines[0]);
+        assertEquals("demo.t_order", delete.path("delete").path("_index").asText());
+        assertEquals("41", delete.path("delete").path("_id").asText());
+        JsonNode index = MAPPER.readTree(lines[1]);
+        assertEquals("42", index.path("index").path("_id").asText());
+        assertEquals(42, MAPPER.readTree(lines[2]).path("id").asLong());
+    }
+
+    @Test
+    @DisplayName("an update that keeps the identity of its row only writes the document")
+    void anUpdateThatKeepsTheIdentity() throws Exception {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 42L);
+        before.put("name", "first");
+
+        String[] lines =
+                bulk(record(OpType.UPDATE_AFTER, "42", row(), before, "42")).split("\n");
+
+        // no delete: the document of the row is replaced by the upsert
+        assertEquals(2, lines.length);
+        assertEquals("42", MAPPER.readTree(lines[0]).path("index").path("_id").asText());
+    }
+
+    @Test
+    @DisplayName("an update whose row before it is not known only writes the document")
+    void anUpdateWithoutTheImageBeforeIt() throws Exception {
+        String[] lines = bulk(record(OpType.UPDATE_AFTER, "42", row())).split("\n");
+
+        // the document of the old identity cannot be known: nothing is removed
+        assertEquals(2, lines.length);
+        assertEquals("42", MAPPER.readTree(lines[0]).path("index").path("_id").asText());
     }
 }

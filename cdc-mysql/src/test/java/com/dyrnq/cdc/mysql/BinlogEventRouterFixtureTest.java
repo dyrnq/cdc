@@ -155,7 +155,7 @@ class BinlogEventRouterFixtureTest {
     }
 
     @Test
-    @DisplayName("real binlog replay: an UPDATE only publishes the after image")
+    @DisplayName("real binlog replay: an UPDATE publishes the image after the change and the image before it")
     void updateCarriesAfterImage() throws Exception {
         Assumptions.assumeTrue(BinlogFixture.available(), "the local MySQL is unavailable, skipping");
 
@@ -166,6 +166,12 @@ class BinlogEventRouterFixtureTest {
         assertEquals(new java.math.BigDecimal("999.0001"), update.getRow().get("amount"));
         assertEquals(9, update.getRow().get("qty"));
         assertEquals("paid", update.getRow().get("status"));
+
+        // The image before the change: it tells the sink which row the update replaces
+        assertEquals(new java.math.BigDecimal("12345.6789"), update.getBefore().get("amount"));
+        assertEquals("new", update.getBefore().get("status"));
+        assertEquals("1", update.getBeforeKey(), "the key before the change is the key of the old row");
+        assertEquals("1", update.getKey(), "the key of the message is the key of the row after the change");
     }
 
     @Test

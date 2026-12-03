@@ -63,6 +63,14 @@ public class JsonCodec {
         ObjectNode root = mapper.createObjectNode();
         root.put("op", body.getOp());
         root.set("row", rowNode(body.getRow()));
+        if (body.getBefore() != null) {
+            // The image before the change: it tells the sink which row the change replaces, so
+            // that a row whose identity changed is removed instead of being duplicated.
+            root.set("before", rowNode(body.getBefore()));
+        }
+        if (body.getBeforeKey() != null) {
+            root.put("before_key", body.getBeforeKey());
+        }
         return mapper.writeValueAsBytes(root);
     }
 
@@ -83,7 +91,13 @@ public class JsonCodec {
         Map<String, Object> row = rowNode == null || rowNode.isNull()
                 ? new LinkedHashMap<>()
                 : mapper.convertValue(rowNode, new TypeReference<LinkedHashMap<String, Object>>() {});
-        return new MessageBody((byte) opNode.asInt(), row);
+        JsonNode beforeNode = root.get("before");
+        Map<String, Object> before = beforeNode == null || beforeNode.isNull()
+                ? null
+                : mapper.convertValue(beforeNode, new TypeReference<LinkedHashMap<String, Object>>() {});
+        JsonNode beforeKeyNode = root.get("before_key");
+        String beforeKey = beforeKeyNode == null || beforeKeyNode.isNull() ? null : beforeKeyNode.asText();
+        return new MessageBody((byte) opNode.asInt(), row, before, beforeKey);
     }
 
     /**
@@ -103,7 +117,7 @@ public class JsonCodec {
         // f_ts is always the last key, it denotes the materialization timestamp
         row.put(RowConstants.SYNC_TS, System.currentTimeMillis());
 
-        MessageBody body = new MessageBody(record.getOp().code(), row);
+        MessageBody body = new MessageBody(record.getOp().code(), row, record.getBefore(), record.getBeforeKey());
 
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put(CdcHeaders.DB, nullSafe(record.getDb()));

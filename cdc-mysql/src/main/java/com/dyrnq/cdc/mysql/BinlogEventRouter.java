@@ -318,8 +318,10 @@ public class BinlogEventRouter {
         }
         try {
             for (Map.Entry<Serializable[], Serializable[]> entry : data.getRows()) {
-                // The contract: an UPDATE only produces op=2 (the after image), it does not produce op=1
-                emit(tableMap, entry.getValue(), OpType.UPDATE_AFTER, header, ts, out);
+                // The contract: an UPDATE produces op=2 (the image after the change) and the
+                // image before the change, so that the sink can replace the row when its
+                // identity changed (its primary key changed).
+                emit(tableMap, entry.getKey(), entry.getValue(), OpType.UPDATE_AFTER, header, ts, out);
             }
         } catch (UndecodableRowException e) {
             // The whole event is blocked: the rows that come after the failed one cannot be
@@ -370,6 +372,29 @@ public class BinlogEventRouter {
             EventHeaderV4 header,
             long ts,
             List<CdcRecord> out) {
+        emit(tableMap, null, row, op, header, ts, out);
+    }
+
+    /**
+     * Emits one change.
+     *
+     * @param tableMap the TABLE_MAP of the table of the change
+     * @param before   the image of the row before the change, {@code null} when the change has
+     *                 none (only an update has one)
+     * @param row      the image of the row after the change
+     * @param op       the type of the change
+     * @param header   the header of the event
+     * @param ts       the timestamp of the event
+     * @param out      the records the change is added to
+     */
+    private void emit(
+            TableMapEventData tableMap,
+            Serializable[] before,
+            Serializable[] row,
+            OpType op,
+            EventHeaderV4 header,
+            long ts,
+            List<CdcRecord> out) {
         String db = tableMap.getDatabase();
         String table = tableMap.getTable();
         if (!config.accept(db, table)) {
@@ -385,6 +410,13 @@ public class BinlogEventRouter {
         CdcRecord record = new CdcRecord(db, table, op);
         record.setRow(values);
         record.setKey(buildKey(schema, values));
+        if (before != null) {
+            // The image before the change: it tells the sink which row the change replaces, so
+            // that a row whose identity changed is removed instead of being duplicated.
+            Map<String, Object> beforeValues = rowDecoder.decodePresent(schema, tableMap, before);
+            record.setBefore(beforeValues);
+            record.setBeforeKey(buildBeforeKey(schema, beforeValues, beforeValues.size() == schema.size()));
+        }
         // The body only carries the values of the row, so the schema (the types and the primary
         // key) travels in the header - the sink needs it to create the table of the destination
         // and to address a row by the names of its primary key columns
@@ -547,6 +579,44 @@ public class BinlogEventRouter {
                 List<Object> parts = new ArrayList<>();
                 for (String pk : schema.getPrimaryKeys()) {
                     parts.add(values.get(pk));
+                }
+                return joinValues(parts);
+        }
+    }
+
+    /**
+     * Builds the key of the image before a change.
+     *
+     * <p>It is the key of the message, computed the same way, but out of the image before the
+     * change. It is {@code null} when the key cannot be computed: the capture does not build
+     * keys ({@code key-strategy=NONE}), or the image before the change does not carry the
+     * columns the key is made of (a source that sends a partial image).
+     *
+     * @param schema   the schema of the table
+     * @param before   the image before the change (the columns that are in it)
+     * @param complete whether the image carries every column of the table
+     * @return the key of the image before the change, {@code null} when it is not known
+     */
+    private String buildBeforeKey(TableSchema schema, Map<String, Object> before, boolean complete) {
+        switch (config.getKeyStrategy()) {
+            case NONE:
+                return null;
+            case ALL:
+                // the key is the whole row: it can only be computed out of a complete image
+                return complete ? joinValues(before.values()) : null;
+            case PK:
+            default:
+                if (schema.getPrimaryKeys().isEmpty()) {
+                    // the key is the whole row: it can only be computed out of a complete image
+                    return complete ? joinValues(before.values()) : null;
+                }
+                List<Object> parts = new ArrayList<>();
+                for (String pk : schema.getPrimaryKeys()) {
+                    if (!before.containsKey(pk)) {
+                        // the primary key of the row before the change is not known
+                        return null;
+                    }
+                    parts.add(before.get(pk));
                 }
                 return joinValues(parts);
         }

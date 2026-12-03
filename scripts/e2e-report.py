@@ -29,6 +29,9 @@ from decimal import Decimal, InvalidOperation
 # The line the sink logs for every message it handles:
 #   [SINK] topic=... op=insert db=... table=... key=... ts=... row={...}
 # A DDL carries the statement between "ddl=" and "row=".
+# An update that carries the image of the row before the change also carries the key of that
+# image, between "ts=" and "ddl=":
+#   [SINK] topic=... op=update_after db=... table=... key=2 ts=... before_key=1 row={...}
 FIELD = re.compile(r"(\w+)=(\S*)")
 
 # The line the capture logs when the rows of a position cannot be decoded:
@@ -81,6 +84,9 @@ def parse_sink_line(line):
     key = fields.get("key")
     if key in (None, "", "null"):
         key = None
+    before_key = fields.get("before_key")
+    if before_key in (None, "", "null"):
+        before_key = None
     try:
         row = json.loads(row_json) if row_json else {}
     except ValueError:
@@ -94,6 +100,8 @@ def parse_sink_line(line):
         "db": fields.get("db", ""),
         "table": fields.get("table", ""),
         "key": key,
+        # the key of the row before the change: it is the identity the update replaces
+        "before_key": before_key,
         "ts": fields.get("ts", ""),
         "ddl": ddl,
         "row": row,
@@ -105,6 +113,10 @@ def read_sink_log(path):
 
     The messages of a table arrive in the order of the binlog, so the last message of a key
     decides its state: an insert or an update overwrites it, a delete removes it.
+
+    An update whose row changed its identity (its primary key changed) is landed in two steps:
+    the row of the old identity is removed, then the new row is written. The message carries
+    the key of the old identity, so the state follows the destination.
 
     :param path: the log file
     :return: the state, the counters and the DDL statements
@@ -130,13 +142,17 @@ def read_sink_log(path):
             key = message["key"]
             if key is None:
                 continue
-            fingerprint = (op, json.dumps(message["row"], sort_keys=True))
+            before_key = message["before_key"]
+            fingerprint = (op, before_key, json.dumps(message["row"], sort_keys=True))
             if last.get(key) == fingerprint:
                 duplicates += 1
             last[key] = fingerprint
             if op == "delete":
                 state.pop(key, None)
             elif op in ("insert", "update", "update_after"):
+                if before_key and before_key != key:
+                    # the row changed its identity: the row of the old identity is gone
+                    state.pop(before_key, None)
                 state[key] = message["row"]
     return state, counters, ddl_statements, duplicates
 

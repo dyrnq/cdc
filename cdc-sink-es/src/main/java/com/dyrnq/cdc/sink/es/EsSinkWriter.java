@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
+import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.dyrnq.cdc.spi.sink.SinkWriter;
@@ -40,6 +41,14 @@ public final class EsSinkWriter implements SinkWriter {
     private final Set<String> indices = new HashSet<>();
 
     /**
+     * The last table whose update could not be traced back to the document it replaces.
+     *
+     * <p>The warning about it is written once per table: the condition does not change from one
+     * row to the other.
+     */
+    private String lastUnknownIdentity = "";
+
+    /**
      * Opens the writer.
      *
      * @param context the context of the landing
@@ -59,12 +68,36 @@ public final class EsSinkWriter implements SinkWriter {
                 LOG.info("The DDL of the source is not applied to Elasticsearch: " + record.ddl());
                 continue;
             }
+            if (record.op() == OpType.UPDATE_AFTER && EsDocuments.oldIdOf(record) == null) {
+                // The document the update replaces cannot be identified: the document of the
+                // destination is not replaced, the change is appended. It has to be said,
+                // otherwise the index silently keeps a document that the source does not have
+                // any more.
+                warnUnknownIdentity(record);
+            }
             String index = options.indexOf(record.database(), record.table());
             groups.computeIfAbsent(index, key -> new ArrayList<>()).add(record);
         }
         for (Map.Entry<String, List<SinkRecord>> group : groups.entrySet()) {
             land(group.getKey(), group.getValue());
         }
+    }
+
+    /**
+     * Says that the document an update replaces could not be identified.
+     *
+     * @param record the change
+     */
+    private void warnUnknownIdentity(SinkRecord record) {
+        String detail = record.database() + "." + record.table();
+        if (detail.equals(lastUnknownIdentity)) {
+            return;
+        }
+        lastUnknownIdentity = detail;
+        LOG.warning("The document that the update replaces cannot be identified, so the change is appended and the"
+                + " document of the index is not replaced: " + detail
+                + ". The capture has to publish the image before the change (binlog_row_image=FULL),"
+                + " and the table has to have a primary key.");
     }
 
     /**
