@@ -1,20 +1,26 @@
 package com.dyrnq.cdc.mq.kafka;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
@@ -39,6 +45,13 @@ import com.dyrnq.cdc.spi.mq.MqProducer;
  * <p>Kafka transactions are not used: this implementation has no checkpoint semantics, it
  * relies on "an idempotent producer + commit the offset once the sink has processed the
  * message" instead.
+ *
+ * <p><b>The delivery of every record is checked</b>: the client of Kafka does not report the
+ * failure of a record, it hands out a future, and the future is the only place where the
+ * failure shows up (the broker is unreachable, the authorization fails, the delivery times
+ * out). The flush of the client waits for the records but does not look at their futures, so
+ * the flush of this implementation checks them: a batch that holds a record that was not
+ * delivered fails as a whole, and the offset of the capture does not move past it.
  */
 public class KafkaMqProducer implements MqProducer {
 
@@ -49,9 +62,26 @@ public class KafkaMqProducer implements MqProducer {
      */
     private static final int ENSURE_TOPIC_TIMEOUT_SEC = 30;
 
-    private final KafkaProducer<String, byte[]> producer;
+    /**
+     * How long the check of a delivery waits (seconds).
+     *
+     * <p>The flush of the client has already waited for the records, so the check returns at
+     * once; the timeout is the belt and the braces against a client that does not do what it
+     * says.
+     */
+    private static final int DELIVERY_CHECK_TIMEOUT_SEC = 60;
+
+    private final Producer<String, byte[]> producer;
 
     private final KafkaOptions options;
+
+    /**
+     * The deliveries of the records that were sent but not checked yet.
+     *
+     * <p>They are the futures of {@code send()}: the only place where the failure of a
+     * delivery shows up.
+     */
+    private final List<Future<RecordMetadata>> deliveries = new ArrayList<>();
 
     /**
      * The topics already known to exist, to avoid asking the broker once per message.
@@ -61,8 +91,18 @@ public class KafkaMqProducer implements MqProducer {
     private volatile AdminClient admin;
 
     public KafkaMqProducer(KafkaOptions options) {
+        this(new KafkaProducer<>(buildProps(options)), options);
+    }
+
+    /**
+     * Creates a producer on top of an existing client.
+     *
+     * @param producer the client of Kafka
+     * @param options  the configuration
+     */
+    KafkaMqProducer(Producer<String, byte[]> producer, KafkaOptions options) {
+        this.producer = producer;
         this.options = options;
-        this.producer = new KafkaProducer<>(buildProps(options));
         LOG.info("the Kafka producer is created: brokers=" + options.bootstrapServers()
                 + " clientId=" + options.clientId("cdc-capture")
                 + " acks=" + options.acks()
@@ -112,7 +152,22 @@ public class KafkaMqProducer implements MqProducer {
                 headers.add(e.getKey(), v.getBytes(StandardCharsets.UTF_8));
             }
         }
-        producer.send(record);
+        try {
+            // The future of the delivery is kept: it is the only place where the failure of
+            // the record shows up (the client does not report it anywhere else)
+            Future<RecordMetadata> delivery = producer.send(record);
+            synchronized (deliveries) {
+                deliveries.add(delivery);
+            }
+        } catch (RuntimeException e) {
+            // The batch is abandoned (the caller sends it again): the deliveries of its
+            // records are not checked any more, they would fail for a reason that has nothing
+            // to do with the records of the next attempt
+            synchronized (deliveries) {
+                deliveries.clear();
+            }
+            throw e;
+        }
     }
 
     /**
@@ -127,7 +182,7 @@ public class KafkaMqProducer implements MqProducer {
      * real failure surfaces on {@code send()} and is retried by the publishing thread, so that
      * "failing to create a topic" never means "losing data".
      */
-    private void ensureTopic(String topic) {
+    void ensureTopic(String topic) {
         if (ensuredTopics.contains(topic)) {
             return;
         }
@@ -182,8 +237,43 @@ public class KafkaMqProducer implements MqProducer {
     }
 
     @Override
-    public void flush() {
+    public void flush() throws Exception {
+        // The flush of the client waits for the records, but it does not look at their
+        // futures: it returns normally when a record has failed (the broker is unreachable,
+        // the authorization fails, the delivery times out). The offset of the capture is saved
+        // after this method returns, so a batch that holds a record that was not delivered has
+        // to fail here - otherwise the offset moves past a message that was never delivered.
         producer.flush();
+        List<Future<RecordMetadata>> batch;
+        synchronized (deliveries) {
+            batch = new ArrayList<>(deliveries);
+            deliveries.clear();
+        }
+        checkDeliveries(batch);
+    }
+
+    /**
+     * Checks that every record of the batch has been delivered.
+     *
+     * @param batch the deliveries of the records of the batch
+     * @throws Exception when a record of the batch was not delivered
+     */
+    private void checkDeliveries(List<Future<RecordMetadata>> batch) throws Exception {
+        for (int i = 0; i < batch.size(); i++) {
+            try {
+                batch.get(i).get(DELIVERY_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause() == null ? e : e.getCause();
+                throw new IllegalStateException(
+                        "the record " + (i + 1) + " of " + batch.size() + " was not delivered: " + cause.getMessage(),
+                        cause);
+            } catch (TimeoutException e) {
+                throw new IllegalStateException(
+                        "the record " + (i + 1) + " of " + batch.size() + " was not delivered in "
+                                + DELIVERY_CHECK_TIMEOUT_SEC + "s",
+                        e);
+            }
+        }
     }
 
     @Override
@@ -202,7 +292,7 @@ public class KafkaMqProducer implements MqProducer {
     /**
      * @return the underlying producer, for tests
      */
-    public KafkaProducer<String, byte[]> rawProducer() {
+    public Producer<String, byte[]> rawProducer() {
         return producer;
     }
 

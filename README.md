@@ -1775,6 +1775,12 @@ sink (default 8091):
   the shutdown: when a batch cannot be delivered, the offset stays **behind** it and the batches
   that are still queued are not delivered either — the next leader replays them from the stored
   offset.
+- capture: **the delivery of every record is checked** before the offset is written. The clients do
+  not report the failure of a record where it happens: Kafka hands out a future with the `send()`
+  (the broker is unreachable, the authorization fails, the delivery times out) and the Redis
+  Streams answer with an error object in the list of the pipeline. Both are checked one by one, so
+  a batch that holds a record that was not delivered fails as a whole and is retried — the offset
+  never moves past a message that was not delivered.
 - sink: the consumption offset is committed only after a whole batch has been landed; a failed
   landing is retried in place and **does not commit the offset**, so after a process restart
   that batch of messages is replayed.
