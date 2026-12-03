@@ -13,9 +13,11 @@ import com.github.shyiko.mysql.binlog.event.TableMapEventData;
  * same instance the connector writes into while parsing TABLE_MAP events and the very same
  * one the row deserializers read from.
  *
- * <p>Note: the local MySQL runs with {@code binlog_row_metadata=MINIMAL}, so the TABLE_MAP
- * carries <b>no column names</b>; the column names have to be filled in from the JDBC metadata
- * by {@link TableSchemaCache}.
+ * <p>Note: when the source runs with {@code binlog_row_metadata=MINIMAL} (the default), the
+ * TABLE_MAP carries <b>no column names</b>; they have to be filled in from the JDBC metadata by
+ * {@link TableSchemaCache}. With {@code binlog_row_metadata=FULL} the TABLE_MAP carries the
+ * column names of its own position, and the schema of that position can be rebuilt from them (see
+ * {@link BinlogSchema}).
  */
 public class TableMapRegistry {
 

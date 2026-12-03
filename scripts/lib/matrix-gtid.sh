@@ -54,6 +54,7 @@ start_gtid_server() {
     "$image" \
     --gtid-mode=ON \
     --enforce-gtid-consistency=ON \
+    --binlog-row-metadata=FULL \
     >/dev/null || {
     echo "the MySQL of the GTID mode did not start: the image $image could not be pulled or run" >&2
     return 1

@@ -36,6 +36,8 @@ SINK_JAR="$ROOT/cdc-sink/target/cdc-sink.jar"
 MQ_JAR="$ROOT/cdc-mq-rocketmq/target/cdc-mq-rocketmq.jar"
 CAPTURE_LAUNCHER="$ROOT/cdc-capture/bin/cdc-capture"
 SINK_LAUNCHER="$ROOT/cdc-sink/bin/cdc-sink"
+# shellcheck source=scripts/lib/mysql-source.sh
+. "$ROOT/scripts/lib/mysql-source.sh"
 
 WORK=${WORK:-/tmp/cdc-rocketmq-e2e}
 # the add-on jar of the implementation: it is dropped into the lib/ directory of the applications
@@ -320,6 +322,13 @@ fi
 # 2. the fixture
 # ---------------------------------------------------------------------------
 log "preparing the source database"
+# The source has to send the column names of the position in the binlog: the capture rebuilds the
+# schema of a table from them when the source is ahead of it. Without them the schema guard
+# drops the rows of that window and the data is lost.
+if ! enable_row_metadata; then
+  fail "the source does not send the row metadata" \
+       "the server did not accept binlog_row_metadata=FULL"
+fi
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;
 CREATE TABLE IF NOT EXISTS $DB.$TABLE (

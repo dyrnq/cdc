@@ -6,9 +6,9 @@ import java.util.List;
 /**
  * Column metadata (from the JDBC {@code DatabaseMetaData}).
  *
- * <p>The binlog carries no column names ({@code binlog_row_metadata=MINIMAL}), so the column
- * names, the JDBC types, the unsigned flag and the primary key must all be filled in from
- * the JDBC metadata.
+ * <p>The binlog carries the column names only when the source runs with
+ * {@code binlog_row_metadata=FULL}, and never their declaration: the JDBC types, the length, the
+ * precision and the scale always come from the JDBC metadata.
  */
 public class ColumnMeta {
 
@@ -104,6 +104,38 @@ public class ColumnMeta {
          * SET column; in the binlog it is a bit mask.
          */
         SET
+    }
+
+    /**
+     * Creates an empty column definition.
+     */
+    public ColumnMeta() {}
+
+    /**
+     * Creates a copy of another column definition.
+     *
+     * <p>The copy is used when the schema of a table is rebuilt from the binlog: the types of the
+     * column are the ones of the source, but the name, the order, the signedness, the nullability
+     * and the primary key are the ones of the position of the binlog.
+     *
+     * @param other the column definition to copy
+     */
+    public ColumnMeta(ColumnMeta other) {
+        this.name = other.name;
+        this.ordinal = other.ordinal;
+        this.jdbcType = other.jdbcType;
+        this.typeName = other.typeName;
+        this.unsigned = other.unsigned;
+        this.binary = other.binary;
+        this.enumValues = new ArrayList<>(other.enumValues);
+        this.kind = other.kind;
+        this.pkOrdinal = other.pkOrdinal;
+        this.columnType = other.columnType;
+        this.length = other.length;
+        this.precision = other.precision;
+        this.scale = other.scale;
+        this.fsp = other.fsp;
+        this.nullable = other.nullable;
     }
 
     /**

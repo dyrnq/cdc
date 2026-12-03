@@ -54,6 +54,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 JAR="$ROOT/cdc-capture/target/cdc-capture.jar"
 LAUNCHER="$ROOT/cdc-capture/bin/cdc-capture"
 REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
+# shellcheck source=scripts/lib/mysql-source.sh
+. "$ROOT/scripts/lib/mysql-source.sh"
 # the implementation of the message queue is an add-on jar too: no implementation of the queue is
 # built into the capture
 MQ_JAR="$ROOT/cdc-mq-redis/target/cdc-mq-redis.jar"
@@ -536,6 +538,13 @@ log "installed the message queue $(basename "$MQ_JAR") into $LIB_DIR"
 # 1. prepare the source database and the shared offset table
 # ---------------------------------------------------------------------------
 log "preparing the source database and the shared offset storage (store=$OFFSET_STORE, elector=$ELECTOR)"
+# The source has to send the column names of the position in the binlog: the capture rebuilds the
+# schema of a table from them when the source is ahead of it. Without them the schema guard
+# drops the rows of that window and the data is lost.
+if ! enable_row_metadata; then
+  fail "the source does not send the row metadata" \
+       "the server did not accept binlog_row_metadata=FULL"
+fi
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS demo;
 CREATE TABLE IF NOT EXISTS demo.t_order (

@@ -17,6 +17,9 @@
 #   CELL_DIR                         the directory of the cell (the logs, the checks, the snapshots)
 #   CHECKS                           the file of the checks of the cell
 
+# shellcheck source=scripts/lib/mysql-source.sh
+. "$ROOT/scripts/lib/mysql-source.sh"
+
 # The columns of the table of the test: the key of the row first, then the compared columns.
 # The TSV of the source and of the destination have this shape:
 #   id <TAB> id <TAB> order_no <TAB> amount <TAB> qty <TAB> note
@@ -175,6 +178,11 @@ psql_root() {
 # The database is the one of the cell: the capture of a cell only includes the database of its
 # own cell, so the cells that run at the same time do not see the tables of each other.
 prepare_source() {
+  # The source has to send the column names of the position in the binlog: the capture rebuilds
+  # the schema of a table from them when the source is ahead of it (a DDL ran while the capture
+  # was not reading). Without them the schema guard drops the rows of that window and the data
+  # is lost.
+  enable_row_metadata || echo "the source did not accept binlog_row_metadata=FULL" >&2
   mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;
 DROP TABLE IF EXISTS $DB.$TABLE;

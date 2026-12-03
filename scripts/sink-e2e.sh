@@ -69,6 +69,8 @@ CAPTURE_LAUNCHER="$ROOT/cdc-capture/bin/cdc-capture"
 SINK_LAUNCHER="$ROOT/cdc-sink/bin/cdc-sink"
 REPORT="$ROOT/scripts/sink-e2e-report.py"
 REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
+# shellcheck source=scripts/lib/mysql-source.sh
+. "$ROOT/scripts/lib/mysql-source.sh"
 
 WORK=${WORK:-/tmp/cdc-sink-e2e}
 # The add-on jars: one directory per landing, so that the classpath of a sink holds one landing
@@ -671,6 +673,13 @@ fi
 # 1. the fixture
 # ---------------------------------------------------------------------------
 log "preparing the source database"
+# The source has to send the column names of the position in the binlog: the capture rebuilds the
+# schema of a table from them when the source is ahead of it. Without them the schema guard
+# drops the rows of that window and the data is lost.
+if ! enable_row_metadata; then
+  fail "the source does not send the row metadata" \
+       "the server did not accept binlog_row_metadata=FULL"
+fi
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;
 

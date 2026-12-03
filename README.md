@@ -147,6 +147,11 @@ FLUSH PRIVILEGES;
 > misaligning them). The `schema.mismatch` / `schema.skipped` values in `/status` are exactly
 > this counter.
 
+> **The source should send the column names of the position**: with `binlog_row_metadata=FULL` the
+> TABLE_MAP event of the binlog carries them, and the capture can rebuild the schema of a position
+> that lies before a DDL (see [Table schema guard](#table-schema-guard)). The types always come
+> from the JDBC, so the SELECT privilege is needed either way.
+
 ### 2. Start capture
 
 ```bash
@@ -1766,6 +1771,30 @@ safeguards:
    reload the schema; if it still disagrees after the reload → **drop this batch of rows** and
    count it into `schema.mismatch` (misaligned data is never emitted).
 
+A dropped window means **lost rows**: the offset moves past them.
+
+#### The schema of a position that lies before a DDL
+
+The JDBC metadata only knows the schema of a table *now*. A capture that resumes at a position that
+lies **before** a DDL (a DDL ran while the capture was not reading) reads the events of the old
+shape, while the source already has the new one: the two do not fit, and the schema guard would
+drop the rows of that window.
+
+The binlog knows the columns of its own position: with `binlog_row_metadata=FULL` the TABLE_MAP
+event carries the names, the signedness, the nullability and the primary key of that position.
+The capture rebuilds the schema of the position from them — the **types** still come from the JDBC
+(the binlog carries the type of a column, but not its declaration) — so the rows of that window
+are decoded and published instead of being dropped.
+
+**The source has to send the metadata**: `binlog_row_metadata=FULL` (the default of MySQL is
+`MINIMAL`). Without it the schema of a past position cannot be rebuilt, and the rows between a DDL
+and the resume are dropped. The rebuild is used only when every column of the position is known to
+the JDBC (a column that was dropped after the position has no type any more) — otherwise the
+schema guard decides, as before.
+
+> The setting is a global variable of MySQL and it applies to the sessions that are connected as
+> well: `SET GLOBAL binlog_row_metadata='FULL'` is enough, and it needs no restart.
+
 ### The logs
 
 Both applications log with `java.util.logging` (the default level is `INFO`). The lines an
@@ -1814,7 +1843,10 @@ reach the operator.
    [Offset resumption](#offset-resumption)).
 3. With **`binlog_row_image=MINIMAL`**, the row of an UPDATE only contains "the changed columns +
    the primary key columns", not the whole row (the Debezium connector behaves the same way).
-   `FULL` is recommended for the target database.
+   `FULL` is recommended for the target database. With **`binlog_row_metadata=MINIMAL`** (the
+   default) the binlog carries no column names at all: the capture cannot rebuild the schema of a
+   position that lies before a DDL, so the rows of that window are dropped (see
+   [Table schema guard](#table-schema-guard)). `FULL` is recommended for the source.
 4. **`caching_sha2_password` + no TLS**: the connector does its authentication through its own
    path, so the JDBC `allowPublicKeyRetrieval` has no effect on it. If the target database uses
    `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.

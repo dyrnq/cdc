@@ -22,10 +22,11 @@ import com.dyrnq.cdc.model.ColumnSchema;
  * Table schema cache - fills in the column names / types / primary keys that the binlog
  * does not carry, using the JDBC metadata.
  *
- * <p>The local MySQL runs with {@code binlog_row_metadata=MINIMAL}, so the TABLE_MAP event of
- * the binlog only carries the binlog type and the metadata of each column, but no column names.
- * The column names, the JDBC types, the unsigned flag and the primary key columns therefore
- * have to come from {@code DatabaseMetaData}.
+ * <p>The TABLE_MAP event of the binlog carries the binlog type and the metadata of each column,
+ * and the column names only when the source runs with {@code binlog_row_metadata=FULL}. The
+ * column names, the JDBC types, the unsigned flag and the primary key columns therefore have to
+ * come from {@code DatabaseMetaData} (the names of a position are taken from the binlog itself
+ * when it carries them, see {@link BinlogSchema}).
  *
  * <p>After a DDL, {@link #invalidate(String, String)} must be called to invalidate the cache,
  * otherwise a newly added column is silently misaligned (see the schema guard of

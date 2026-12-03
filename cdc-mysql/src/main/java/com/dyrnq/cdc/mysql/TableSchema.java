@@ -94,6 +94,24 @@ public class TableSchema {
     }
 
     /**
+     * Gets the column definition by column name.
+     *
+     * @param name the column name
+     * @return the column definition, {@code null} when the table has no such column
+     */
+    public ColumnMeta column(String name) {
+        if (name == null) {
+            return null;
+        }
+        for (ColumnMeta column : columns) {
+            if (name.equals(column.getName())) {
+                return column;
+            }
+        }
+        return null;
+    }
+
+    /**
      * @return the qualified table name, of the form {@code db.table}
      */
     public String qualifiedName() {

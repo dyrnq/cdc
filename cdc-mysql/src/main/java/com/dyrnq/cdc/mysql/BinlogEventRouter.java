@@ -35,8 +35,9 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *     <li>recognize a DDL, produce an {@code op=4} record and invalidate the schema cache of the
  *         corresponding table;</li>
  *     <li><b>schema guard</b>: when the column count of the TABLE_MAP does not match the table
- *         schema in the cache, invalidate and reload it; if it still does not match after the
- *         reload, drop the event and count it,
+ *         schema in the cache, rebuild the schema from the binlog (the binlog carries the columns
+ *         of its own position); if that is not possible, invalidate and reload the schema; if it
+ *         still does not match after the reload, drop the event and count it,
  *         <b>never emit misaligned data</b>.</li>
  * </ul>
  */
@@ -399,6 +400,16 @@ public class BinlogEventRouter {
             schema = schemaCache.get(db, table);
             if (schema != null && schema.size() == binlogColumns) {
                 return schema;
+            }
+            // The schema of the source and the binlog do not match. The source is ahead of the
+            // binlog: the capture reads the events of a position before a DDL (it resumed
+            // there), while the JDBC only knows the schema of the table now. The binlog knows
+            // the columns of that position, so the schema is rebuilt from them - otherwise the
+            // rows of that window would be dropped and the data would be lost (the offset moves
+            // past them).
+            TableSchema rebuilt = BinlogSchema.from(schema, tableMap);
+            if (rebuilt != null) {
+                return rebuilt;
             }
             // The schema is inconsistent (most of the time a DDL just ran):
             // invalidate it and reload it synchronously once
