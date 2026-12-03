@@ -17,11 +17,12 @@ import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata;
  * reading - the rows of that window would be decoded against the wrong column set and the schema
  * guard would drop them (the data is lost, the offset moves past them).
  *
- * <p>The <b>types</b> (the size, the precision, the scale, the values of an enum) are still taken
- * from the JDBC: the binlog carries the type of a column but not its declaration. Every column of
- * the binlog therefore has to exist in the schema of the JDBC - if one of them does not, the
- * schema cannot be rebuilt (the column was dropped after the position and its type is unknown)
- * and the caller falls back to the schema guard.
+ * <p>The <b>types</b> (the size, the precision, the scale, the values of an enum) are taken from
+ * the JDBC when the source still knows the column: the binlog carries the type of a column but
+ * not its declaration. A column that the source dropped after the position is not in the schema
+ * of the JDBC any more - its type is then taken from the binlog (see {@link BinlogColumnTypes}),
+ * which is enough to decode it. Without the column names of the position there is nothing to
+ * rebuild and the caller falls back to the schema guard.
  */
 public final class BinlogSchema {
 
@@ -34,8 +35,7 @@ public final class BinlogSchema {
      *                 table cannot be read (no privilege, the table does not exist)
      * @param tableMap the TABLE_MAP event of the position
      * @return the schema of the table at the position of the event, or {@code null} when the
-     *         schema cannot be rebuilt (the server does not send the column names, or a column of
-     *         the binlog is not in the schema of the JDBC)
+     *         schema cannot be rebuilt (the server does not send the column names)
      */
     public static TableSchema from(TableSchema jdbc, TableMapEventData tableMap) {
         if (notRebuildable(jdbc, tableMap) != null) {
@@ -44,11 +44,14 @@ public final class BinlogSchema {
         TableMapEventMetadata metadata = tableMap.getEventMetadata();
         List<String> names = metadata.getColumnNames();
 
-        // Every column of the binlog has to be known to the JDBC, otherwise the type of one of
-        // them would be unknown and the values could not be decoded correctly.
+        // The type of a column is the declaration of the source, so the one of the JDBC is used
+        // when the source still knows the column. A column that the source dropped after the
+        // position is not in the JDBC any more: its type is then the one of the binlog, which is
+        // enough to decode the values of that column.
         List<ColumnMeta> columns = new ArrayList<>(names.size());
-        for (String name : names) {
-            columns.add(new ColumnMeta(jdbc.column(name)));
+        for (int i = 0; i < names.size(); i++) {
+            ColumnMeta known = jdbc.column(names.get(i));
+            columns.add(known != null ? new ColumnMeta(known) : BinlogColumnTypes.from(tableMap, i, metadata));
         }
 
         BitSet signedness = metadata.getSignedness();
@@ -85,11 +88,9 @@ public final class BinlogSchema {
     /**
      * Tells why the schema of a position cannot be rebuilt from the binlog.
      *
-     * <p>The reason is what the operator needs: the two causes have a very different remedy. When
-     * the server does not send the column names, the source has to run with
-     * {@code binlog_row_metadata=FULL}; when a column of the position is not in the schema of the
-     * source any more, the column was dropped after the position and its type is unknown, so no
-     * remedy can rebuild that window.
+     * <p>The reason is what the operator needs: the source has to run with
+     * {@code binlog_row_metadata=FULL}, otherwise the binlog does not carry the columns of its own
+     * positions and nothing can be rebuilt.
      *
      * @param jdbc     the schema of the table as the JDBC knows it now; {@code null} when the
      *                 table cannot be read (no privilege, the table does not exist)
@@ -114,13 +115,55 @@ public final class BinlogSchema {
             return "the source does not send the column names of the position"
                     + " (binlog_row_metadata=FULL is needed to rebuild the schema of a position)";
         }
-        for (String name : names) {
-            if (jdbc.column(name) == null) {
-                return "the column '" + name + "' of the position is not in the schema of the source any more"
-                        + " (it was dropped after the position, so its type is unknown)";
+        return null;
+    }
+
+    /**
+     * Tells whether the schema of the source is the schema of the position.
+     *
+     * <p>It is when the columns are the same: the same number of them and the same names, in the
+     * same order. The count alone is not enough: a source that dropped a column and added another
+     * one has the same number of columns, and the rows would be decoded against the wrong columns
+     * (the values of a column would land in another one).
+     *
+     * <p>When the source does not send the column names of the position, the count is all there is
+     * to compare.
+     *
+     * @param jdbc     the schema of the table as the JDBC knows it now; {@code null} when the
+     *                 table cannot be read (no privilege, the table does not exist)
+     * @param tableMap the TABLE_MAP event of the position
+     * @return whether the schema of the source is the schema of the position
+     */
+    public static boolean matches(TableSchema jdbc, TableMapEventData tableMap) {
+        if (jdbc == null || tableMap == null) {
+            return false;
+        }
+        byte[] types = tableMap.getColumnTypes();
+        if (types == null || jdbc.size() != types.length) {
+            return false;
+        }
+        TableMapEventMetadata metadata = tableMap.getEventMetadata();
+        if (metadata == null) {
+            return true;
+        }
+        List<String> names = metadata.getColumnNames();
+        if (names == null || names.isEmpty()) {
+            return true;
+        }
+        for (int i = 0; i < names.size(); i++) {
+            ColumnMeta column = jdbc.column(i);
+            if (column == null) {
+                return false;
+            }
+            String name = names.get(i);
+            String other = column.getName();
+            // the name of a column of MySQL does not have a case, but the two of them have the
+            // same one in practice: the comparison that ignores the case is the rare one
+            if (!name.equals(other) && !name.equalsIgnoreCase(other)) {
+                return false;
             }
         }
-        return null;
+        return true;
     }
 
     /**

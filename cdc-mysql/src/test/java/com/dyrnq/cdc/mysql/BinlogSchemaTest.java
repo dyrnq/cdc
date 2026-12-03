@@ -19,9 +19,9 @@ import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata;
  *
  * <p>The situation: the capture resumes at a position that lies before a DDL. The JDBC metadata
  * only knows the schema of the table <i>now</i> (the DDL has been applied to the source), so the
- * column count of the schema and the one of the TABLE_MAP do not match - and the schema guard
- * would drop the rows of that window, which means that the data is lost (the offset moves past
- * them). The binlog knows the columns of its own position, so the schema is rebuilt from them.
+ * columns of the schema and the ones of the TABLE_MAP do not match - and the schema guard would
+ * drop the rows of that window, which means that the data is lost (the offset moves past them).
+ * The binlog knows the columns of its own position, so the schema is rebuilt from them.
  */
 class BinlogSchemaTest {
 
@@ -40,6 +40,23 @@ class BinlogSchemaTest {
         columns.add(column("qty", 4, "INT", false, true, 0));
         columns.add(column("note", 5, "TEXT", false, true, 0));
         columns.add(column("scratch", 6, "VARCHAR(32)", false, true, 0));
+        columns.get(1).setLength(64);
+        columns.get(2).setPrecision(18);
+        columns.get(2).setScale(4);
+        return new TableSchema(DB, TABLE, columns, List.of("id"));
+    }
+
+    /**
+     * The schema of the table as the JDBC knows it: it is the schema of the position, nothing
+     * changed on the source.
+     */
+    private static TableSchema positionSchema() {
+        List<ColumnMeta> columns = new ArrayList<>();
+        columns.add(column("id", 1, "BIGINT UNSIGNED", true, false, 1));
+        columns.add(column("order_no", 2, "VARCHAR(64)", false, false, 0));
+        columns.add(column("amount", 3, "DECIMAL(18,4)", false, false, 0));
+        columns.add(column("qty", 4, "INT", false, true, 0));
+        columns.add(column("note", 5, "TEXT", false, true, 0));
         columns.get(1).setLength(64);
         columns.get(2).setPrecision(18);
         columns.get(2).setScale(4);
@@ -66,7 +83,7 @@ class BinlogSchemaTest {
         TableMapEventData data = new TableMapEventData();
         data.setDatabase(DB);
         data.setTable(TABLE);
-        data.setColumnTypes(new byte[] {8, 15, -10, 3, -4});
+        data.setColumnTypes(new byte[] {8, 15, -10, 3, -2});
         data.setColumnMetadata(new int[] {0, 256, 1042, 0, 0});
         BitSet nullability = new BitSet();
         nullability.set(3);
@@ -117,13 +134,38 @@ class BinlogSchemaTest {
     }
 
     @Test
-    @DisplayName("a column of the binlog that the source does not know cannot be rebuilt")
+    @DisplayName("a column of the binlog that the source does not know is rebuilt from the binlog")
     void unknownColumn() {
-        // the source dropped a column after the position: its type is unknown, so the schema of
-        // the position cannot be built and the schema guard has to decide
+        // the source dropped a column after the position: the type of the column is not in the
+        // schema of the source any more, but the binlog carries the type of every column of its
+        // own position, so the column can be decoded
         TableMapEventData data = tableMap();
         data.getEventMetadata().setColumnNames(List.of("id", "order_no", "amount", "qty", "gone"));
-        assertNull(BinlogSchema.from(jdbcSchema(), data));
+
+        TableSchema rebuilt = BinlogSchema.from(jdbcSchema(), data);
+
+        assertNotNull(rebuilt, "the schema of the position can be rebuilt");
+        assertEquals(5, rebuilt.size());
+        ColumnMeta gone = rebuilt.column("gone");
+        assertNotNull(gone, "the column of the position is there");
+        assertEquals("CHAR", gone.getTypeName(), "the type comes from the binlog");
+        assertEquals(0, gone.getLength(), "the size of a string is the metadata of the binlog");
+        assertTrue(gone.isNullable(), "the nullability comes from the binlog");
+        assertFalse(gone.isUnsigned(), "the signedness comes from the binlog");
+    }
+
+    @Test
+    @DisplayName("the columns the source knows keep the types of the source")
+    void theKnownColumnsKeepTheirTypes() {
+        TableMapEventData data = tableMap();
+        data.getEventMetadata().setColumnNames(List.of("id", "order_no", "amount", "qty", "gone"));
+
+        TableSchema rebuilt = BinlogSchema.from(jdbcSchema(), data);
+
+        assertEquals("VARCHAR(64)", rebuilt.column("order_no").getTypeName(), "the type comes from the source");
+        assertEquals(64, rebuilt.column("order_no").getLength());
+        assertEquals(18, rebuilt.column("amount").getPrecision(), "the precision comes from the source");
+        assertEquals(4, rebuilt.column("amount").getScale());
     }
 
     @Test
@@ -146,20 +188,68 @@ class BinlogSchemaTest {
     }
 
     @Test
-    @DisplayName("the reason of a drop names the column that the source does not have any more")
+    @DisplayName("there is no reason when the column of the position is gone")
     void tellsTheColumnThatIsGone() {
+        // the column was dropped after the position: the binlog knows its type, so the schema of
+        // the position can be rebuilt and there is no reason to drop the rows of that window
         TableMapEventData data = tableMap();
         data.getEventMetadata().setColumnNames(List.of("id", "order_no", "amount", "qty", "gone"));
 
-        String reason = BinlogSchema.notRebuildable(jdbcSchema(), data);
-
-        assertNotNull(reason, "the schema cannot be rebuilt, so there is a reason");
-        assertTrue(reason.contains("gone"), "the reason has to name the column: " + reason);
+        assertNull(BinlogSchema.notRebuildable(jdbcSchema(), data), "the schema of the position can be rebuilt");
     }
 
     @Test
     @DisplayName("there is no reason when the schema of the position can be rebuilt")
     void hasNoReasonWhenTheSchemaCanBeRebuilt() {
         assertNull(BinlogSchema.notRebuildable(jdbcSchema(), tableMap()), "the schema of the position can be rebuilt");
+    }
+
+    @Test
+    @DisplayName("the schema of the source is the schema of the position when the columns are the same")
+    void matchesThePosition() {
+        assertTrue(BinlogSchema.matches(positionSchema(), tableMap()), "the source did not change");
+    }
+
+    @Test
+    @DisplayName("the schema of the source is not the schema of the position when a column was added")
+    void doesNotMatchWhenAColumnWasAdded() {
+        // the position has five columns, the source has six (the DDL added one)
+        assertFalse(BinlogSchema.matches(jdbcSchema(), tableMap()));
+    }
+
+    @Test
+    @DisplayName("the schema of the source is not the schema of the position when a column was dropped")
+    void doesNotMatchWhenAColumnWasDropped() {
+        // the position has five columns, the source has four (the DDL dropped one)
+        List<ColumnMeta> columns = new ArrayList<>();
+        columns.add(column("id", 1, "BIGINT UNSIGNED", true, false, 1));
+        columns.add(column("order_no", 2, "VARCHAR(64)", false, false, 0));
+        columns.add(column("amount", 3, "DECIMAL(18,4)", false, false, 0));
+        columns.add(column("qty", 4, "INT", false, true, 0));
+        TableSchema dropped = new TableSchema(DB, TABLE, columns, List.of("id"));
+
+        assertFalse(BinlogSchema.matches(dropped, tableMap()));
+    }
+
+    @Test
+    @DisplayName("the schema of the source is not the schema of the position when a column was renamed")
+    void doesNotMatchWhenAColumnWasRenamed() {
+        // the same number of columns, but not the same columns: the rows would be decoded against
+        // the wrong columns
+        TableMapEventData data = tableMap();
+        data.getEventMetadata().setColumnNames(List.of("id", "order_no", "amount", "qty", "remark"));
+
+        assertFalse(BinlogSchema.matches(positionSchema(), data));
+    }
+
+    @Test
+    @DisplayName("without the column names only the number of the columns is compared")
+    void matchesWithoutTheMetadata() {
+        TableMapEventData data = tableMap();
+        data.setEventMetadata(null);
+
+        assertTrue(BinlogSchema.matches(positionSchema(), data), "the count is the same");
+        assertFalse(BinlogSchema.matches(jdbcSchema(), data), "the count is not the same");
+        assertFalse(BinlogSchema.matches(null, data), "there is no schema of the source");
     }
 }

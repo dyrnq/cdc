@@ -143,14 +143,16 @@ FLUSH PRIVILEGES;
 > **Granting only the REPLICATION privileges is not enough**: the column names are not in the
 > binlog, so they have to come from JDBC `DatabaseMetaData`. Without the SELECT privilege
 > `getColumns()` returns empty, and the schema guard then decides
-> "binlog column count ≠ jdbc column count" and **drops** these rows (dropping is preferable to
-> misaligning them). The `schema.mismatch` / `schema.skipped` values in `/status` are exactly
-> this counter.
+> "the columns of the binlog ≠ the columns of the source" and **drops** these rows (dropping is
+> preferable to misaligning them). The `schema.mismatch` / `schema.skipped` values in `/status`
+> are exactly this counter.
 
 > **The source should send the column names of the position**: with `binlog_row_metadata=FULL` the
 > TABLE_MAP event of the binlog carries them, and the capture can rebuild the schema of a position
-> that lies before a DDL (see [Table schema guard](#table-schema-guard)). The types always come
-> from the JDBC, so the SELECT privilege is needed either way.
+> that lies before a DDL (see [Table schema guard](#table-schema-guard)). The types of the columns
+> the source still knows come from the JDBC, so the SELECT privilege is needed either way; a
+> column that the source dropped after the position has no type in the JDBC any more, and the
+> binlog carries its own.
 
 ### 2. Start capture
 
@@ -1940,11 +1942,17 @@ safeguards:
 
 1. **DDL detection**: as soon as a DDL is recognised, one record with `op=4` is emitted (the raw
    DDL goes into the `cdc.ddl` header) and the schema cache of that table is invalidated;
-2. **Column count guard**: the column count of the TABLE_MAP event disagrees with the cache →
-   reload the schema; if it still disagrees after the reload → **drop this batch of rows** and
-   count it into `schema.mismatch` (misaligned data is never emitted).
+2. **Column guard**: the columns of the TABLE_MAP event do not agree with the ones of the cache —
+   the **names** when the source sends them, the **count** otherwise → reload the schema; if it
+   still disagrees after the reload → **drop this batch of rows** and count it into
+   `schema.mismatch` (misaligned data is never emitted).
 
 A dropped window means **lost rows**: the offset moves past them.
+
+The count alone is not enough: a source that dropped a column and added another one has the same
+number of columns as before, and the rows would be decoded against the wrong columns (the values
+of a column would land in another one). That is why the names are compared as well, when the
+source sends them.
 
 #### The schema of a position that lies before a DDL
 
@@ -1955,15 +1963,21 @@ drop the rows of that window.
 
 The binlog knows the columns of its own position: with `binlog_row_metadata=FULL` the TABLE_MAP
 event carries the names, the signedness, the nullability and the primary key of that position.
-The capture rebuilds the schema of the position from them — the **types** still come from the JDBC
-(the binlog carries the type of a column, but not its declaration) — so the rows of that window
-are decoded and published instead of being dropped.
+The capture rebuilds the schema of the position from them, so the rows of that window are decoded
+and published instead of being dropped. The **types** of the columns the source still knows come
+from the JDBC (the binlog carries the type of a column, but not its declaration); a column that
+the source **dropped** after the position has no type in the JDBC any more, and the binlog carries
+its own (the type, the size, the precision and the scale, the fractional seconds, the candidate
+values of an enum and the charset). The rebuild therefore covers both directions:
+
+- the source is **ahead** of the position (a column was added after it): the types come from the
+  JDBC, the names and the order from the binlog;
+- the source is **behind** the position (a column was dropped after it): the type of the column
+  that is gone comes from the binlog.
 
 **The source has to send the metadata**: `binlog_row_metadata=FULL` (the default of MySQL is
 `MINIMAL`). Without it the schema of a past position cannot be rebuilt, and the rows between a DDL
-and the resume are dropped. The rebuild is used only when every column of the position is known to
-the JDBC (a column that was dropped after the position has no type any more) — otherwise the
-schema guard decides, as before.
+and the resume are dropped.
 
 > The setting is a global variable of MySQL and it applies to the sessions that are connected as
 > well: `SET GLOBAL binlog_row_metadata='FULL'` is enough, and it needs no restart. It does not
@@ -1996,7 +2010,8 @@ operator needs:
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
-| `the table schema does not match the binlog, the event was dropped: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or a column of the position is not in the schema of the source any more). The row is lost — the offset moves past it — and the counter `schema.skipped` of `/status` counts it |
+| `the table schema does not match the binlog, the event was dropped: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or the schema of the table cannot be read). The row is lost — the offset moves past it — and the counter `schema.skipped` of `/status` counts it |
+| `the schema of the position is rebuilt: … columnCount=…` | the capture resumed at a position that lies before a DDL and rebuilt the schema of that position out of the binlog: the rows of that window are published instead of being dropped |
 | `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
 | `[SINK] topic=… op=… db=… table=… key=… ts=… row={…}`                        | the changes themselves (the `log` landing)                                                                              |
 

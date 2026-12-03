@@ -80,6 +80,23 @@ class BinlogEventRouterSchemaTest {
         return new TableSchema(DB, TABLE, columns, List.of("id"));
     }
 
+    /**
+     * The schema of the table as the JDBC knows it: the DDL has dropped the column
+     * {@code scratch}, so the source is behind the position of the binlog.
+     */
+    private static TableSchema sourceSchemaWithoutScratch() {
+        List<ColumnMeta> columns = new ArrayList<>();
+        columns.add(column("id", 1, "BIGINT UNSIGNED", true, false, 1));
+        columns.add(column("order_no", 2, "VARCHAR(64)", false, false, 0));
+        columns.add(column("amount", 3, "DECIMAL(18,4)", false, false, 0));
+        columns.add(column("qty", 4, "INT", false, true, 0));
+        columns.add(column("note", 5, "VARCHAR(64)", false, true, 0));
+        columns.get(1).setLength(64);
+        columns.get(2).setPrecision(18);
+        columns.get(2).setScale(4);
+        return new TableSchema(DB, TABLE, columns, List.of("id"));
+    }
+
     private static ColumnMeta column(
             String name, int ordinal, String typeName, boolean unsigned, boolean nullable, int pk) {
         ColumnMeta column = new ColumnMeta();
@@ -98,6 +115,30 @@ class BinlogEventRouterSchemaTest {
      * the source runs with {@code binlog_row_metadata=FULL}.
      */
     private static TableMapEventData tableMap(boolean withTheMetadata) {
+        return tableMap(withTheMetadata, false);
+    }
+
+    /**
+     * The TABLE_MAP of a position.
+     *
+     * @param withTheMetadata whether the server sends the column names of the position
+     * @param withScratch     whether the position has the column {@code scratch}
+     * @return the TABLE_MAP event
+     */
+    private static TableMapEventData tableMap(boolean withTheMetadata, boolean withScratch) {
+        return tableMap(withTheMetadata, withScratch, false);
+    }
+
+    /**
+     * The TABLE_MAP of a position.
+     *
+     * @param withTheMetadata whether the server sends the column names of the position
+     * @param withScratch     whether the position has the column {@code scratch}
+     * @param renamed         whether the last column of the position was renamed (the number of
+     *                        the columns is the same, the names are not)
+     * @return the TABLE_MAP event
+     */
+    private static TableMapEventData tableMap(boolean withTheMetadata, boolean withScratch, boolean renamed) {
         TableMapEventData data = new TableMapEventData();
         data.setDatabase(DB);
         data.setTable(TABLE);
@@ -108,11 +149,25 @@ class BinlogEventRouterSchemaTest {
         nullability.set(3);
         nullability.set(4);
         data.setColumnNullability(nullability);
+        if (withScratch) {
+            // the position has the column scratch: the source dropped it after the position
+            data.setColumnTypes(new byte[] {8, 15, -10, 3, 15, 15});
+            data.setColumnMetadata(new int[] {0, 256, 1042, 0, 0, 128});
+            nullability.set(5);
+        }
         if (!withTheMetadata) {
             return data;
         }
         TableMapEventMetadata metadata = new TableMapEventMetadata();
-        metadata.setColumnNames(List.of("id", "order_no", "amount", "qty", "note"));
+        List<String> names;
+        if (withScratch) {
+            names = List.of("id", "order_no", "amount", "qty", "note", "scratch");
+        } else if (renamed) {
+            names = List.of("id", "order_no", "amount", "qty", "remark");
+        } else {
+            names = List.of("id", "order_no", "amount", "qty", "note");
+        }
+        metadata.setColumnNames(names);
         // a set bit means that the column is unsigned
         BitSet signedness = new BitSet();
         signedness.set(0);
@@ -123,10 +178,16 @@ class BinlogEventRouterSchemaTest {
     }
 
     private static Event writeRows() {
+        return writeRows(false);
+    }
+
+    private static Event writeRows(boolean withScratch) {
         WriteRowsEventData data = new WriteRowsEventData();
         data.setTableId(TABLE_ID);
-        data.setRows(java.util.Collections.singletonList(
-                new Serializable[] {1L, "A001", new BigDecimal("12.3456"), 3, "n1"}));
+        Serializable[] row = withScratch
+                ? new Serializable[] {1L, "A001", new BigDecimal("12.3456"), 3, "n1", "s1"}
+                : new Serializable[] {1L, "A001", new BigDecimal("12.3456"), 3, "n1"};
+        data.setRows(java.util.Collections.singletonList(row));
         return event(EventType.EXT_WRITE_ROWS, data);
     }
 
@@ -166,13 +227,38 @@ class BinlogEventRouterSchemaTest {
      * @return the router and the records
      */
     private static Run route(boolean withTheMetadata) {
+        return route(withTheMetadata, false);
+    }
+
+    /**
+     * Routes the row of the position and collects the records.
+     *
+     * @param withTheMetadata whether the server sends the column names of the position
+     * @param withScratch     whether the position has the column {@code scratch} (the source
+     *                        dropped it after the position)
+     * @return the router and the records
+     */
+    private static Run route(boolean withTheMetadata, boolean withScratch) {
+        return route(withTheMetadata, withScratch, false);
+    }
+
+    /**
+     * Routes the row of the position and collects the records.
+     *
+     * @param withTheMetadata whether the server sends the column names of the position
+     * @param withScratch     whether the position has the column {@code scratch} (the source
+     *                        dropped it after the position)
+     * @param renamed         whether the last column of the position was renamed
+     * @return the router and the records
+     */
+    private static Run route(boolean withTheMetadata, boolean withScratch, boolean renamed) {
         TableMapRegistry tableMaps = new TableMapRegistry();
-        tableMaps.raw().put(TABLE_ID, tableMap(withTheMetadata));
-        BinlogEventRouter router =
-                new BinlogEventRouter(new MySqlSourceConfig(), tableMaps, new AheadCache(sourceSchema()));
+        tableMaps.raw().put(TABLE_ID, tableMap(withTheMetadata, withScratch, renamed));
+        TableSchema schema = withScratch ? sourceSchemaWithoutScratch() : sourceSchema();
+        BinlogEventRouter router = new BinlogEventRouter(new MySqlSourceConfig(), tableMaps, new AheadCache(schema));
 
         List<CdcRecord> records = new ArrayList<>();
-        records.addAll(router.route(writeRows()));
+        records.addAll(router.route(writeRows(withScratch)));
         // the transaction is committed by the XID event: the records of a transaction are published
         // as a whole
         records.addAll(router.route(xid()));
@@ -207,5 +293,52 @@ class BinlogEventRouterSchemaTest {
         assertTrue(run.records.isEmpty(), "the row cannot be decoded without the schema of the position");
         assertEquals(1, run.router.schemaMismatch(), "the mismatch has to be counted");
         assertEquals(1, run.router.skippedRows(), "the skipped row has to be counted");
+    }
+
+    @Test
+    @DisplayName("the rows of a position whose column was dropped after it are published, not dropped")
+    void rebuildsTheSchemaOfAPositionThatHasADroppedColumn() {
+        // the source dropped the column scratch after the position: the schema of the source does
+        // not know it any more, but the binlog carries the type of every column of its position
+        Run run = route(true, true);
+
+        assertEquals(1, run.records.size(), "the row must not be dropped");
+        CdcRecord record = run.records.get(0);
+        assertEquals(OpType.INSERT, record.getOp());
+        assertEquals(6, record.getRow().size(), "the row carries the columns of the position");
+        assertEquals("s1", record.getRow().get("scratch"), "the column of the position is there");
+        assertEquals("A001", record.getRow().get("order_no"), "the columns are not shifted");
+        assertEquals(new BigDecimal("12.3456"), record.getRow().get("amount"));
+        assertEquals("1", record.getKey(), "the primary key comes from the binlog");
+        assertEquals(0, run.router.schemaMismatch(), "the schema guard must not drop the row");
+        assertEquals(0, run.router.skippedRows(), "no row may be skipped");
+    }
+
+    @Test
+    @DisplayName("the rows of a position whose column was dropped after it are dropped without the metadata")
+    void dropsTheRowOfADroppedColumnWithoutTheMetadata() {
+        Run run = route(false, true);
+
+        assertTrue(run.records.isEmpty(), "the row cannot be decoded without the schema of the position");
+        assertEquals(1, run.router.schemaMismatch(), "the mismatch has to be counted");
+        assertEquals(1, run.router.skippedRows(), "the skipped row has to be counted");
+    }
+
+    @Test
+    @DisplayName("the rows of a position whose column was renamed are decoded against the columns of the position")
+    void rebuildsTheSchemaOfAPositionWhoseColumnWasRenamed() {
+        // the source renamed a column: the number of the columns is the same, so the count alone
+        // does not tell the two apart - the values would land in the wrong columns
+        Run run = route(true, false, true);
+
+        assertEquals(1, run.records.size(), "the row must not be dropped");
+        CdcRecord record = run.records.get(0);
+        assertEquals(5, record.getRow().size(), "the row carries the columns of the position");
+        assertTrue(record.getRow().containsKey("remark"), "the column of the position is there");
+        assertFalse(record.getRow().containsKey("note"), "the column of the source is not");
+        assertEquals("n1", record.getRow().get("remark"), "the value is not shifted");
+        assertEquals("A001", record.getRow().get("order_no"), "the columns are not shifted");
+        assertEquals(0, run.router.schemaMismatch(), "the schema guard must not drop the row");
+        assertEquals(0, run.router.skippedRows(), "no row may be skipped");
     }
 }

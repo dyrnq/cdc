@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -34,7 +35,7 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *         records of a transaction as a whole;</li>
  *     <li>recognize a DDL, produce an {@code op=4} record and invalidate the schema cache of the
  *         corresponding table;</li>
- *     <li><b>schema guard</b>: when the column count of the TABLE_MAP does not match the table
+ *     <li><b>schema guard</b>: when the columns of the TABLE_MAP are not the columns of the table
  *         schema in the cache, rebuild the schema from the binlog (the binlog carries the columns
  *         of its own position); if that is not possible, invalidate and reload the schema; if it
  *         still does not match after the reload, drop the event and count it,
@@ -62,6 +63,16 @@ public class BinlogEventRouter {
     private final AtomicLong skippedRows = new AtomicLong();
 
     private final AtomicLong recordCount = new AtomicLong();
+
+    /**
+     * The schema of the position, per table.
+     *
+     * <p>It is built when the schema of the source does not match the binlog, and it is the same
+     * for every row of that position: it is kept here so that the rows of a table whose schema
+     * does not match (a table with an invisible column, for instance) do not build it again and
+     * again.
+     */
+    private final Map<String, PositionSchema> positionSchemas = new ConcurrentHashMap<>();
 
     private volatile String binlogFile;
 
@@ -405,17 +416,27 @@ public class BinlogEventRouter {
         String reason = null;
         try {
             schema = schemaCache.get(db, table);
-            if (schema != null && schema.size() == binlogColumns) {
+            if (BinlogSchema.matches(schema, tableMap)) {
                 return schema;
             }
-            // The schema of the source and the binlog do not match. The source is ahead of the
-            // binlog: the capture reads the events of a position before a DDL (it resumed
-            // there), while the JDBC only knows the schema of the table now. The binlog knows
-            // the columns of that position, so the schema is rebuilt from them - otherwise the
-            // rows of that window would be dropped and the data would be lost (the offset moves
-            // past them).
+            // The schema of the source and the binlog do not match. The capture reads the events
+            // of a position before a DDL (it resumed there), while the JDBC only knows the
+            // schema of the table now: the source is ahead of the position (a column was added
+            // after it) or behind it (a column was dropped after it). The binlog knows the
+            // columns of that position, so the schema is rebuilt from them - otherwise the rows
+            // of that window would be dropped and the data would be lost (the offset moves past
+            // them).
+            String key = db + "." + table;
+            PositionSchema known = positionSchemas.get(key);
+            if (known != null && known.tableMap == tableMap && known.source == schema) {
+                // the schema of that position is already built
+                return known.schema;
+            }
             TableSchema rebuilt = BinlogSchema.from(schema, tableMap);
             if (rebuilt != null) {
+                positionSchemas.put(key, new PositionSchema(tableMap, schema, rebuilt));
+                LOG.info(
+                        "the schema of the position is rebuilt: " + db + "." + table + " columnCount=" + binlogColumns);
                 return rebuilt;
             }
             // Why the schema of the position could not be rebuilt: the operator needs it to
@@ -425,7 +446,7 @@ public class BinlogEventRouter {
             // invalidate it and reload it synchronously once
             schemaCache.invalidate(db, table);
             schema = schemaCache.get(db, table);
-            if (schema != null && schema.size() == binlogColumns) {
+            if (BinlogSchema.matches(schema, tableMap)) {
                 LOG.info("table schema refreshed: " + db + "." + table + " columnCount=" + binlogColumns);
                 return schema;
             }
@@ -585,5 +606,26 @@ public class BinlogEventRouter {
      */
     public long recordCount() {
         return recordCount.get();
+    }
+
+    /**
+     * The schema of a position, with the two things it was built from.
+     *
+     * <p>It stays valid as long as the TABLE_MAP event of the position and the schema of the
+     * source are the same ones: a DDL replaces them both.
+     */
+    private static final class PositionSchema {
+
+        private final TableMapEventData tableMap;
+
+        private final TableSchema source;
+
+        private final TableSchema schema;
+
+        PositionSchema(TableMapEventData tableMap, TableSchema source, TableSchema schema) {
+            this.tableMap = tableMap;
+            this.source = source;
+            this.schema = schema;
+        }
     }
 }

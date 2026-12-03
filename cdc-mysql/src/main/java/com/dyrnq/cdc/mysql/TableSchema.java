@@ -96,6 +96,9 @@ public class TableSchema {
     /**
      * Gets the column definition by column name.
      *
+     * <p>The name of a column of MySQL does not have a case (the names of the binlog and the ones
+     * of the JDBC are the same name), so the lookup does not have one either.
+     *
      * @param name the column name
      * @return the column definition, {@code null} when the table has no such column
      */
@@ -104,7 +107,7 @@ public class TableSchema {
             return null;
         }
         for (ColumnMeta column : columns) {
-            if (name.equals(column.getName())) {
+            if (name.equalsIgnoreCase(column.getName())) {
                 return column;
             }
         }
