@@ -318,6 +318,13 @@ public class CaptureConfig {
      *     increments of the window are <b>lost</b> - which is why it has to be chosen
      *     explicitly.</li>
      * </ul>
+     *
+     * <p><b>The policy applies to the file offset storage only.</b> The shared storages (a table
+     * of a JDBC database, a znode, a Redis hash) hold the offset of the whole group of replicas:
+     * starting them at the oldest binlog file would deliver everything again and break the
+     * continuity of the failover. A shared storage that cannot be read always fails fast - the
+     * capture refuses to start, and in the HA mode the takeover fails and the replica stays a
+     * standby.
      */
     public String offsetCorruptPolicy = "fail";
 
