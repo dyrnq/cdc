@@ -13,6 +13,7 @@ import com.dyrnq.cdc.spi.mq.MqProducer;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.Pipeline;
+import redis.clients.jedis.StreamEntryID;
 import redis.clients.jedis.params.XAddParams;
 import redis.clients.jedis.params.XTrimParams;
 
@@ -32,7 +33,10 @@ import redis.clients.jedis.params.XTrimParams;
  *     <li>the messages of a batch are written with one pipeline, so that a batch costs one
  *         round trip instead of one per message - {@link #flush()} is where they are written,
  *         and the offset of the capture is only saved after it returns, so a message that was
- *         not written is replayed instead of being lost.</li>
+ *         not written is replayed instead of being lost;</li>
+ *     <li>the answers of the pipeline are checked one by one: the client does not throw the
+ *         error of a command of a pipeline, it puts the exception into the list of the answers,
+ *         so a failed XADD is only visible there.</li>
  * </ul>
  */
 public class RedisMqProducer implements MqProducer {
@@ -129,6 +133,10 @@ public class RedisMqProducer implements MqProducer {
                 }
                 responses = pipeline.syncAndReturnAll();
             }
+            // The answers of the XADD commands are checked first, and outside of the try below:
+            // a message that was not written has to fail the batch, the offset of the capture
+            // must not move past it.
+            checkWrites(pending.size(), responses);
             try {
                 checkLengths(keys, responses);
                 trimByAge(jedis, keys);
@@ -139,6 +147,41 @@ public class RedisMqProducer implements MqProducer {
             }
         } catch (Exception e) {
             throw new IllegalStateException("failed to write the messages into Redis: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Checks the answers of the XADD commands of the pipeline.
+     *
+     * <p>The client of Redis does not throw the error of a command of a pipeline: it catches it
+     * and puts the exception into the list of the answers. A failed XADD is therefore invisible
+     * unless the answers are looked at (a stream key that holds another type answers
+     * WRONGTYPE). The message was not written, so the batch has to fail: the publisher retries
+     * it and the offset of the capture stays behind it.
+     *
+     * @param expected  the number of the XADD commands of the pipeline
+     * @param responses the answers of the pipeline (the XADD answers come first)
+     * @throws IllegalStateException when a message was not written
+     */
+    static void checkWrites(int expected, List<Object> responses) {
+        int answered = responses == null ? 0 : responses.size();
+        if (answered < expected) {
+            throw new IllegalStateException("the pipeline answered " + answered + " time(s), but " + expected
+                    + " message(s) were written: a message was not written into Redis");
+        }
+        for (int i = 0; i < expected; i++) {
+            Object response = responses.get(i);
+            if (response instanceof Exception) {
+                Exception cause = (Exception) response;
+                throw new IllegalStateException(
+                        "the message " + (i + 1) + " of " + expected + " was not written into Redis: "
+                                + cause.getMessage(),
+                        cause);
+            }
+            if (!(response instanceof StreamEntryID)) {
+                throw new IllegalStateException("the message " + (i + 1) + " of " + expected
+                        + " was not written into Redis: the answer is not the id of an entry: " + response);
+            }
         }
     }
 

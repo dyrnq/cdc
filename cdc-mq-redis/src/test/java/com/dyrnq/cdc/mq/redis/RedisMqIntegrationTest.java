@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mq.redis;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -338,6 +339,31 @@ class RedisMqIntegrationTest {
             assertEquals("zset", jedis.type(prefix + RedisOptions.TOPIC_REGISTRY), "the registry was not converted");
             assertNotNull(
                     jedis.zscore(prefix + RedisOptions.TOPIC_REGISTRY, TOPIC), "the topic was lost by the conversion");
+        }
+    }
+
+    @Test
+    @DisplayName("a stream key of the wrong type fails the batch")
+    void aStreamKeyOfTheWrongTypeFailsTheBatch() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // the key of the stream holds a string: the XADD of the pipeline answers WRONGTYPE, and
+        // the client of Redis puts the error into the list of the answers instead of throwing it
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.set(prefix + TOPIC, "not a stream");
+        }
+
+        RedisOptions options = options(Map.of());
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            MqMessage message = new MqMessage();
+            message.setTopic(TOPIC);
+            message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
+            producer.send(message);
+            // the message was not written: the batch has to fail, the offset of the capture
+            // must not move past it
+            IllegalStateException e = assertThrows(IllegalStateException.class, producer::flush);
+            assertTrue(e.getMessage().contains("WRONGTYPE"), e.getMessage());
         }
     }
 
