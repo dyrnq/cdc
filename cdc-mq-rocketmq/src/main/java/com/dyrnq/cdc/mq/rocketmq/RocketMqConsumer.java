@@ -256,6 +256,48 @@ public class RocketMqConsumer implements MqConsumer {
         return out;
     }
 
+    /**
+     * The positions the consumer group committed.
+     *
+     * <p>The format is the one of RocketMQ: {@code queueId:offset}.
+     *
+     * @return topic -&gt; position
+     */
+    @Override
+    public Map<String, String> committedPositions() {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Long>> e : committedOffsets().entrySet()) {
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, Long> queue : e.getValue().entrySet()) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(queue.getKey()).append(':').append(queue.getValue());
+            }
+            out.put(e.getKey(), sb.toString());
+        }
+        return out;
+    }
+
+    /**
+     * The messages that the sink polled but did not commit yet.
+     *
+     * <p>They are waiting for the landing (or for the acknowledgement of the broker): a crash
+     * would deliver them again.
+     *
+     * @return topic -&gt; the number of the messages
+     */
+    @Override
+    public Map<String, Long> pendingMessages() {
+        Map<String, Long> out = new LinkedHashMap<>();
+        synchronized (delivered) {
+            for (Slot slot : delivered) {
+                out.merge(slot.message().getTopic(), 1L, Long::sum);
+            }
+        }
+        return out;
+    }
+
     @Override
     public Collection<String> subscribedTopics() {
         // The name of a topic is mapped back from the one of the broker, which is lossy when the

@@ -76,10 +76,52 @@ public interface MqConsumer extends AutoCloseable {
      * <p>Used for operational display; an implementation that does not expose them returns an
      * empty map.
      *
+     * <p><b>Not every broker has an offset</b>: the Redis Streams have neither a partition nor an
+     * offset, their position is the id of the last acknowledged entry (see
+     * {@link #committedPositions()}). An implementation without offsets returns an empty map
+     * instead of something that looks like an offset.
+     *
      * @return topic -&gt; partition -&gt; offset
      * @throws Exception if the offsets cannot be read
      */
     default Map<String, Map<String, Long>> committedOffsets() throws Exception {
+        return Map.of();
+    }
+
+    /**
+     * The positions this consumer group committed.
+     *
+     * <p>The position is the real marker of the progress of a group, and it is not the same thing
+     * as an offset: the Redis Streams have no offset at all, their position is the id of the last
+     * acknowledged entry ({@code 1700000000000-0}).
+     *
+     * <p>The format is the one of the implementation: the id of the entry for the Redis Streams,
+     * {@code partition:offset} for Kafka, {@code queueId:offset} for RocketMQ.
+     *
+     * <p>Used for operational display; an implementation that does not expose its positions
+     * returns an empty map.
+     *
+     * @return topic -&gt; position
+     * @throws Exception if the positions cannot be read
+     */
+    default Map<String, String> committedPositions() throws Exception {
+        return Map.of();
+    }
+
+    /**
+     * The messages that were delivered but not acknowledged yet.
+     *
+     * <p>They are the messages of a batch that is being processed (or of a consumer that died):
+     * they are delivered again when the batch is not acknowledged, so their number is the size of
+     * the window that a crash would replay.
+     *
+     * <p>Used for operational display; an implementation that does not expose them returns an
+     * empty map.
+     *
+     * @return topic -&gt; the number of the messages
+     * @throws Exception if the numbers cannot be read
+     */
+    default Map<String, Long> pendingMessages() throws Exception {
         return Map.of();
     }
 

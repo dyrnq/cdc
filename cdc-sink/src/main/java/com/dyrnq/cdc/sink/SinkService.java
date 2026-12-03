@@ -533,18 +533,30 @@ public class SinkService implements LifecycleBean {
     }
 
     /**
-     * Reads the consumer group offsets.
+     * Reads the progress of the consumer group.
      *
-     * <p>Every implementation exposes the offsets it committed itself (Kafka asks the broker,
-     * RocketMQ asks the broker as well); an implementation that does not persist them returns an
-     * empty map.
+     * <p>Every implementation exposes the positions it committed itself (Kafka asks the broker,
+     * RocketMQ asks the broker as well, the Redis Streams keep the id of the last acknowledged
+     * entry); an implementation that does not expose them returns an empty map.
      *
-     * @return topic -&gt; partition -&gt; offset
+     * <p>The three kinds of progress are told apart, because they are not the same thing:
+     * <ul>
+     *     <li>{@code committed}: the offsets of the partitions (the Redis Streams have none, so
+     *     they return nothing instead of a number that only looks like an offset);</li>
+     *     <li>{@code positions}: the position of the group per topic, in the format of the
+     *     implementation (the id of the entry for the Redis Streams);</li>
+     *     <li>{@code pending}: the messages that were delivered but not acknowledged yet, the
+     *     window that a crash would replay.</li>
+     * </ul>
+     *
+     * @return the group id, the committed offsets, the positions and the pending messages
      */
     public Map<String, Object> offsets() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("groupId", config.mq.groupId);
         Map<String, Object> committed = new LinkedHashMap<>();
+        Map<String, Object> positions = new LinkedHashMap<>();
+        Map<String, Object> pending = new LinkedHashMap<>();
         try {
             MqConsumer c = this.consumer;
             if (c != null) {
@@ -556,12 +568,15 @@ public class SinkService implements LifecycleBean {
                     }
                     committed.put(e.getKey(), partitions);
                 }
+                positions.putAll(c.committedPositions());
+                pending.putAll(c.pendingMessages());
             }
-            out.put("committed", committed);
         } catch (Exception e) {
-            out.put("committed", committed);
             out.put("error", String.valueOf(e.getMessage()));
         }
+        out.put("committed", committed);
+        out.put("positions", positions);
+        out.put("pending", pending);
         return out;
     }
 

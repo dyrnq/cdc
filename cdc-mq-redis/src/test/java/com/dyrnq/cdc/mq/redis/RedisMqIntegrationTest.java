@@ -140,8 +140,8 @@ class RedisMqIntegrationTest {
     }
 
     @Test
-    @DisplayName("the offset is only committed when the sink says so")
-    void theOffsetIsOnlyCommittedWhenTheSinkSaysSo() {
+    @DisplayName("the position is only committed when the sink says so")
+    void thePositionIsOnlyCommittedWhenTheSinkSaysSo() {
         Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
 
         RedisOptions options = options(Map.of());
@@ -157,12 +157,46 @@ class RedisMqIntegrationTest {
             consumer.subscribe(List.of(TOPIC));
             assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty());
 
-            assertTrue(consumer.committedOffsets().isEmpty(), "the offset was committed before it should be");
+            assertTrue(consumer.committedPositions().isEmpty(), "the position was committed before it should be");
             consumer.commit();
-            assertFalse(consumer.committedOffsets().isEmpty(), "the offset was not committed");
+            Map<String, String> positions = consumer.committedPositions();
+            assertFalse(positions.isEmpty(), "the position was not committed");
+            assertNotNull(positions.get(TOPIC), "the position of the topic is missing");
+            assertTrue(
+                    positions.get(TOPIC).matches("\\d+-\\d+"),
+                    "the position of a stream is the id of its entry: " + positions.get(TOPIC));
+
+            // the Redis Streams have no offset: a number that looks like one would be a lie
+            assertTrue(consumer.committedOffsets().isEmpty(), "the Redis Streams have no offset");
 
             // the batch has been acknowledged: it is not delivered again
             assertTrue(consumer.poll(Duration.ofMillis(500)).isEmpty(), "the batch was delivered twice");
+        }
+    }
+
+    @Test
+    @DisplayName("the pending entries are the ones that were delivered but not acknowledged")
+    void thePendingEntriesAreCounted() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of());
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            MqMessage message = new MqMessage();
+            message.setTopic(TOPIC);
+            message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
+            producer.send(message);
+            producer.flush();
+        }
+
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty());
+
+            Map<String, Long> pending = consumer.pendingMessages();
+            assertEquals(1L, pending.getOrDefault(TOPIC, 0L), "the entry that was not acknowledged is pending");
+
+            consumer.commit();
+            assertEquals(0L, consumer.pendingMessages().getOrDefault(TOPIC, 0L), "the entry was acknowledged");
         }
     }
 

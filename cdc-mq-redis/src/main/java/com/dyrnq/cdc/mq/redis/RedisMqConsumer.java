@@ -97,8 +97,11 @@ public class RedisMqConsumer implements MqConsumer {
 
     /**
      * The last acknowledged entry of a stream, per stream.
+     *
+     * <p>The value is the id of the entry ({@code 1700000000000-0}): the Redis Streams have no
+     * offset, the id of the entry is the position of the stream.
      */
-    private final Map<String, Long> committed = new LinkedHashMap<>();
+    private final Map<String, String> committed = new LinkedHashMap<>();
 
     private final Object lock = new Object();
 
@@ -192,7 +195,7 @@ public class RedisMqConsumer implements MqConsumer {
                 long acked = jedis.xack(e.getKey(), groupId, ids.toArray(new StreamEntryID[0]));
                 StreamEntryID last = ids.get(ids.size() - 1);
                 synchronized (lock) {
-                    committed.put(e.getKey(), last.getTime());
+                    committed.put(e.getKey(), entryId(last));
                 }
                 if (acked < ids.size()) {
                     // The entries that were not acknowledged have been claimed by another
@@ -217,12 +220,49 @@ public class RedisMqConsumer implements MqConsumer {
         }
     }
 
+    /**
+     * The Redis Streams have no offset.
+     *
+     * <p>The position of a stream is the id of its last acknowledged entry (see
+     * {@link #committedPositions()}), so there is nothing to expose here: a number that looks
+     * like an offset but is not one would be a lie.
+     *
+     * @return always an empty map
+     */
     @Override
     public Map<String, Map<String, Long>> committedOffsets() {
-        Map<String, Map<String, Long>> out = new LinkedHashMap<>();
+        return Map.of();
+    }
+
+    @Override
+    public Map<String, String> committedPositions() {
+        Map<String, String> out = new LinkedHashMap<>();
         synchronized (lock) {
-            for (Map.Entry<String, Long> e : committed.entrySet()) {
-                out.put(options.topicOf(e.getKey()), Map.of("0", e.getValue()));
+            for (Map.Entry<String, String> e : committed.entrySet()) {
+                out.put(options.topicOf(e.getKey()), e.getValue());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The entries that were delivered but not acknowledged yet.
+     *
+     * <p>They are the entries of the pending list of the group: the ones of a batch that is being
+     * processed, and the ones of a consumer that died (they are delivered again when another
+     * consumer claims them).
+     *
+     * @return topic -&gt; the number of the entries
+     */
+    @Override
+    public Map<String, Long> pendingMessages() {
+        Map<String, Long> out = new LinkedHashMap<>();
+        try (Jedis jedis = pool.getResource()) {
+            for (String topic : subscribedTopics()) {
+                long pending = pendingCount(jedis, topic);
+                if (pending > 0) {
+                    out.put(topic, pending);
+                }
             }
         }
         return out;
@@ -387,13 +427,32 @@ public class RedisMqConsumer implements MqConsumer {
      * @return whether the stream of the topic has entries that were not acknowledged
      */
     private boolean pending(Jedis jedis, String topic) {
+        return pendingCount(jedis, topic) > 0;
+    }
+
+    /**
+     * The number of the entries of the pending list of the group.
+     *
+     * @param jedis the connection
+     * @param topic the CDC topic
+     * @return the number of the entries that were delivered but not acknowledged yet
+     */
+    private long pendingCount(Jedis jedis, String topic) {
         try {
             StreamPendingSummary summary = jedis.xpending(options.streamKey(topic), groupId);
-            return summary != null && summary.getTotal() > 0;
+            return summary == null ? 0L : summary.getTotal();
         } catch (JedisDataException e) {
             // the stream does not exist (any more): there is nothing pending
-            return false;
+            return 0L;
         }
+    }
+
+    /**
+     * @param id the id of an entry
+     * @return the id in the form of Redis ("1700000000000-0")
+     */
+    private static String entryId(StreamEntryID id) {
+        return id.getTime() + "-" + id.getSequence();
     }
 
     /**

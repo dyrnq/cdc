@@ -159,6 +159,30 @@ public class KafkaMqConsumer implements MqConsumer {
         return committed;
     }
 
+    /**
+     * The positions the consumer group committed.
+     *
+     * <p>The format is the one of Kafka: {@code partition:offset}. A topic with several
+     * partitions has one position per partition, they are separated by a comma.
+     *
+     * @return topic -&gt; position
+     */
+    @Override
+    public Map<String, String> committedPositions() {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Long>> e : committedOffsets().entrySet()) {
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, Long> partition : e.getValue().entrySet()) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(partition.getKey()).append(':').append(partition.getValue());
+            }
+            out.put(e.getKey(), sb.toString());
+        }
+        return out;
+    }
+
     @Override
     public Collection<String> subscribedTopics() {
         return subscribed;

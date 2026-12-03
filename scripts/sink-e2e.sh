@@ -410,10 +410,13 @@ wait_for_published() {
   return 1
 }
 
-# The offset that a sink committed for a topic: committed_offset <port> <topic>
-# (the offset of the Redis Streams is the time of the last entry that was acknowledged)
-committed_offset() {
-  json_get "localhost:$1/offsets" committed | python3 -c '
+# The position that a sink committed for a topic: committed_position <port> <topic>
+#
+# The Redis Streams have no offset: the position of a stream is the id of the last entry that
+# was acknowledged ("1700000000000-0"). What comes out is the millisecond part of it, so that
+# it can be compared with the id of a message.
+committed_position() {
+  json_get "localhost:$1/offsets" positions | python3 -c '
 import json, sys
 topic = sys.argv[1]
 try:
@@ -421,14 +424,16 @@ try:
 except Exception:
     print("")
     sys.exit(0)
-values = data.get(topic) if isinstance(data, dict) else None
-if isinstance(values, dict):
-    numbers = [v for v in values.values() if isinstance(v, (int, float))]
-    print(int(max(numbers)) if numbers else "")
-elif isinstance(values, (int, float)):
-    print(int(values))
-else:
+value = data.get(topic) if isinstance(data, dict) else None
+if not isinstance(value, str) or not value:
     print("")
+    sys.exit(0)
+first = value.split(",")[0]
+if ":" in first:
+    # "partition:offset" (Kafka) or "queueId:offset" (RocketMQ)
+    first = first.split(":")[-1]
+ms = first.split("-")[0]
+print(ms if ms.isdigit() else "")
 ' "$2" 2>/dev/null || true
 }
 
@@ -947,22 +952,22 @@ else
        "$DEAD_FILES files in $DEAD_LETTER"
 fi
 
-# the offset moved past the message that could not be decoded: the partition is not blocked
-MYSQL_OFFSET=$(committed_offset "$SINK_PORT" "$MAIN_TOPIC")
-PG_OFFSET=$(committed_offset "$PG_SINK_PORT" "$MAIN_TOPIC")
-if [ -n "$MYSQL_OFFSET" ] && [ -n "$POISON_MS" ] && [ "$MYSQL_OFFSET" -ge "$POISON_MS" ]; then
-  pass "the sink of MySQL committed its offset past the message that could not be decoded" \
-       "the offset is $MYSQL_OFFSET, the message was $POISON_ID"
+# the position moved past the message that could not be decoded: the partition is not blocked
+MYSQL_POSITION=$(committed_position "$SINK_PORT" "$MAIN_TOPIC")
+PG_POSITION=$(committed_position "$PG_SINK_PORT" "$MAIN_TOPIC")
+if [ -n "$MYSQL_POSITION" ] && [ -n "$POISON_MS" ] && [ "$MYSQL_POSITION" -ge "$POISON_MS" ]; then
+  pass "the sink of MySQL committed its position past the message that could not be decoded" \
+       "the position is $MYSQL_POSITION, the message was $POISON_ID"
 else
-  fail "the sink of MySQL did not commit its offset past the message that could not be decoded" \
-       "the offset is $MYSQL_OFFSET, the message was $POISON_ID"
+  fail "the sink of MySQL did not commit its position past the message that could not be decoded" \
+       "the position is $MYSQL_POSITION, the message was $POISON_ID"
 fi
-if [ -n "$PG_OFFSET" ] && [ -n "$POISON_MS" ] && [ "$PG_OFFSET" -ge "$POISON_MS" ]; then
-  pass "the sink of PostgreSQL committed its offset past the message that could not be decoded" \
-       "the offset is $PG_OFFSET, the message was $POISON_ID"
+if [ -n "$PG_POSITION" ] && [ -n "$POISON_MS" ] && [ "$PG_POSITION" -ge "$POISON_MS" ]; then
+  pass "the sink of PostgreSQL committed its position past the message that could not be decoded" \
+       "the position is $PG_POSITION, the message was $POISON_ID"
 else
-  fail "the sink of PostgreSQL did not commit its offset past the message that could not be decoded" \
-       "the offset is $PG_OFFSET, the message was $POISON_ID"
+  fail "the sink of PostgreSQL did not commit its position past the message that could not be decoded" \
+       "the position is $PG_POSITION, the message was $POISON_ID"
 fi
 
 # the message behind the poison message landed: the note of the row is the one of the last update
@@ -1294,22 +1299,34 @@ MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHER
                                         || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
-# 9. the offsets
+# 9. the positions
 # ---------------------------------------------------------------------------
-log "checking the committed offsets"
+log "checking the committed positions"
+POSITIONS=$(json_get "localhost:$SINK_PORT/offsets" positions)
+PG_POSITIONS=$(json_get "localhost:$PG_SINK_PORT/offsets" positions)
+POSITION_TOPICS=$(printf '%s' "$POSITIONS" | offset_topics)
+PG_POSITION_TOPICS=$(printf '%s' "$PG_POSITIONS" | offset_topics)
+info "MySQL: $POSITION_TOPICS"
+case "$POSITIONS" in
+  *"flink.$DB.$TABLE"*) pass "the sink of MySQL committed its position" "$POSITION_TOPICS" ;;
+  *) fail "the committed positions of the sink of MySQL are empty" "$POSITION_TOPICS" ;;
+esac
+case "$PG_POSITIONS" in
+  *"flink.$DB.$TABLE"*) pass "the sink of PostgreSQL committed its position" "$PG_POSITION_TOPICS" ;;
+  *) fail "the committed positions of the sink of PostgreSQL are empty" "$PG_POSITION_TOPICS" ;;
+esac
+
+# the Redis Streams have no offset: the sink exposes none instead of a number that only looks
+# like one
 OFFSETS=$(json_get "localhost:$SINK_PORT/offsets" committed)
-PG_OFFSETS=$(json_get "localhost:$PG_SINK_PORT/offsets" committed)
-OFFSET_TOPICS=$(printf '%s' "$OFFSETS" | offset_topics)
-PG_OFFSET_TOPICS=$(printf '%s' "$PG_OFFSETS" | offset_topics)
-info "MySQL: $OFFSET_TOPICS"
 case "$OFFSETS" in
-  *"flink.$DB.$TABLE"*) pass "the sink of MySQL committed its offsets" "$OFFSET_TOPICS" ;;
-  *) fail "the committed offsets of the sink of MySQL are empty" "$OFFSET_TOPICS" ;;
+  "{}"|"") pass "the sink of MySQL exposes no offset: the Redis Streams have none" "$OFFSETS" ;;
+  *) fail "the sink of MySQL exposes an offset that the Redis Streams do not have" "$OFFSETS" ;;
 esac
-case "$PG_OFFSETS" in
-  *"flink.$DB.$TABLE"*) pass "the sink of PostgreSQL committed its offsets" "$PG_OFFSET_TOPICS" ;;
-  *) fail "the committed offsets of the sink of PostgreSQL are empty" "$PG_OFFSET_TOPICS" ;;
-esac
+
+# the messages that were delivered but not acknowledged are counted
+PENDING=$(json_get "localhost:$SINK_PORT/offsets" pending)
+info "the pending messages of the sink of MySQL: $PENDING"
 
 # ---------------------------------------------------------------------------
 # result
