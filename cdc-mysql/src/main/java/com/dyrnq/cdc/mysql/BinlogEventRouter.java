@@ -38,7 +38,9 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *         schema in the cache, rebuild the schema from the binlog (the binlog carries the columns
  *         of its own position); if that is not possible, invalidate and reload the schema; if it
  *         still does not match after the reload, drop the event and count it,
- *         <b>never emit misaligned data</b>.</li>
+ *         <b>never emit misaligned data</b>. A source that does not answer is not a mismatch: the
+ *         rows cannot be decoded at all, so they are not consumed either (the capture cuts the
+ *         connection and reads them again, see {@link SchemaUnavailableException}).</li>
  * </ul>
  */
 public class BinlogEventRouter {
@@ -392,6 +394,8 @@ public class BinlogEventRouter {
      * @param table    the table name
      * @param tableMap the TABLE_MAP definition
      * @return the table schema, {@code null} when the schema does not match
+     * @throws SchemaUnavailableException when the source does not answer: the rows of the
+     *     position cannot be decoded, so they must not be consumed
      */
     private TableSchema resolveSchema(String db, String table, TableMapEventData tableMap) {
         int binlogColumns = tableMap.getColumnTypes().length;
@@ -420,8 +424,12 @@ public class BinlogEventRouter {
                 return schema;
             }
         } catch (SQLException e) {
+            // The source does not answer: the schema of the table is unknown, so the rows of the
+            // position cannot be decoded. They must not be consumed (dropping them would lose
+            // the data: the offset moves past them), so the capture cuts the connection and
+            // reads them again when the source answers.
             LOG.log(Level.WARNING, "failed to read the table schema: " + db + "." + table, e);
-            return null;
+            throw new SchemaUnavailableException(db + "." + table, e);
         }
         LOG.warning("the table schema does not match the binlog, the event was dropped: " + db + "." + table
                 + " binlogColumnCount=" + binlogColumns

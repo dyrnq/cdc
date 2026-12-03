@@ -85,6 +85,11 @@ public class MySqlBinlogSource implements Closeable {
 
     private volatile boolean connected;
 
+    /**
+     * The capture cut the connection itself, because the schema of the source was not readable.
+     */
+    private volatile boolean cutBySchema;
+
     public MySqlBinlogSource(
             MySqlSourceConfig config,
             TableSchemaCache schemaCache,
@@ -166,6 +171,16 @@ public class MySqlBinlogSource implements Closeable {
                 if (stateListener != null) {
                     stateListener.onDisconnected(e);
                 }
+                // The capture cut the connection itself (the schema of the source was not
+                // readable): the wait of the reconnect is the one that is needed.
+                cutBySchema = false;
+                sleepQuietly(3000L);
+            }
+            if (cutBySchema) {
+                // The capture cut the connection itself: the schema of the source was not
+                // readable. It waits a moment before it connects again, so that a source that
+                // stays unreachable does not turn into a busy loop.
+                cutBySchema = false;
                 sleepQuietly(3000L);
             }
         }
@@ -267,9 +282,39 @@ public class MySqlBinlogSource implements Closeable {
     }
 
     private void onEvent(Event event) {
-        List<CdcRecord> records = router.route(event);
+        List<CdcRecord> records;
+        try {
+            records = router.route(event);
+        } catch (SchemaUnavailableException e) {
+            // The schema of a table cannot be read: the source does not answer. The rows of the
+            // position cannot be decoded, so they must not be consumed - the connection is cut
+            // here, and the capture reads them again when the source answers (dropping them
+            // would lose the data, and the offset would move past them).
+            LOG.log(
+                    Level.WARNING,
+                    "the schema of the source cannot be read, the connection is cut: " + e.getMessage(),
+                    e);
+            cutBySchema = true;
+            cutConnection();
+            return;
+        }
         if (!records.isEmpty() && recordListener != null) {
             recordListener.onRecords(records);
+        }
+    }
+
+    /**
+     * Cuts the connection of the binlog: the capture connects again and goes on where it stopped.
+     */
+    private void cutConnection() {
+        BinaryLogClient c = this.client;
+        if (c == null) {
+            return;
+        }
+        try {
+            c.disconnect();
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "exception while cutting the binlog connection", e);
         }
     }
 
