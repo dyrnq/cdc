@@ -989,6 +989,44 @@ SIGKILL of the leader and resumes from the shared offset, the stream continues w
 the role is handed over within a second after a graceful stop. The messages go into a stream of
 Redis, so it needs a Redis on 127.0.0.1:6379 as well.
 
+### The cluster of the capture (three replicas, the split brain)
+
+Two replicas are enough to show that the leadership moves. A cluster of three is where the
+interesting cases live: two standbys compete for the lock, one of them is cut off from the
+coordination and the third one has to take over — and a leader that does not know that it lost the
+coordination (a process that is frozen, a partition that healed in one direction only) must not be
+able to write into the shared offset any more.
+
+```bash
+./scripts/ha-cluster-e2e.sh
+```
+
+The script starts three replicas of the capture against the local MySQL and verifies:
+
+| The case | What has to happen |
+| --- | --- |
+| the election | exactly one of the three replicas is the leader, the two others are standbys |
+| the failover | a SIGKILL of the leader: one of the standbys takes over, the fencing token moves on and the new leader resumes from the shared offset |
+| the replica that comes back | the replica that was killed comes back as a standby |
+| the split brain | the leader is frozen (a SIGSTOP: it cannot see that it lost the coordination) and the lock of its coordination is cut: another replica takes over, the frozen leader cannot write the offset it does not own any more (the fencing token rejects the write) and it gives the leadership up when it is resumed |
+| the minority | a standby that is cut off from the coordination cannot take over when the leader dies, and it comes back as a standby when the coordination is there again |
+| the stream | no row is lost, the rows keep their order, and there was never more than one leader at the same time |
+
+The coordination of the capture lives on the source MySQL, but every replica reaches it through
+**proxies of its own**: the lock of a replica and its shared offset have a path each. The fault of
+one of them does not touch the other one, so the coordination of one replica can be cut without
+touching the stream of the data and without touching the other replicas. The server itself is never
+touched, so a run does not disturb the other tests of the machine.
+
+The split brain is the reason of the two paths: the lock of the frozen replica is cut, so that its
+session on the server dies and the lock is released, while the path of its shared offset is left
+alone on purpose — the frozen leader is then able to write an offset it does not own any more, and
+the fencing token has to reject it. The summary of the run names the protection that kept the
+cluster of one leader.
+
+The messages go into a stream of Redis, so it needs a Redis on 127.0.0.1:6379 as well, and the
+faults need docker: the toxiproxy runs in a container (the script starts one when there is none).
+
 ### The chaos test (the continuous integration)
 
 `.github/workflows/e2e.yml` runs on every push and pull request of `main`:
@@ -998,6 +1036,7 @@ Redis, so it needs a Redis on 127.0.0.1:6379 as well.
 | `build` | the build and the unit tests of every module |
 | `chaos` | the chaos test: ten minutes of writes, the jittered failovers, the schema changes and the verification of what the sink landed |
 | `ha-backends` | the four backends of the HA mode (the named lock of MySQL, the advisory lock of PostgreSQL, the ephemeral nodes of ZooKeeper, the hash and the lease of Redis) |
+| `ha-cluster` | the cluster of the capture: three replicas, two standbys, the takeover, the split brain and the minority |
 | `sink` | the landings of the sink: the rows of the source land in a MySQL (the generic JDBC landing) and in a PostgreSQL (the specialized landing), the state of the two destinations is compared with the state of the source, and a message that cannot be decoded does not block the partition |
 | `rocketmq` | the RocketMQ implementation of the message queue |
 
@@ -2034,6 +2073,13 @@ OFFSET_STORE=redis ELECTOR=redis ./scripts/ha-e2e.sh           # the hash and th
 The ZooKeeper combination also runs with the digest authentication (`ZK_USERNAME` and `ZK_AUTH`),
 which protects the nodes of the backend with the ACL of the user of the credential.
 
+The end-to-end verification of the **cluster** of the capture (three replicas, two standbys, the
+takeover, the split brain and the minority) is a script too:
+
+```bash
+./scripts/ha-cluster-e2e.sh     # the faults of the coordination need docker (the toxiproxy)
+```
+
 The end-to-end verification of the **RocketMQ** implementation of the message queue (the rows
 arrive, the order of the changes of a row survives the round trip, the headers survive, the sink
 commits its offsets on the broker) is a script too:
@@ -2200,6 +2246,7 @@ cdc/
 ├── cdc-sink-postgresql/    the PostgreSQL landing of the sink (add-on jar)
 ├── cdc-sink-es/            the Elasticsearch landing of the sink (add-on jar)
 ├── scripts/ha-e2e.sh       the end-to-end verification of the HA mode
+├── scripts/ha-cluster-e2e.sh the end-to-end verification of the cluster of the capture (three replicas, the split brain)
 ├── scripts/e2e-chaos.sh    the chaos test (the writes, the failovers, the schema changes)
 ├── scripts/e2e-report.py   the verification and the summary report of the chaos test
 ├── scripts/redis-stream.py the tiny RESP client the e2e scripts use to look into the Redis (and to publish a message into it)
