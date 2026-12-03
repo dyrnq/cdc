@@ -2089,10 +2089,14 @@ cannot take the port it wants: the applications bind their port before they conn
 The script needs a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on
 127.0.0.1:6379, a running PostgreSQL on 127.0.0.1:5432 for the cells that land in it, a running
 ZooKeeper on 127.0.0.1:2181 for the cells that use it, the built jars and the mysql and the psql
-clients. The Kafka and the Elasticsearch are started with docker when they are not there yet (and
-stopped at the end of the run). The cells of the GTID mode need a source that has the GTID mode of
-MySQL turned on: the script starts a MySQL of its own for them with docker (`127.0.0.1:3307`,
-`--gtid-mode=ON --enforce-gtid-consistency=ON`) and stops it at the end of the run.
+clients. The Kafka, the RocketMQ and the Elasticsearch are started with docker when they are not
+there yet (and stopped at the end of the run). The Kafka and the RocketMQ of a run are its own:
+they listen on their own ports and they are thrown away at the end of it, because a broker that is
+kept from one run to the next holds the topics of the cells that ran before, and the consumer group
+of a cell would then start where it stopped the last time. The cells of the GTID mode need a source
+that has the GTID mode of MySQL turned on: the script starts a MySQL of its own for them with docker
+(`127.0.0.1:3307`, `--gtid-mode=ON --enforce-gtid-consistency=ON`) and stops it at the end of the
+run.
 
 The run renders a **markdown summary** into `/tmp/cdc-matrix-e2e/report.md`: the matrix itself
 (one table per landing, the queue on the rows and the HA mode on the columns), the cells of the

@@ -111,7 +111,10 @@ REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
 # taken by something else on a development machine.
 KAFKA_PORT=${KAFKA_PORT:-19092}
 KAFKA_BROKERS=${KAFKA_BROKERS:-"127.0.0.1:$KAFKA_PORT"}
-NAMESRV=${NAMESRV:-127.0.0.1:9876}
+# The name server of the RocketMQ of the run: it is not the default one (9876), because that port
+# is often taken by another RocketMQ on a development machine, and the broker of the run has to
+# be its own (the topics of the cells of the previous runs must not be there).
+NAMESRV=${NAMESRV:-127.0.0.1:19876}
 ZK_CONNECT=${ZK_CONNECT:-127.0.0.1:2181}
 # the cluster of the destination of the cells of Elasticsearch
 MATRIX_ES_URL=${MATRIX_ES_URL:-http://127.0.0.1:9200}
@@ -520,6 +523,10 @@ run_cell() {
     prepare_offset_table
   fi
   sink_prepare "$sink"
+  # The topic of the cell is created before the capture publishes into it: the broker would
+  # create it with four queues, and the stream of a table has to stay in one queue to keep its
+  # order (the DDL of the table has no key of its own).
+  mq_prepare_topic "$mq"
 
   # The position of the first start of the capture in the GTID mode: the set of the transactions
   # that the source has executed. It is read after the fixture, so that the DDL of the fixture is
