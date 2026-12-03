@@ -70,9 +70,13 @@ cdc:
       #           port              (the port of the Redis, default 6379)
       #           auth, username, database, timeout-ms, key-prefix
       #           consumer-name, auto-offset-reset, max-poll-records, claim-min-idle-ms
-      #           maxlen            (the length of a stream at most, default 1000000; the
-      #                             trimming is approximate and may drop the entries that are
-      #                             still pending)
+      #           maxlen            (the length of a stream at most, default 0: the stream is
+      #                             not trimmed; the trimming is approximate and may drop the
+      #                             entries that are still pending, so a bound that is set
+      #                             without knowing the lag of the sink loses messages)
+      #           maxlen-age-seconds (how long an entry is kept in a stream, default 0: it is
+      #                             kept for ever; the entries that are older are dropped, and
+      #                             only them; Redis 6.2 or newer)
       #           registry-ttl-seconds (how long a topic stays in the registry of the topics
       #                             after its last message, default 604800, i.e. seven days)
       #           tls               (whether the connection is encrypted, default false)

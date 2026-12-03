@@ -25,7 +25,10 @@ import com.dyrnq.cdc.spi.SpiOptions;
  *     <li>{@code claim-min-idle-ms} — how long an entry has to be unacknowledged before it is
  *         claimed from a consumer that died (default {@code 30000})</li>
  *     <li>{@code maxlen} — the maximum length of a stream, the oldest entries are dropped
- *         (default {@code 1000000})</li>
+ *         (default {@code 0}: the stream is not trimmed)</li>
+ *     <li>{@code maxlen-age-seconds} — how long an entry is kept in a stream, the entries that
+ *         are older are dropped (default {@code 0}: they are kept for ever; Redis 6.2 or
+ *         newer)</li>
  *     <li>{@code registry-ttl-seconds} — how long a topic stays in the registry of the topics
  *         after its last message (default {@code 604800}, a week; {@code 0} keeps it forever)</li>
  *     <li>{@code tls} — the connection is encrypted (default {@code false})</li>
@@ -62,11 +65,15 @@ public class RedisOptions {
     /**
      * The default maximum length of a stream.
      *
-     * <p>A stream that is not trimmed grows until Redis runs out of memory, so the length is
-     * bounded by default. The bound is generous: a sink that is further behind than that many
-     * entries loses the ones that were trimmed.
+     * <p>Zero: the streams are <b>not</b> trimmed. A stream that is not trimmed grows until Redis
+     * runs out of memory, so a deployment that cannot afford it has to set a bound. The bound is
+     * a dangerous one though: the trimming is approximate and it drops the entries that are still
+     * pending, so a sink that is further behind loses the messages it had not consumed yet —
+     * without a trace. The time based retention ({@code maxlen-age-seconds}) is the safer one: it
+     * drops the entries of a window that is old enough, not the ones of a sink that is catching
+     * up.
      */
-    public static final long DEFAULT_MAX_LEN = 1_000_000L;
+    public static final long DEFAULT_MAX_LEN = 0L;
 
     /**
      * The default time a topic stays in the registry after its last message (seconds).
@@ -176,14 +183,29 @@ public class RedisOptions {
     }
 
     /**
-     * @return the maximum length of a stream
+     * @return the maximum length of a stream, 0 when the stream is not trimmed
      *
      *     <p>The trimming is approximate: Redis drops the entries of the head in whole macro nodes,
      *     and the entries that are still pending (delivered but not acknowledged) can be among
-     *     them. A sink that is far behind therefore has to raise the bound.
+     *     them. A sink that is far behind therefore has to raise the bound — or to use the time
+     *     based retention ({@link #maxLenAgeSeconds()}), which drops the entries of a window that
+     *     is old enough instead of the ones of a sink that is catching up.
      */
     public long maxLen() {
         return options.getLong("maxlen", DEFAULT_MAX_LEN);
+    }
+
+    /**
+     * @return how long an entry is kept in a stream (seconds), 0 when the entries are kept for
+     *     ever
+     *
+     *     <p>The trimming by age drops the entries that are older than the window, and only them:
+     *     a sink that is catching up does not lose the messages it had not consumed yet. It needs
+     *     Redis 6.2 or newer (the {@code MINID} of {@code XTRIM}); an older server answers with an
+     *     error, which is logged and ignored.
+     */
+    public long maxLenAgeSeconds() {
+        return options.getLong("maxlen-age-seconds", 0L);
     }
 
     /**

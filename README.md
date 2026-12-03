@@ -235,6 +235,14 @@ topic directory, so that set is what the consumer resolves its subscription patt
 of a topic is the time of its last message, so the topics that are not published any more can be
 cleaned up (see `registry-ttl-seconds`).
 
+The entries of a stream are **not trimmed by default**: the producer writes them, it never deletes
+them. A deployment that cannot let the streams grow has to set `maxlen` (the length of a stream at
+most) or `maxlen-age-seconds` (how long an entry is kept). The second one is the safer one: it drops
+the entries of a window that is old enough, not the ones of a sink that is catching up. The producer
+reads the length of the streams (`XLEN`) and warns when they come close to `maxlen`, because the
+trimming of Redis also drops the entries that were not consumed yet, without a trace (see
+[the known limitations](#known-limitations)).
+
 ### 5. Switch to Kafka
 
 The wire format stays exactly the same, only the transport layer changes. The Kafka
@@ -1357,7 +1365,8 @@ The options of the message queue implementations:
 | `redis`        | `auto-offset-reset`     | `earliest`         | where the consumer group starts (`earliest` / `latest`)                      |
 | `redis`        | `max-poll-records`      | `500`              | the entries of a single read                                                 |
 | `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer |
-| `redis`        | `maxlen`                | `1000000`          | the maximum length of a stream (`XADD ... MAXLEN ~ N`); the trimming is approximate and may drop the entries that are still pending |
+| `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XADD ... MAXLEN ~ N`); `0` does not trim the stream at all; the trimming is approximate and may drop the entries that are still pending |
+| `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only them (Redis 6.2 or newer) |
 | `redis`        | `registry-ttl-seconds`  | `604800`           | how long a topic stays in the registry of the topics after its last message (seven days); 0 keeps it forever |
 | `redis`        | `tls`                   | `false`            | whether the connection to the Redis is encrypted                             |
 | `redis`        | `tls-ca-file`           | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
@@ -1974,12 +1983,19 @@ reach the operator.
    path, so the JDBC `allowPublicKeyRetrieval` has no effect on it. If the target database uses
    `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.
 5. **The Redis Streams grow until they are trimmed**: the implementation does not delete the
-   acknowledged entries, it only writes them (`XADD`); the `maxlen` option caps the length of a
-   stream (`XADD ... MAXLEN ~ N`). It is **1000000 by default**, so a stream that is not trimmed
-   anymore does not fill the memory of Redis in a hurry, but the cap is not a retention: a
-   deployment that needs one has to set `maxlen` to the length it wants to keep. The trimming is
-   **approximate** (Redis trims in whole macro nodes), so it can drop the entries that a consumer
-   has not acknowledged yet — the message is then replayed from the offset of the group, not lost.
+   acknowledged entries, it only writes them (`XADD`). The `maxlen` option caps the length of a
+   stream (`XADD ... MAXLEN ~ N`), and it is **0 by default: the streams are not trimmed at
+   all**. The cap is not a retention: a deployment that needs one has to set `maxlen` to the
+   length it wants to keep. The trimming is **approximate** (Redis trims in whole macro nodes),
+   so it can drop the entries that a consumer has not acknowledged yet — those messages are
+   gone, not replayed. The producer watches the length of the streams (`XLEN`) and warns when
+   they reach 80 % of the cap, and it shouts when they are over it. The **safe** bound is
+   `maxlen-age-seconds` (the retention by age, `XTRIM ... MINID`, Redis 6.2 or newer): it drops
+   the entries of a window that is old enough, not the ones of a sink that is catching up. It is
+   **0 by default too** (the entries are kept for ever), because a stream that grows until Redis
+   runs out of memory fails **loudly** (`XADD` is refused), while a stream that is trimmed too
+   early loses messages **silently**. Set one of the two according to what the deployment can
+   afford.
    The registry of the topics (`cdc:topics`) is a sorted set whose score is the time of the last
    message of the topic; the topics that have not been published for `registry-ttl-seconds`
    (seven days by default) are dropped from it, and a subscription that only followed the pattern

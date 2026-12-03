@@ -14,6 +14,7 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.Pipeline;
 import redis.clients.jedis.params.XAddParams;
+import redis.clients.jedis.params.XTrimParams;
 
 /**
  * Redis Streams producer implementation.
@@ -48,6 +49,11 @@ public class RedisMqProducer implements MqProducer {
      */
     public static final String FIELD_KEY = "key";
 
+    /**
+     * How often the entries that are too old are trimmed (milliseconds).
+     */
+    private static final long TRIM_INTERVAL_MS = 60_000L;
+
     private final JedisPool pool;
 
     private final RedisOptions options;
@@ -56,6 +62,11 @@ public class RedisMqProducer implements MqProducer {
      * The messages that have not been written yet.
      */
     private final List<Pending> buffer = new ArrayList<>();
+
+    /**
+     * The moment of the last trimming by age.
+     */
+    private volatile long lastTrim = 0L;
 
     /**
      * @param options the options of the implementation
@@ -101,14 +112,31 @@ public class RedisMqProducer implements MqProducer {
         // The buffer is emptied before the write: when the write fails, the caller replays the
         // whole batch, and the messages of the batch must not be written twice because of it.
         buffer.clear();
-        try (Jedis jedis = pool.getResource();
-                Pipeline pipeline = jedis.pipelined()) {
-            register(jedis, pending);
-            XAddParams params = addParams();
-            for (Pending p : pending) {
-                pipeline.xadd(p.key, params, p.fields);
+        try (Jedis jedis = pool.getResource()) {
+            List<String> keys = streamKeys(pending);
+            List<Object> responses;
+            try (Pipeline pipeline = jedis.pipelined()) {
+                register(jedis, pending);
+                XAddParams params = addParams();
+                for (Pending p : pending) {
+                    pipeline.xadd(p.key, params, p.fields);
+                }
+                // The length of the streams is read in the same pipeline: a stream that is over
+                // its limit drops the entries that were not consumed yet, and that has to be
+                // visible.
+                for (String key : keys) {
+                    pipeline.xlen(key);
+                }
+                responses = pipeline.syncAndReturnAll();
             }
-            pipeline.sync();
+            try {
+                checkLengths(keys, responses);
+                trimByAge(jedis, keys);
+            } catch (Exception e) {
+                // The messages are written: a failure of the checks must not make the batch be
+                // written again.
+                LOG.warning("failed to check the length of the streams: " + e.getMessage());
+            }
         } catch (Exception e) {
             throw new IllegalStateException("failed to write the messages into Redis: " + e.getMessage(), e);
         }
@@ -152,6 +180,85 @@ public class RedisMqProducer implements MqProducer {
             params.maxLen(maxLen).approximateTrimming();
         }
         return params;
+    }
+
+    /**
+     * @param pending the messages of the batch
+     * @return the streams of the batch, in the order they appear
+     */
+    private List<String> streamKeys(List<Pending> pending) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (Pending p : pending) {
+            keys.add(p.key);
+        }
+        return new ArrayList<>(keys);
+    }
+
+    /**
+     * Warns when a stream is close to its limit.
+     *
+     * <p>A stream that is over its limit drops the entries of its head, and the entries that were
+     * not consumed yet are among them: the messages of a sink that is behind are lost without a
+     * trace. The warning is the only sign the operator gets, so it is loud.
+     *
+     * @param keys      the streams of the batch
+     * @param responses the answers of the pipeline (the lengths are the last ones)
+     */
+    private void checkLengths(List<String> keys, List<Object> responses) {
+        long maxLen = options.maxLen();
+        if (maxLen <= 0 || responses == null || responses.size() < keys.size()) {
+            // the streams are not trimmed: there is no limit to reach
+            return;
+        }
+        int offset = responses.size() - keys.size();
+        for (int i = 0; i < keys.size(); i++) {
+            Object response = responses.get(offset + i);
+            if (!(response instanceof Long)) {
+                continue;
+            }
+            long length = (Long) response;
+            if (length > maxLen) {
+                LOG.severe("the stream " + keys.get(i) + " holds " + length + " entries, more than its maximum of "
+                        + maxLen + ": the oldest entries are dropped and the ones that were not consumed yet are"
+                        + " among them");
+            } else if (length * 5 > maxLen * 4) {
+                LOG.warning("the stream " + keys.get(i) + " holds " + length + " entries, more than 80% of its maximum"
+                        + " of " + maxLen + ": the entries that were not consumed yet are dropped when it is full");
+            }
+        }
+    }
+
+    /**
+     * Trims the entries that are older than the configured age.
+     *
+     * <p>The trimming by age is the safe one: it drops the entries of a window that is old
+     * enough, not the ones of a sink that is catching up. It needs Redis 6.2 or newer (the
+     * {@code MINID} of {@code XTRIM}); an older server answers with an error, which is logged
+     * and ignored. The trimming happens at most once a minute, it is not a job of every batch.
+     *
+     * @param jedis the connection
+     * @param keys  the streams of the batch
+     */
+    private void trimByAge(Jedis jedis, List<String> keys) {
+        long ageSeconds = options.maxLenAgeSeconds();
+        if (ageSeconds <= 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastTrim < TRIM_INTERVAL_MS) {
+            return;
+        }
+        lastTrim = now;
+        String minId = (now - ageSeconds * 1000L) + "-0";
+        for (String key : keys) {
+            try {
+                jedis.xtrim(key, XTrimParams.xTrimParams().minId(minId));
+            } catch (Exception e) {
+                LOG.warning("failed to trim the entries that are older than " + ageSeconds + "s of the stream " + key
+                        + ": " + e.getMessage());
+                return;
+            }
+        }
     }
 
     /**

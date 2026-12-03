@@ -29,9 +29,11 @@ class RedisOptionsTest {
         assertEquals("earliest", options.autoOffsetReset());
         assertEquals(500, options.maxPollRecords());
         assertEquals(30000L, options.claimMinIdleMs());
-        // the length of a stream is bounded by default: a stream that is not trimmed grows until
-        // Redis runs out of memory
-        assertEquals(1000000L, options.maxLen());
+        // the streams are not trimmed by default: a bound that is set without knowing the lag of
+        // the sink drops the entries that were not consumed yet
+        assertEquals(0L, options.maxLen());
+        // the entries are kept for ever by default
+        assertEquals(0L, options.maxLenAgeSeconds());
         assertEquals(604800000L, options.registryTtlMs());
         assertEquals(false, options.tls());
         assertEquals(true, options.tlsVerifyHostname());
@@ -54,6 +56,7 @@ class RedisOptionsTest {
         values.put("max-poll-records", "10");
         values.put("claim-min-idle-ms", "1000");
         values.put("maxlen", "10000");
+        values.put("maxlen-age-seconds", "86400");
         values.put("registry-ttl-seconds", "3600");
         values.put("tls", "true");
         values.put("tls-ca-file", "/etc/cdc/ca.pem");
@@ -74,6 +77,7 @@ class RedisOptionsTest {
         assertEquals(10, options.maxPollRecords());
         assertEquals(1000L, options.claimMinIdleMs());
         assertEquals(10000L, options.maxLen());
+        assertEquals(86400L, options.maxLenAgeSeconds());
         assertEquals(3600000L, options.registryTtlMs());
         assertEquals(true, options.tls());
         assertEquals("/etc/cdc/ca.pem", options.tlsCaFile());

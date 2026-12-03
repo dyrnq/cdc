@@ -14,6 +14,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -25,6 +29,8 @@ import com.dyrnq.cdc.spi.mq.MqMessage;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
+import redis.clients.jedis.StreamEntryID;
+import redis.clients.jedis.resps.StreamEntry;
 
 /**
  * Tests of the Redis Streams implementation against a real Redis.
@@ -335,6 +341,96 @@ class RedisMqIntegrationTest {
         }
     }
 
+    @Test
+    @DisplayName("the streams are not trimmed by default")
+    void theStreamsAreNotTrimmedByDefault() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of());
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            for (int i = 0; i < 5; i++) {
+                MqMessage message = new MqMessage();
+                message.setTopic(TOPIC);
+                message.setKey(String.valueOf(i));
+                message.setValue(("{\"n\":" + i + "}").getBytes(StandardCharsets.UTF_8));
+                producer.send(message);
+            }
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            assertEquals(5L, jedis.xlen(prefix + TOPIC), "the entries of the stream were trimmed");
+        }
+    }
+
+    @Test
+    @DisplayName("a stream that is over its cap is trimmed, and the producer says so")
+    void aStreamThatIsOverItsCapIsTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // a small cap: the trimming of Redis works in whole macro nodes, so the stream stays far
+        // above the cap, and the operator has to hear about it
+        RedisOptions options = options(Map.of("maxlen", "3"));
+        LogRecorder recorder = new LogRecorder();
+        Logger logger = Logger.getLogger(RedisMqProducer.class.getName());
+        logger.addHandler(recorder);
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            for (int i = 0; i < 300; i++) {
+                MqMessage message = new MqMessage();
+                message.setTopic(TOPIC);
+                message.setKey(String.valueOf(i));
+                message.setValue(("{\"n\":" + i + "}").getBytes(StandardCharsets.UTF_8));
+                producer.send(message);
+            }
+            producer.flush();
+        } finally {
+            logger.removeHandler(recorder);
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            long length = jedis.xlen(prefix + TOPIC);
+            assertTrue(length < 300, "the stream was not trimmed: it holds " + length + " entries");
+            assertTrue(length > 0, "the whole stream was dropped");
+        }
+        assertTrue(
+                recorder.warnsAbout(prefix + TOPIC),
+                "the producer did not warn about the length of the stream: " + recorder.records());
+    }
+
+    @Test
+    @DisplayName("the entries that are too old are trimmed")
+    void theEntriesThatAreTooOldAreTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // an entry of two hours ago, written by hand: the producer never writes an old entry
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xadd(
+                    prefix + TOPIC,
+                    new StreamEntryID(System.currentTimeMillis() - 7_200_000L, 0),
+                    Map.of("body", "old"));
+        }
+
+        // the entries are kept for an hour
+        RedisOptions options = options(Map.of("maxlen-age-seconds", "3600"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            MqMessage message = new MqMessage();
+            message.setTopic(TOPIC);
+            message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
+            producer.send(message);
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(1, entries.size(), "the entry that was too old was not trimmed: " + entries);
+            assertEquals("{\"op\":0}", entries.get(0).getFields().get("body"));
+        }
+    }
+
     private static RedisOptions options(Map<String, String> extra) {
         Map<String, String> values = new java.util.HashMap<>(extra);
         values.put("host", HOST);
@@ -355,6 +451,54 @@ class RedisMqIntegrationTest {
             return true;
         } catch (IOException e) {
             return false;
+        }
+    }
+
+    /**
+     * A handler that keeps the records of the log, so that a test can look at them.
+     *
+     * <p>The warning of the producer about the length of a stream is the only sign the operator
+     * gets that the entries that were not consumed yet are about to be dropped, so it has to be
+     * tested.
+     */
+    private static final class LogRecorder extends Handler {
+
+        private final List<LogRecord> records = new ArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            records.add(record);
+        }
+
+        @Override
+        public void flush() {
+            // nothing to flush
+        }
+
+        @Override
+        public void close() {
+            // nothing to close
+        }
+
+        /**
+         * @param needle the text the warning has to carry
+         * @return whether a warning (or worse) mentions it
+         */
+        boolean warnsAbout(String needle) {
+            for (LogRecord record : records) {
+                if (record.getLevel().intValue() >= Level.WARNING.intValue()
+                        && record.getMessage().contains(needle)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @return the records that were kept
+         */
+        List<LogRecord> records() {
+            return records;
         }
     }
 }
