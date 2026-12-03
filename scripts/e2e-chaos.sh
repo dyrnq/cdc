@@ -547,7 +547,8 @@ cp "$MQ_JAR" "$LIB_DIR/"
 log "preparing the source database and the shared offset table"
 # The source has to send the column names of the position in the binlog: the capture rebuilds the
 # schema of a table from them when the source is ahead of it (a DDL ran while the capture was not
-# reading). Without them the schema guard drops the rows of that window and the data is lost.
+# reading). Without them the capture blocks on the rows of that window: they are not lost,
+# but they are not published either.
 if ! enable_row_metadata; then
   fail "the source does not send the row metadata" \
        "the server did not accept binlog_row_metadata=FULL"
@@ -769,7 +770,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # the status of the capture: the two replicas are merged (the role of the leader, the sum of the
-# counters of the schema guard)
+# counters of the rows that could not be decoded)
 python3 - "$WORK/status-a.json" "$WORK/status-b.json" "$WORK/capture-status.json" <<'PY'
 import json, sys
 

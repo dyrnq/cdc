@@ -12,8 +12,9 @@
 #
 # The column names of a row are not in the binlog: they come from the JDBC metadata, which only
 # knows the schema of the table *now*. When the capture resumes at a position that lies before a
-# DDL (a DDL ran while the capture was not reading), the two do not fit, and the schema guard
-# drops the rows of that window - the data is lost, because the offset moves past them.
+# DDL (a DDL ran while the capture was not reading), the two do not fit, and the capture blocks
+# on the rows of that window - they are not lost (the offset does not move past them), but they
+# are not published either.
 #
 # The binlog knows the columns of its own position, but only when the server sends them: the
 # source has to run with binlog_row_metadata=FULL. The variable is a global one and it applies to
@@ -41,7 +42,7 @@ row_metadata_mode() {
 # The setting is persisted (SET PERSIST): a source that is restarted (the chaos test restarts it)
 # goes back to the default (MINIMAL) otherwise, and the events it writes after the restart carry
 # no column names any more. The capture could not rebuild the schema of a position any more and
-# the schema guard would drop the rows of the window - the data would be lost.
+# would block on the rows of the window - they would not be published either.
 #
 # The result is the exit code of the function: 0 when the source sends the metadata (or when it
 # cannot send it at all), 1 when the server knows the variable but did not accept the setting.

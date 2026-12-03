@@ -180,8 +180,8 @@ psql_root() {
 prepare_source() {
   # The source has to send the column names of the position in the binlog: the capture rebuilds
   # the schema of a table from them when the source is ahead of it (a DDL ran while the capture
-  # was not reading). Without them the schema guard drops the rows of that window and the data
-  # is lost.
+  # was not reading). Without them the capture blocks on the rows of that window: they are not
+  # lost, but they are not published either.
   enable_row_metadata || echo "the source did not accept binlog_row_metadata=FULL" >&2
   mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;

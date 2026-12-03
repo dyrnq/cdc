@@ -491,7 +491,7 @@ def main():
         "--capture-log",
         action="append",
         default=[],
-        help="the log of a capture replica (the events that the schema guard dropped are counted there)",
+        help="the log of a capture replica (the rows that the capture could not decode are counted there)",
     )
     parser.add_argument("--sink-status", default="", help="the /status of the sink")
     parser.add_argument("--chaos-log", default="", help="the log of the chaos")

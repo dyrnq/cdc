@@ -435,8 +435,8 @@ log "installed the backend and the message queue into $LIB_DIR"
 CURRENT_PHASE="the fixture"
 log "preparing the source, the shared offset and the proxies of the coordination"
 # The source has to send the column names of the position in the binlog: the capture rebuilds the
-# schema of a table from them when the source is ahead of it. Without them the schema guard
-# drops the rows of that window and the data is lost.
+# schema of a table from them when the source is ahead of it. Without them the capture blocks on
+# the rows of that window: they are not lost, but they are not published either.
 if ! enable_row_metadata; then
   echo "the source does not send the row metadata (the server did not accept binlog_row_metadata=FULL)" >&2
   exit 1
