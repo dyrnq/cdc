@@ -8,6 +8,7 @@ import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.mq.MqContext;
 import com.dyrnq.cdc.spi.sink.SinkContext;
+import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
 
 /**
  * Configuration of the sink side.
@@ -135,6 +136,27 @@ public class SinkConfig {
     public String deadLetterDir = "./data/dead-letter";
 
     /**
+     * What to do with a change that cannot be landed (a landing that fails for good).
+     *
+     * <p>Such a change is broken for good: retrying it fails in the same way, so the sink must
+     * not retry it for ever — that would block the partition (and with it the whole consumer
+     * group) for ever. The policy decides what happens to it:
+     *
+     * <ul>
+     *     <li>{@code block} (the default): the batch is retried in place, the partition waits for
+     *     an operator. Nothing is lost, but the sink does not move on either;</li>
+     *     <li>{@code skip}: the change is written to the dead letter and skipped, the rest of the
+     *     batch is landed and the offset is committed, so that the partition moves on. The change
+     *     is not lost: it is in the dead letter.</li>
+     * </ul>
+     *
+     * <p>Only a landing that can tell a permanent failure from a transient one can tell the two
+     * apart: a failure that is transient (the destination is down) is always retried, whatever the
+     * policy is.
+     */
+    public String landingPolicy = "block";
+
+    /**
      * Replica identifier, used only to tell replicas apart in logs; when unset the process ID is used.
      */
     public String instanceId = "";
@@ -168,11 +190,27 @@ public class SinkConfig {
      * @return the context of the landing
      */
     public SinkContext toSinkContext(SpiOptions options) {
+        return toSinkContext(options, null);
+    }
+
+    /**
+     * Converts to the context of the landing implementation.
+     *
+     * <p>The options of the implementation are read from the namespace
+     * {@code cdc.sink.sink.options.*}; every implementation only reads the keys it knows.
+     *
+     * @param options the options of the implementation
+     * @param skipped the report of the changes that the implementation drops on purpose, may be
+     *                 {@code null}
+     * @return the context of the landing
+     */
+    public SinkContext toSinkContext(SpiOptions options, SkippedRecordHandler skipped) {
         return new SinkContext(
                 sink.type,
                 mq.groupId,
                 mq.topics == null ? List.of() : new ArrayList<>(mq.topics),
                 mq.topicPattern,
-                options);
+                options,
+                skipped);
     }
 }

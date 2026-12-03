@@ -423,6 +423,14 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 ["the messages polled", sink.get("counters", {}).get("polled", "?")],
                 ["the messages handled", sink.get("counters", {}).get("handled", "?")],
                 ["the processing failures", sink_failures],
+                [
+                    "the messages that could not be decoded",
+                    sink.get("counters", {}).get("poisoned", "?"),
+                ],
+                [
+                    "the changes that could not be landed",
+                    sink.get("counters", {}).get("skipped", "?"),
+                ],
                 ["the offset commits", sink.get("counters", {}).get("commits", "?")],
                 [
                     "the inserts / updates / deletes",

@@ -10,17 +10,20 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
- * The dead letter: the messages that cannot be decoded are written there, so that they are not
- * lost when the sink skips them.
+ * The dead letter: the messages that cannot be decoded and the changes that cannot be landed are
+ * written there, so that they are not lost when the sink skips them.
  *
  * <p>One file per message: the name carries the time, the process and a sequence number, so that
  * the files of two replicas of the same sink do not collide and that they can be sorted by time.
@@ -87,6 +90,32 @@ class DeadLetter {
     }
 
     /**
+     * Writes a change that cannot be landed.
+     *
+     * <p>The file carries the change itself (its operation, its table, its row and its schema),
+     * so that it can be replayed into the destination once the reason of the failure is gone.
+     *
+     * @param record the change
+     * @param error  the reason why it cannot be landed
+     */
+    void write(SinkRecord record, String error) {
+        if (dir == null || record == null) {
+            return;
+        }
+        try {
+            Files.createDirectories(dir);
+            Path file = dir.resolve(name());
+            Files.write(file, content(record, error).getBytes(StandardCharsets.UTF_8));
+            LOG.warning("The change that cannot be landed is written to the dead letter: " + file);
+        } catch (Exception e) {
+            LOG.log(
+                    Level.WARNING,
+                    "The change that cannot be landed could not be written to the dead letter (" + dir + "): "
+                            + e.getMessage());
+        }
+    }
+
+    /**
      * @return the name of the file of a message
      */
     private String name() {
@@ -107,6 +136,7 @@ class DeadLetter {
      */
     private String content(MqMessage message, String error) {
         ObjectNode root = mapper.createObjectNode();
+        root.put("kind", "message");
         root.put("ts", System.currentTimeMillis());
         root.put("topic", message.getTopic());
         if (message.getKey() != null) {
@@ -125,6 +155,56 @@ class DeadLetter {
             String text = text(value);
             root.put("encoding", text == null ? "base64" : "utf-8");
             root.put("value", text == null ? Base64.getEncoder().encodeToString(value) : text);
+        }
+        try {
+            return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(root);
+        } catch (Exception e) {
+            // the mapper only fails on a broken document, which cannot happen here
+            return "{\"error\":\"" + error + "\"}";
+        }
+    }
+
+    /**
+     * Renders the change as a JSON document.
+     *
+     * <p>The row and the schema are written as they are, so that the change can be replayed into
+     * the destination once the reason of the failure is gone.
+     *
+     * @param record the change
+     * @param error  the reason why it cannot be landed
+     * @return the JSON
+     */
+    private String content(SinkRecord record, String error) {
+        ObjectNode root = mapper.createObjectNode();
+        root.put("kind", "record");
+        root.put("ts", System.currentTimeMillis());
+        root.put("topic", record.topic());
+        root.put("key", record.key());
+        root.put("op", record.op() == null ? "" : record.op().name().toLowerCase(Locale.ROOT));
+        root.put("db", record.database());
+        root.put("table", record.table());
+        root.put("eventTs", record.ts());
+        root.put("error", error);
+        ObjectNode row = root.putObject("row");
+        for (Map.Entry<String, Object> e : record.row().entrySet()) {
+            Object value = e.getValue();
+            if (value == null) {
+                row.putNull(e.getKey());
+            } else {
+                // the value is written as it is: a number stays a number
+                row.putPOJO(e.getKey(), value);
+            }
+        }
+        try {
+            JsonNode schema = mapper.valueToTree(record.schema());
+            if (schema == null) {
+                root.putNull("schema");
+            } else {
+                root.set("schema", schema);
+            }
+        } catch (Exception e) {
+            // the schema is a nice-to-have: the change is written anyway
+            root.put("schema", String.valueOf(record.schema()));
         }
         try {
             return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(root);

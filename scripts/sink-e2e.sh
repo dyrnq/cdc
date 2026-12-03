@@ -20,10 +20,13 @@
 #   9. the sink commits its offsets;
 #  10. a message that cannot be decoded (a poison message) does not block the partition: it is
 #      skipped, counted, written to the dead letter, and the messages behind it land all the same.
-#  11. two sinks of the same consumer group share the work: every message of the group is handled
+#  11. a change that cannot be landed (a value that is too long for the column of the
+#      destination) does not block the partition either: it goes to the dead letter, it is
+#      counted, and the changes behind it land all the same.
+#  12. two sinks of the same consumer group share the work: every message of the group is handled
 #      by exactly one of them;
-#  12. a member of the group that dies does not stop the group: the other one goes on;
-#  13. the messages that a dead member had read but not acknowledged are taken over by the
+#  13. a member of the group that dies does not stop the group: the other one goes on;
+#  14. the messages that a dead member had read but not acknowledged are taken over by the
 #      survivors: no row is lost.
 #
 # A markdown summary of the run is rendered at the end: the checks, the state of the processes and
@@ -87,6 +90,11 @@ DEAD_LETTER="$WORK/dead-letter"
 # expects the default: with 'block' the partition waits for an operator, the messages behind the
 # poison message do not land and the test fails (that is what it is there for).
 POISON_POLICY=${POISON_POLICY:-skip}
+# What the sinks do with a change that cannot be landed: skip (the change goes to the dead letter
+# and the partition moves on) or block (the partition waits for an operator). The test uses 'skip':
+# the change that cannot be landed is the one the test publishes, and the partition has to move on
+# past it.
+LANDING_POLICY=${LANDING_POLICY:-skip}
 
 MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
 MYSQL_PORT=${MYSQL_PORT:-3306}
@@ -389,6 +397,22 @@ poisoned_count() {
   echo "$count"
 }
 
+# Waits until a sink counted at least <want> changes that it skipped (the changes that could not
+# be landed): wait_for_skipped <port> <want> <timeout>
+wait_for_skipped() {
+  local port="$1" want="$2" timeout="$3"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    local count
+    count=$(sink_counter "$port" skipped)
+    if [ -n "$count" ] && [ "$count" -ge "$want" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 # The number of the messages that the capture wrote into the queue: published_count
 published_count() {
   local count
@@ -448,6 +472,29 @@ redis_xadd() {
     args+=(--header "$header")
   done
   python3 "$REDIS_SCRIPT" "${args[@]}" 2>/dev/null || true
+}
+
+# Writes a message with a key into a stream of the queue:
+# redis_xadd_keyed <key> <message-key> <body> [name=value ...]
+# The id of the new entry comes out.
+redis_xadd_keyed() {
+  local key="$1" message_key="$2" body="$3"
+  shift 3
+  local args=(xadd --host "$REDIS_HOST" --port "$REDIS_PORT" --key "$key" --body "$body"
+              --message-key "$message_key")
+  local header
+  for header in "$@"; do
+    args+=(--header "$header")
+  done
+  python3 "$REDIS_SCRIPT" "${args[@]}" 2>/dev/null || true
+}
+
+# The value of a field of the newest entry of a stream that carries it:
+# stream_field <key> <field>
+# The value comes out, empty when no entry carries the field.
+stream_field() {
+  python3 "$REDIS_SCRIPT" stream --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --key "$1" --field "$2" 2>/dev/null | tail -1
 }
 
 # Reads the entries of a stream as a member of a consumer group: the entries are delivered to the
@@ -615,6 +662,7 @@ start_sink_mysql() {
     "--cdc.sink.sink.options.schema=$DEST"
     --cdc.sink.dead-letter-dir="$DEAD_LETTER"
     --cdc.sink.poison-policy="$POISON_POLICY"
+    --cdc.sink.landing-policy="$LANDING_POLICY"
     --cdc.sink.instance-id="$instance"
   )
   if [ -n "$consumer" ]; then
@@ -779,6 +827,7 @@ CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_PG" "$SINK_LAUNCHER" \
   --cdc.sink.sink.options.apply-ddl=true \
   --cdc.sink.dead-letter-dir="$DEAD_LETTER" \
   --cdc.sink.poison-policy="$POISON_POLICY" \
+  --cdc.sink.landing-policy="$LANDING_POLICY" \
   --cdc.sink.instance-id=sink-e2e-postgresql \
   > "$WORK/sink-postgresql.log" 2>&1 &
 PG_SINK_PID=$!
@@ -984,7 +1033,124 @@ PG_NOTE=$(psql_root -t -A -c "SELECT note FROM \"$DEST\".\"$TABLE\" WHERE order_
 write_workload
 
 # ---------------------------------------------------------------------------
-# 6. two sinks of the same consumer group
+# 6. a change that cannot be landed
+# ---------------------------------------------------------------------------
+# The change is written into the stream of the table directly, the way the poison message is: it
+# is a change of this protocol (the sink decodes it), but its value does not fit the column of
+# the destination (the column of the source is a VARCHAR(64) and the value is longer), so it can
+# never land. Such a change is broken for good, so retrying it never succeeds and it must not
+# block the partition: the change that is published behind it has to land all the same.
+#
+# The sinks run with the policy 'skip' (cdc.sink.landing-policy): the change goes to the dead
+# letter, the rest of the batch is landed and the offset is committed.
+log "publishing a change that cannot be landed"
+
+# the schema of the source: the change has to carry it, otherwise the sink does not know the
+# type of the column of the destination (and it would build a column that fits the value)
+SOURCE_SCHEMA=$(stream_field "$REDIS_PREFIX$MAIN_TOPIC" "cdc.schema")
+if [ -n "$SOURCE_SCHEMA" ]; then
+  info "the schema of the source was read"
+else
+  fail "the schema of the source was read" \
+       "the stream $REDIS_PREFIX$MAIN_TOPIC carries no cdc.schema header"
+fi
+
+# a value that is longer than the column of the destination (VARCHAR(64))
+LONG_VALUE=$(python3 -c "print('x' * 200)")
+NOW_MS=$(date +%s)000
+BAD_BODY="{\"op\":0,\"row\":{\"id\":900001,\"order_no\":\"SINK-BAD\",\"amount\":0,\"qty\":0,\"note\":\"$LONG_VALUE\",\"f_ts\":$NOW_MS}}"
+BAD_ID=$(redis_xadd_keyed "$REDIS_PREFIX$MAIN_TOPIC" "SINK-BAD-900001" "$BAD_BODY" \
+  "cdc.db=$DB" "cdc.table=$TABLE" "cdc.ts=$NOW_MS" "cdc.schema=$SOURCE_SCHEMA")
+if [ -n "$BAD_ID" ]; then
+  info "the change that cannot be landed is $BAD_ID"
+else
+  fail "the change that cannot be landed was published" \
+       "the change could not be written into the stream of $MAIN_TOPIC"
+fi
+BAD_MS=${BAD_ID%%-*}
+
+# the sinks have to skip it: the counter of the skipped changes grows
+if wait_for_skipped "$SINK_PORT" 1 120 && wait_for_skipped "$PG_SINK_PORT" 1 120; then
+  pass "the sinks skipped the change that cannot be landed" \
+       "MySQL: $(sink_counter "$SINK_PORT" skipped), PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+else
+  fail "the sinks did not skip the change that cannot be landed" \
+       "MySQL: $(sink_counter "$SINK_PORT" skipped), PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+fi
+
+# the change is in the dead letter, so that it is not lost: the file holds the change itself, so
+# that it can be replayed into the destination once the reason of the failure is gone
+DEAD_RECORDS=$(cat "$DEAD_LETTER"/*.json 2>/dev/null | grep -c '"kind" : "record"' || true)
+DEAD_BAD=$(cat "$DEAD_LETTER"/*.json 2>/dev/null | grep -c 'SINK-BAD' || true)
+if [ "$DEAD_RECORDS" -ge 1 ] && [ "$DEAD_BAD" -ge 1 ]; then
+  pass "the change that cannot be landed is in the dead letter" \
+       "$DEAD_RECORDS changes in $DEAD_LETTER"
+else
+  fail "the change that cannot be landed is not in the dead letter" \
+       "$DEAD_RECORDS changes in $DEAD_LETTER"
+fi
+
+# the position moved past the change that could not be landed: the partition is not blocked
+MYSQL_POSITION=$(committed_position "$SINK_PORT" "$MAIN_TOPIC")
+PG_POSITION=$(committed_position "$PG_SINK_PORT" "$MAIN_TOPIC")
+if [ -n "$MYSQL_POSITION" ] && [ -n "$BAD_MS" ] && [ "$MYSQL_POSITION" -ge "$BAD_MS" ]; then
+  pass "the sink of MySQL committed its position past the change that cannot be landed" \
+       "the position is $MYSQL_POSITION, the change was $BAD_ID"
+else
+  fail "the sink of MySQL did not commit its position past the change that cannot be landed" \
+       "the position is $MYSQL_POSITION, the change was $BAD_ID"
+fi
+if [ -n "$PG_POSITION" ] && [ -n "$BAD_MS" ] && [ "$PG_POSITION" -ge "$BAD_MS" ]; then
+  pass "the sink of PostgreSQL committed its position past the change that cannot be landed" \
+       "the position is $PG_POSITION, the change was $BAD_ID"
+else
+  fail "the sink of PostgreSQL did not commit its position past the change that cannot be landed" \
+       "the position is $PG_POSITION, the change was $BAD_ID"
+fi
+
+# the change behind it lands: the note of the row is the one of the last update
+PUBLISHED=$(published_count)
+mysql_root "$DB" -e "UPDATE $TABLE SET note='after-unlandable' WHERE order_no='SINK-01';"
+if wait_for_published $(( PUBLISHED + 1 )) 60; then
+  info "the message behind the change that cannot be landed is published"
+else
+  fail "the capture published the message behind the change that cannot be landed" \
+       "the capture published $(published_count) of $(( PUBLISHED + 1 )) messages"
+fi
+
+DEADLINE=$(( $(date +%s) + 120 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  MYSQL_NOTE=$(mysql_root -N -B "$DEST" -e "SELECT note FROM $TABLE WHERE order_no='SINK-01';")
+  PG_NOTE=$(psql_root -t -A -c "SELECT note FROM \"$DEST\".\"$TABLE\" WHERE order_no='SINK-01';")
+  [ "$MYSQL_NOTE" = "after-unlandable" ] && [ "$PG_NOTE" = "after-unlandable" ] && break
+  sleep 1
+done
+[ "$MYSQL_NOTE" = "after-unlandable" ] \
+  && pass "the message behind the change that cannot be landed landed in MySQL" \
+       "the note is $MYSQL_NOTE" \
+  || fail "the message behind the change that cannot be landed did not land in MySQL" \
+          "the note is $MYSQL_NOTE"
+[ "$PG_NOTE" = "after-unlandable" ] \
+  && pass "the message behind the change that cannot be landed landed in PostgreSQL" \
+       "the note is $PG_NOTE" \
+  || fail "the message behind the change that cannot be landed did not land in PostgreSQL" \
+          "the note is $PG_NOTE"
+
+# the change that could not be landed is not in the destinations: it was skipped, not written
+MYSQL_BAD=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE WHERE order_no='SINK-BAD';")
+PG_BAD=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE order_no='SINK-BAD';")
+[ "$MYSQL_BAD" = "0" ] && pass "the change that could not be landed is not in MySQL" \
+                         "SINK-BAD is not there" \
+                      || fail "the change that could not be landed landed in MySQL" \
+                             "$MYSQL_BAD rows hold SINK-BAD"
+[ "$PG_BAD" = "0" ] && pass "the change that could not be landed is not in PostgreSQL" \
+                      "SINK-BAD is not there" \
+                   || fail "the change that could not be landed landed in PostgreSQL" \
+                          "$PG_BAD rows hold SINK-BAD"
+write_workload
+
+# ---------------------------------------------------------------------------
+# 7. two sinks of the same consumer group
 # ---------------------------------------------------------------------------
 # The second sink of the MySQL landing is a member of the same consumer group as the first one:
 # the two of them share the work, and a message of the group is handled by exactly one of them.
@@ -1083,7 +1249,7 @@ publish_and_check "$GROUP_ROWS" "GROUP-B" "$BEFORE" \
   "the member of the group that came back handled the work of the group"
 
 # ---------------------------------------------------------------------------
-# 7. the entries that a dead member of the group left behind
+# 8. the entries that a dead member of the group left behind
 # ---------------------------------------------------------------------------
 # The last member of the group dies, and a consumer that is not a member of the sink reads the
 # entries that are published: they stay in the pending list of the group, and the member that
@@ -1159,7 +1325,7 @@ fi
 write_workload
 
 # ---------------------------------------------------------------------------
-# 8. the verification
+# 9. the verification
 # ---------------------------------------------------------------------------
 log "comparing the rows of the source with the rows of the destinations"
 SOURCE_ROWS=$(mysql_root -N -B "$DB" -e "SELECT CONCAT_WS('|', id, order_no, amount, qty, COALESCE(note, '#NULL#'), COALESCE(extra, '#NULL#')) FROM $TABLE ORDER BY id;")
@@ -1299,7 +1465,7 @@ MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHER
                                         || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
-# 9. the positions
+# 10. the positions
 # ---------------------------------------------------------------------------
 log "checking the committed positions"
 POSITIONS=$(json_get "localhost:$SINK_PORT/offsets" positions)

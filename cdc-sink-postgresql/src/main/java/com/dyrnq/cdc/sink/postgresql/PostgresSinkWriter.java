@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink.postgresql;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Logger;
@@ -12,6 +13,7 @@ import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
 import com.dyrnq.cdc.sink.jdbc.WritePlan;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
 
 /**
  * The landing of the changes into a PostgreSQL.
@@ -54,7 +56,7 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
      * @throws Exception when the options are wrong or the destination cannot be reached
      */
     public PostgresSinkWriter(SinkContext context) throws Exception {
-        this(PostgresSinkOptions.from(context.options()));
+        this(PostgresSinkOptions.from(context.options()), context.skipped());
     }
 
     /**
@@ -64,7 +66,18 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
      * @throws Exception when the options are wrong or the destination cannot be reached
      */
     protected PostgresSinkWriter(PostgresSinkOptions options) throws Exception {
-        super(options.jdbc());
+        this(options, null);
+    }
+
+    /**
+     * Creates the landing.
+     *
+     * @param options the options of the landing
+     * @param skipped the report of the changes that are skipped, {@code null} when there is none
+     * @throws Exception when the options are wrong or the destination cannot be reached
+     */
+    protected PostgresSinkWriter(PostgresSinkOptions options, SkippedRecordHandler skipped) throws Exception {
+        super(options.jdbc(), skipped);
         this.pgOptions = options;
         LOG.info("The PostgreSQL landing is ready: " + options.describe());
     }
@@ -86,7 +99,7 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
     }
 
     @Override
-    protected void flush(Connection conn, String schema, String table, List<Action> pending) throws SQLException {
+    protected void flush(Connection conn, String schema, String table, List<Action> pending) throws Exception {
         if (!pgOptions.copy() || options.errorSkip() || pending.size() < pgOptions.copyThreshold()) {
             // the rows are written one by one: the policy of the errors needs the savepoints
             super.flush(conn, schema, table, pending);
@@ -101,13 +114,16 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
      * <p>The rows are copied into a temporary table and moved to the destination with an upsert:
      * {@code COPY} cannot do an upsert by itself.
      *
+     * <p>When the copy fails, the rows are written one by one, so that the row that does not fit
+     * the destination is found (the same way as the generic landing does).
+     *
      * @param conn    the connection to the destination
      * @param schema  the schema of the destination
      * @param table   the table of the destination
      * @param pending the rows to write
-     * @throws SQLException when the rows cannot be written
+     * @throws Exception when the rows cannot be written
      */
-    private void copy(Connection conn, String schema, String table, List<Action> pending) throws SQLException {
+    private void copy(Connection conn, String schema, String table, List<Action> pending) throws Exception {
         WritePlan plan = pending.get(0).plan;
         String qualified = dialect.qualifiedName(schema, table);
         String staging = "cdc_staging_" + (++stagingCounter);
@@ -121,12 +137,35 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
         }
         String data = CopyWriter.text(plan.columns, records);
         LOG.info("The rows are read with COPY: " + records.size() + " rows in " + staging);
-        execute(conn, "CREATE TEMP TABLE " + staging + " (LIKE " + qualified + ") ON COMMIT DROP");
-        long copied = CopyWriter.copy(conn, staging, columns, data);
-        if (copied != records.size()) {
-            throw new SQLException("Only " + copied + " rows of " + records.size() + " were copied into " + staging);
+        Savepoint batch = null;
+        try {
+            batch = conn.setSavepoint();
+        } catch (SQLException e) {
+            // the driver does not know the savepoints: the batch is written as it is
+            LOG.fine("The connection does not support the savepoints: " + e.getMessage());
         }
-        execute(conn, insertSql(qualified, staging, plan));
+        try {
+            execute(conn, "CREATE TEMP TABLE " + staging + " (LIKE " + qualified + ") ON COMMIT DROP");
+            long copied = CopyWriter.copy(conn, staging, columns, data);
+            if (copied != records.size()) {
+                throw new SQLException(
+                        "Only " + copied + " rows of " + records.size() + " were copied into " + staging);
+            }
+            execute(conn, insertSql(qualified, staging, plan));
+        } catch (SQLException e) {
+            if (batch != null) {
+                try {
+                    // the transaction may be aborted (PostgreSQL): it has to be usable again
+                    // before the rows are written one by one
+                    conn.rollback(batch);
+                } catch (SQLException ignored) {
+                    // the transaction is rolled back by the caller anyway
+                }
+            }
+            // the row that does not fit the destination has to be found
+            String sql = dialect.upsertSql(qualified, plan.columnNames(), plan.keyColumns);
+            throw locate(conn, sql, pending, e);
+        }
     }
 
     /**

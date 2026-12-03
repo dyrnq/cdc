@@ -26,6 +26,16 @@ import java.util.List;
  * implementation that landed a part of the batch before the failure therefore sees that part
  * twice — which is exactly why it has to be idempotent.
  *
+ * <p><b>A failure that is permanent</b>: an implementation that can tell that a change will never
+ * land (a value that is too long for the column, a constraint that is broken, a column that does
+ * not exist) throws {@link NonRetryableException} with the change that cannot be landed. The sink
+ * then applies its landing policy: it waits for an operator (the default, nothing is lost) or it
+ * writes the change to the dead letter and goes on with the rest of the batch.
+ *
+ * <p><b>A change that is dropped</b>: an implementation that skips a change on purpose (its own
+ * policy says so) reports it to the {@link SkippedRecordHandler} of its {@link SinkContext}, so
+ * that the change is written to the dead letter: a change that is dropped has to be found again.
+ *
  * <p><b>The DDL</b>: a DDL is a change like any other one ({@link SinkRecord#isDdl()}, the
  * statement is in {@link SinkRecord#ddl()}). An implementation that cannot apply it (a database
  * that does not accept the statement, a destination that only stores rows) can ignore it; an

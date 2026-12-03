@@ -52,7 +52,7 @@ class MessageDecoderTest {
         SinkConfig config = new SinkConfig();
         config.poisonPolicy = policy;
         config.deadLetterDir = dir == null ? "" : dir.toString();
-        return new MessageDecoder(config);
+        return new MessageDecoder(config, new DeadLetter(config.deadLetterDir));
     }
 
     /**

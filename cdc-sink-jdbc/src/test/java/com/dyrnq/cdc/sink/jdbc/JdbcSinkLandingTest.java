@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -23,8 +24,10 @@ import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.TableSchemaInfo;
 import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
 
 /**
  * Tests of the landing into a JDBC database.
@@ -69,6 +72,11 @@ class JdbcSinkLandingTest {
     }
 
     private static JdbcSinkWriter writer(TestDatabases.Database database, String... options) throws Exception {
+        return writer(database, null, options);
+    }
+
+    private static JdbcSinkWriter writer(
+            TestDatabases.Database database, SkippedRecordHandler skipped, String... options) throws Exception {
         Map<String, String> values = new LinkedHashMap<>();
         values.put("url", database.url());
         values.put("username", database.username());
@@ -77,7 +85,7 @@ class JdbcSinkLandingTest {
         for (int i = 0; i < options.length; i += 2) {
             values.put(options[i], options[i + 1]);
         }
-        SinkContext context = new SinkContext("jdbc", "test", List.of(), "", SpiOptions.of(values));
+        SinkContext context = new SinkContext("jdbc", "test", List.of(), "", SpiOptions.of(values), skipped);
         return new JdbcSinkWriter(context);
     }
 
@@ -281,6 +289,70 @@ class JdbcSinkLandingTest {
         }
         // the row that did not fit is skipped, the other one is written
         assertEquals(2, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a row that does not fit is a permanent failure, the sink is told which one it is")
+    void aRowThatDoesNotFitIsPermanent(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(
+                            change(
+                                    OpType.INSERT,
+                                    "t_order",
+                                    row(2L, LONG_NAME, "10.50", "2024-01-15T10:20:30.123Z"),
+                                    ORDER,
+                                    "2"),
+                            change(
+                                    OpType.INSERT,
+                                    "t_order",
+                                    row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                                    ORDER,
+                                    "3"))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+            SinkRecord broken = ((NonRetryableException) failure).record();
+            assertNotNull(broken, "the failure does not carry the change that cannot be landed");
+            assertEquals("2", broken.key(), "the failure carries the wrong change: " + broken.summary());
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the row that is skipped is reported to the sink, so that it is not lost")
+    void theSkippedRowIsReported(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        List<SinkRecord> reported = new ArrayList<>();
+        try (JdbcSinkWriter writer =
+                writer(database, (record, reason) -> reported.add(record), "error-policy", "skip")) {
+            writer.write(List.of(
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(2L, LONG_NAME, "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "2"),
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "3")));
+        }
+        assertEquals(1, reported.size(), "the skipped row was not reported: " + reported.size());
+        assertEquals(
+                "2",
+                reported.get(0).key(),
+                "the wrong row was reported: " + reported.get(0).summary());
+        // the row that fits is written
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
     }
 
     /**

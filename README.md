@@ -459,7 +459,8 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.sink.retry-backoff-ms`     | `1000`           | the base backoff used to retry a failed processing (exponential backoff, capped at 30s)       |
 | `cdc.sink.progress-log-interval-ms` | `60000`      | how often the progress line is written to the log (ms), `0` switches it off                  |
 | `cdc.sink.poison-policy`        | `skip`           | what to do with a message that cannot be decoded (a poison message): `skip` (the default: it is logged, counted and skipped, so that the partition is not blocked) or `block` (the batch is retried in place, the partition waits for an operator) |
-| `cdc.sink.dead-letter-dir`      | `./data/dead-letter` | the directory of the dead letter: a message that cannot be decoded is written there (one file per message), so that it is not lost when the sink skips it; empty -> the message is only logged and counted |
+| `cdc.sink.landing-policy`       | `block`          | what to do with a change that cannot be landed (a landing that fails for good): `block` (the default: the batch is retried in place, the partition waits for an operator) or `skip` (the change goes to the dead letter, the rest of the batch is landed and the offset is committed) |
+| `cdc.sink.dead-letter-dir`      | `./data/dead-letter` | the directory of the dead letter: a message that cannot be decoded and a change that cannot be landed are written there (one file per message), so that they are not lost when the sink skips them; empty -> they are only logged and counted |
 
 ---
 
@@ -1687,6 +1688,35 @@ public class JdbcSinkWriter implements SinkWriter {
 }
 ```
 
+A landing that can tell a permanent failure from a transient one says so: it throws a
+`NonRetryableException` with the change that cannot be landed. The sink then applies its landing
+policy (`cdc.sink.landing-policy`): it waits for an operator (the default, nothing is lost) or it
+writes the change to the dead letter and goes on with the rest of the batch.
+
+```java
+public class IcebergSinkWriter implements SinkWriter {
+
+    @Override
+    public void write(List<SinkRecord> records) throws Exception {
+        for (SinkRecord record : records) {
+            try {
+                upsert(record.database(), record.table(), record.key(), record.row());
+            } catch (ValueTooLongException e) {
+                // the change will never land: the sink puts it aside
+                throw new NonRetryableException(record, "the value is too long: " + e.getMessage(), e);
+            }
+        }
+    }
+}
+```
+
+A landing that skips a change on purpose reports it to the sink, so that the change is written to
+the dead letter instead of being lost:
+
+```java
+context.skipped().onSkipped(record, "the row does not fit the destination");
+```
+
 The name of an unknown type is rejected with the list of the types that are on the classpath:
 
 ```text
@@ -1725,7 +1755,7 @@ sink (default 8091):
 | Endpoint       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /health`  | liveness probe                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded), the last message, the last poison message (`lastPoison`), the landing in use (`sink.type`) and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
+| `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded, `decodeFailures`, the batches that waited for an operator, and `skipped`, the changes that could not be landed and were put aside), the last message, the last poison message (`lastPoison`), the last change that was put aside (`lastSkipped`), the landing in use (`sink.type`) and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
 | `GET /offsets` | the progress of the consumer group: `committed` (the offsets of the partitions — Kafka goes through the AdminClient, the Redis Streams have no offset at all, so they return nothing instead of a number that only looks like one), `positions` (the position of the group per topic: the id of the last acknowledged entry for the Redis Streams, `partition:offset` for Kafka, `queueId:offset` for RocketMQ) and `pending` (the messages that were delivered but not acknowledged yet, the window that a crash would replay). The read waits at most 10s for the broker: when the broker does not answer, the endpoint answers with an empty map and an `error` field instead of hanging|
 | `POST /pause`  | pause consuming (nothing is polled and no offset is committed while paused; the batch that has been polled but not processed is kept and is processed after the resume). **Pausing for longer than Kafka's `max.poll.interval.ms` (10 minutes) gets you kicked out of the consumer group and triggers a rebalance**, you rejoin after the resume and duplicate consumption may occur in the meantime (it does not affect correctness, only duplicates) |
 | `POST /resume` | resume consuming                                                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -1784,9 +1814,33 @@ The dead letter holds the topic, the key, the headers, the reason and the payloa
 (base64 when the payload is not text), so that a message can be looked at and replayed by hand.
 
 **A landing that fails is not a poison message**: it is retried in place, because the failure may
-be transient (the destination is down) and the data must not be lost. The rows that cannot be
-written at all are handled by the landing itself (`error-policy`, see
-[the landings of the sink](#the-landings-of-the-sink)).
+be transient (the destination is down) and the data must not be lost. A failure that is permanent
+is handled by the landing policy, see
+[a change that cannot be landed](#a-change-that-cannot-be-landed).
+
+### A change that cannot be landed
+
+A landing that fails is not a poison message: the failure may be transient (the destination is
+down, a lock is held), and the data must not be lost. The sink therefore retries the batch in
+place, without committing the offset.
+
+Some failures are **permanent** though: a value that is too long for the column, a constraint that
+is broken, a column that does not exist any more. They fail in the same way on every attempt, so
+retrying them for ever blocks the partition — and with it the whole consumer group.
+
+A landing that tells the two apart says so: it throws a `NonRetryableException` with the change
+that cannot be landed (the JDBC landing writes the rows one by one, each of them in a savepoint,
+so that it can tell the sink which row does not fit the destination). The
+`cdc.sink.landing-policy` then decides what happens to it:
+
+| Policy | What happens |
+| --- | --- |
+| `block` (the default) | the batch is retried in place: the partition waits for an operator. Nothing is lost, but the sink does not move on either |
+| `skip` | the change is written to the dead letter (a file with `kind: record`: the operation, the table, the row and the schema of the change), the rest of the batch is landed and the offset is committed, so that the partition moves on. The change is counted (`counters.skipped` of `/status`) |
+
+A failure that is **transient** is never skipped, whatever the policy is: the destination comes
+back and the rows are not lost. A landing that does not tell the two apart (it cannot say whether
+the destination is down or the row is broken) waits in place, whatever the policy is.
 
 ### Backpressure
 
@@ -2072,6 +2126,14 @@ reach the operator.
     partition waits for an operator instead (nothing is lost, but the sink does not move on
     either). A message of this kind is usually a message of another protocol or of a capture of a
     very different version.
+21. **A change that cannot be landed waits for an operator by default**: the sink retries the
+    batch in place, because the failure may be transient (the destination is down) and the data
+    must not be lost. A failure that is permanent (a value that is too long for the column, a
+    constraint that is broken) therefore blocks the partition until an operator intervenes — with
+    `cdc.sink.landing-policy=skip` the change goes to the dead letter instead, the rest of the
+    batch is landed and the offset moves on. Only a landing that tells a permanent failure from a
+    transient one can do that; the JDBC landing does (it writes the rows one by one, each of them
+    in a savepoint, to find the row that does not fit the destination).
 
 ---
 

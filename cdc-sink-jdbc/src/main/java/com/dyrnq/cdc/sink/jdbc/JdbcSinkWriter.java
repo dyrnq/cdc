@@ -21,9 +21,11 @@ import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.RowConstants;
 import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.dyrnq.cdc.spi.sink.SinkWriter;
+import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
 
 /**
  * The landing of the changes into a JDBC database.
@@ -59,7 +61,16 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  *
  * <p>{@code error-policy=skip} changes the granularity: the rows are written one by one, each of
  * them in a savepoint, and the row that fails is logged and skipped. The rest of the batch is
- * committed as usual.
+ * committed as usual. The skipped row is reported to the sink, so that it is written to the dead
+ * letter.
+ *
+ * <p><b>A failure that is permanent</b>: a row that does not fit the destination (a value that is
+ * too long, a constraint that is broken) fails in the same way on every attempt. The landing finds
+ * it (the rows are written one by one when the batch fails) and throws a
+ * {@link NonRetryableException} with it, so that the sink can apply its landing policy: it waits
+ * for an operator or it writes the row to the dead letter and goes on with the rest of the batch.
+ * A failure that is transient (the destination is down, a lock is held) is never classified as
+ * permanent: the whole batch is retried, so that no row is lost.
  */
 public class JdbcSinkWriter implements SinkWriter {
 
@@ -91,6 +102,12 @@ public class JdbcSinkWriter implements SinkWriter {
     protected final WritePlanner planner;
 
     /**
+     * The report of the changes that are skipped: they are written to the dead letter by the
+     * sink.
+     */
+    protected final SkippedRecordHandler skipped;
+
+    /**
      * The tables of the destination, by name; the metadata is read once and kept until the
      * schema of the source changes.
      */
@@ -110,7 +127,7 @@ public class JdbcSinkWriter implements SinkWriter {
      * @throws Exception when the options are wrong or the destination cannot be reached
      */
     public JdbcSinkWriter(SinkContext context) throws Exception {
-        this(JdbcSinkOptions.from(context.options()));
+        this(JdbcSinkOptions.from(context.options()), context.skipped());
     }
 
     /**
@@ -120,7 +137,19 @@ public class JdbcSinkWriter implements SinkWriter {
      * @throws Exception when the options are wrong or the destination cannot be reached
      */
     protected JdbcSinkWriter(JdbcSinkOptions options) throws Exception {
+        this(options, null);
+    }
+
+    /**
+     * Creates the landing.
+     *
+     * @param options the options of the landing
+     * @param skipped the report of the changes that are skipped, {@code null} when there is none
+     * @throws Exception when the options are wrong or the destination cannot be reached
+     */
+    protected JdbcSinkWriter(JdbcSinkOptions options, SkippedRecordHandler skipped) throws Exception {
         this.options = options;
+        this.skipped = skipped == null ? SkippedRecordHandler.NOOP : skipped;
         this.connection = connect(options);
         this.dialect = detectDialect(this.connection, options);
         this.binder = new ValueBinder(dialect);
@@ -337,28 +366,22 @@ public class JdbcSinkWriter implements SinkWriter {
      * @param pending the rows to write
      * @throws SQLException when the rows cannot be written
      */
-    protected void flush(Connection conn, String schema, String table, List<Action> pending) throws SQLException {
+    protected void flush(Connection conn, String schema, String table, List<Action> pending) throws Exception {
         if (pending.isEmpty()) {
             return;
         }
         WritePlan plan = pending.get(0).plan;
         String sql = dialect.upsertSql(dialect.qualifiedName(schema, table), plan.columnNames(), plan.keyColumns);
         if (options.errorSkip()) {
-            // the rows are written one by one: a row that fails is rolled back to its savepoint
-            // and skipped, the other rows are kept
-            try (PreparedStatement statement = conn.prepareStatement(sql)) {
-                for (Action action : pending) {
-                    Savepoint savepoint = conn.setSavepoint();
-                    try {
-                        bindRow(statement, action);
-                        statement.executeUpdate();
-                    } catch (SQLException e) {
-                        conn.rollback(savepoint);
-                        LOG.log(Level.SEVERE, "The row is skipped: " + action.record.summary(), e);
-                    }
-                }
-            }
+            skipBrokenRows(conn, sql, pending);
             return;
+        }
+        Savepoint batch = null;
+        try {
+            batch = conn.setSavepoint();
+        } catch (SQLException e) {
+            // the driver does not know the savepoints: the batch is written as it is
+            LOG.fine("The connection does not support the savepoints: " + e.getMessage());
         }
         try (PreparedStatement statement = conn.prepareStatement(sql)) {
             for (Action action : pending) {
@@ -366,7 +389,100 @@ public class JdbcSinkWriter implements SinkWriter {
                 statement.addBatch();
             }
             statement.executeBatch();
+        } catch (SQLException e) {
+            // The batch failed: the row that is broken has to be found, so that the sink can be
+            // told that it will never land.
+            if (batch != null) {
+                try {
+                    // the transaction may be aborted (PostgreSQL): it has to be usable again
+                    // before the rows are written one by one
+                    conn.rollback(batch);
+                } catch (SQLException ignored) {
+                    // the transaction is rolled back by the caller anyway
+                }
+            }
+            throw locate(conn, sql, pending, e);
         }
+    }
+
+    /**
+     * Writes the rows one by one, each of them in a savepoint.
+     *
+     * <p>This is the policy {@code error-policy=skip}: a row that fails is rolled back to its
+     * savepoint and skipped, the other rows are kept. A failure that is transient (the
+     * destination is down) is not skipped: the whole batch is retried, because the destination
+     * comes back and the rows are not lost.
+     *
+     * @param conn    the connection to the destination
+     * @param sql     the statement that writes the rows
+     * @param pending the rows to write
+     * @throws Exception when the rows cannot be written
+     */
+    private void skipBrokenRows(Connection conn, String sql, List<Action> pending) throws Exception {
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            for (Action action : pending) {
+                Savepoint savepoint = conn.setSavepoint();
+                try {
+                    bindRow(statement, action);
+                    statement.executeUpdate();
+                } catch (SQLException e) {
+                    conn.rollback(savepoint);
+                    if (!SqlErrors.isPermanent(e)) {
+                        // the destination is down or busy: the row is not lost, the batch is
+                        // written again
+                        throw e;
+                    }
+                    LOG.log(Level.SEVERE, "The row is skipped: " + action.record.summary(), e);
+                    // the row is dropped: it is written to the dead letter, so that it is not lost
+                    skipped.onSkipped(action.record, e.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * Finds the row that does not fit the destination.
+     *
+     * <p>The rows are written one by one, each of them in a savepoint: the row that fails is the
+     * one that is broken for good. When every row can be written, the failure was not a row (a
+     * deadlock of the batch, a connection that broke), and the failure of the batch is thrown.
+     *
+     * @param conn    the connection to the destination
+     * @param sql     the statement that writes the rows
+     * @param pending the rows to write
+     * @param failure the failure of the batch
+     * @return the failure to throw
+     */
+    protected Exception locate(Connection conn, String sql, List<Action> pending, SQLException failure) {
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            for (Action action : pending) {
+                Savepoint savepoint;
+                try {
+                    savepoint = conn.setSavepoint();
+                } catch (SQLException e) {
+                    // the driver does not know the savepoints: the broken row cannot be found,
+                    // the failure of the batch is thrown
+                    LOG.fine("The connection does not support the savepoints: " + e.getMessage());
+                    return failure;
+                }
+                try {
+                    bindRow(statement, action);
+                    statement.executeUpdate();
+                } catch (SQLException e) {
+                    conn.rollback(savepoint);
+                    if (SqlErrors.isPermanent(e)) {
+                        return new NonRetryableException(
+                                action.record, "the change cannot be landed: " + e.getMessage(), e);
+                    }
+                    // the failure is transient: the whole batch is written again
+                    return e;
+                }
+            }
+        } catch (SQLException e) {
+            return e;
+        }
+        // every row could be written on its own: the failure of the batch was not a row
+        return failure;
     }
 
     /**

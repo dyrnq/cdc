@@ -159,5 +159,16 @@ cdc:
     # file per message), so that it is not lost when the sink skips it. Empty -> the message is
     # only logged and counted.
     dead-letter-dir: ./data/dead-letter
+    # What to do with a change that cannot be landed (a landing that fails for good: a value that
+    # is too long for the column, a constraint that is broken). Such a change is broken for good,
+    # so retrying it never succeeds and it would block the partition for ever.
+    #   block (the default): the batch is retried in place, the partition waits for an operator
+    #         (nothing is lost, but the sink does not move on either)
+    #   skip: the change is written to the dead letter and skipped, the rest of the batch is
+    #         landed and the offset is committed, so that the partition moves on
+    #
+    # Only a landing that tells a permanent failure from a transient one can use the two: a
+    # failure that is transient (the destination is down) is always retried, whatever the policy.
+    landing-policy: block
     # Replica identifier, used only to tell replicas apart in logs; when left empty the process ID is used
     instance-id: ""

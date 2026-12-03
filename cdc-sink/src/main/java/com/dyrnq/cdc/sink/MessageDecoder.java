@@ -70,11 +70,13 @@ class MessageDecoder {
     private volatile String lastPoison = "";
 
     /**
-     * @param config the configuration of the sink
+     * @param config     the configuration of the sink
+     * @param deadLetter the dead letter of the messages that are skipped; it is shared with the
+     *                   landing, so that the files of the two do not collide
      */
-    MessageDecoder(SinkConfig config) {
+    MessageDecoder(SinkConfig config, DeadLetter deadLetter) {
         this.policy = normalize(config.poisonPolicy);
-        this.deadLetter = new DeadLetter(config.deadLetterDir);
+        this.deadLetter = deadLetter;
     }
 
     /**

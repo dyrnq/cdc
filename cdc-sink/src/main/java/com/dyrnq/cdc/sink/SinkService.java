@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -19,6 +20,7 @@ import com.dyrnq.cdc.spi.log.CdcLog;
 import com.dyrnq.cdc.spi.mq.MqConsumer;
 import com.dyrnq.cdc.spi.mq.MqFactory;
 import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkFactory;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.dyrnq.cdc.spi.sink.SinkWriter;
@@ -38,6 +40,13 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  * </ol>
  * If the process crashes in the window between "landed but not yet committed", the batch is replayed after a restart ——
  * to achieve exactly-once, the landing side should do an idempotent upsert by primary key.
+ *
+ * <p><b>A change that cannot be landed</b>: a landing that fails for good (a value that is too
+ * long, a constraint that is broken) is told apart from a failure that is transient (the
+ * destination is down) by the implementation itself. The policy of the landing
+ * ({@code cdc.sink.landing-policy}) decides what happens to it: the batch waits for an operator
+ * ({@code block}, the default, nothing is lost) or the change goes to the dead letter and the
+ * rest of the batch is landed ({@code skip}).
  *
  * <p><b>Horizontal concurrency</b>: multiple sink replicas share the same consumer group and run in parallel over the topic partitions.
  * The partition count determines the concurrency limit (how many {@code topic-partitions} the capture side is configured with is the maximum concurrency).
@@ -95,6 +104,16 @@ public class SinkService implements LifecycleBean {
 
     private final AtomicLong failures = new AtomicLong();
 
+    /**
+     * The number of the batches that could not be decoded.
+     */
+    private final AtomicLong decodeFailures = new AtomicLong();
+
+    /**
+     * The number of the changes that could not be landed and that were skipped.
+     */
+    private final AtomicLong skipped = new AtomicLong();
+
     private final AtomicLong commits = new AtomicLong();
 
     /**
@@ -114,6 +133,17 @@ public class SinkService implements LifecycleBean {
      */
     private volatile MessageDecoder decoder;
 
+    /**
+     * The dead letter of the messages that cannot be decoded and of the changes that cannot be
+     * landed; it is shared with the decoder, so that the files of the two do not collide.
+     */
+    private volatile DeadLetter deadLetter;
+
+    /**
+     * The policy of the changes that cannot be landed: {@code block} or {@code skip}.
+     */
+    private volatile String landingPolicy = "block";
+
     private volatile MqConsumer consumer;
 
     private volatile SinkWriter writer;
@@ -123,6 +153,17 @@ public class SinkService implements LifecycleBean {
     private volatile String lastError = "";
 
     private volatile String lastSummary = "";
+
+    /**
+     * The description of the last batch that could not be decoded, so that the same failure is
+     * not logged with its stack trace again and again.
+     */
+    private volatile String lastDecodeError = "";
+
+    /**
+     * The description of the last change that could not be landed.
+     */
+    private volatile String lastSkipped = "";
 
     /**
      * The summary of the last landed change, <b>without</b> the marker of the log landing: the
@@ -179,8 +220,11 @@ public class SinkService implements LifecycleBean {
             return;
         }
         this.consumer = MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()));
-        this.writer = SinkFactory.createWriter(config.sink.type, config.toSinkContext(sinkOptions()));
-        this.decoder = new MessageDecoder(config);
+        this.deadLetter = new DeadLetter(config.deadLetterDir);
+        this.decoder = new MessageDecoder(config, deadLetter);
+        this.writer =
+                SinkFactory.createWriter(config.sink.type, config.toSinkContext(sinkOptions(), this::reportSkipped));
+        this.landingPolicy = normalizeLandingPolicy(config.landingPolicy);
 
         List<String> topics = config.mq.topics;
         try {
@@ -213,6 +257,7 @@ public class SinkService implements LifecycleBean {
                 + " env=" + config.mq.env
                 + " sink=" + config.sink.type
                 + " poisonPolicy=" + decoder.policy()
+                + " landingPolicy=" + landingPolicy
                 + " deadLetter=" + (decoder.deadLetterEnabled() ? config.deadLetterDir : "off")
                 + " instance=" + name
                 + " pollTimeoutMs=" + config.pollTimeoutMs
@@ -268,6 +313,7 @@ public class SinkService implements LifecycleBean {
                 + " commits=" + commits.get()
                 + " failures=" + failures.get()
                 + " poisoned=" + (decoder == null ? 0 : decoder.poisoned())
+                + " skipped=" + skipped.get()
                 + " uptime=" + ((System.currentTimeMillis() - startedAt) / 1000L) + "s");
     }
 
@@ -304,10 +350,17 @@ public class SinkService implements LifecycleBean {
                     continue;
                 }
 
-                if (!land(pending)) {
+                LandOutcome outcome = land(pending);
+                if (outcome == LandOutcome.ABANDONED) {
                     // Landing failed and the sink is already shutting down: do not commit the offset, replay
                     // after restart
                     return;
+                }
+                if (outcome == LandOutcome.RETRY) {
+                    // The batch waits (a message that cannot be decoded): it is tried again with
+                    // the same messages
+                    sleep(config.retryBackoffMs);
+                    continue;
                 }
                 pending.clear();
 
@@ -330,50 +383,185 @@ public class SinkService implements LifecycleBean {
      * fails is retried in place, because the failure may be transient (the destination is down)
      * and the data must not be lost.
      *
+     * <p>A landing that fails <b>for good</b> (a value that is too long, a constraint that is
+     * broken) is the one exception: the implementation says so by throwing a
+     * {@link NonRetryableException}, and the policy of the landing decides what happens to it —
+     * the batch waits for an operator ({@code block}, the default) or the change goes to the dead
+     * letter and the rest of the batch is landed ({@code skip}).
+     *
      * @param batch the polled messages
-     * @return {@code true} if the batch was landed; {@code false} means the sink is shutting down and the batch is abandoned
+     * @return what happened to the batch
      */
-    private boolean land(List<MqMessage> batch) {
+    private LandOutcome land(List<MqMessage> batch) {
+        List<SinkRecord> records;
+        try {
+            // The batch is decoded once: a message that cannot be decoded is broken for good, so
+            // decoding it again on every attempt does not help.
+            records = decoder.decode(batch);
+        } catch (Exception e) {
+            // The policy of the poison messages is 'block': the batch waits for an operator.
+            decodeFailures.incrementAndGet();
+            lastError = String.valueOf(e.getMessage());
+            String message = "The batch cannot be decoded, it waits (poison-policy=block) topic=" + topicOf(batch)
+                    + " messages=" + batch.size() + ": " + e.getMessage();
+            if (message.equals(lastDecodeError)) {
+                // the same failure again: the stack trace is of no use any more
+                LOG.log(Level.WARNING, message);
+            } else {
+                lastDecodeError = message;
+                LOG.log(Level.SEVERE, message, e);
+            }
+            return LandOutcome.RETRY;
+        }
+        if (records.isEmpty()) {
+            return LandOutcome.LANDED;
+        }
+        // The changes that wait to be landed: a change that cannot be landed is dropped when the
+        // policy of the landing is 'skip'.
+        List<SinkRecord> pending = new ArrayList<>(records);
         int attempt = 0;
         long firstFailureAt = 0L;
         while (running.get()) {
+            Exception failure = null;
             try {
-                List<SinkRecord> records = decoder.decode(batch);
-                if (!records.isEmpty()) {
-                    writer.write(records);
-                    handled.addAndGet(records.size());
+                if (!pending.isEmpty()) {
+                    writer.write(pending);
+                    handled.addAndGet(pending.size());
                     batches.incrementAndGet();
-                    lastLanded = records.get(records.size() - 1).summary();
+                    lastLanded = pending.get(pending.size() - 1).summary();
                     lastSummary = "[SINK] " + lastLanded;
                 }
-                return true;
+                return LandOutcome.LANDED;
+            } catch (NonRetryableException e) {
+                if (skipBroken(pending, e)) {
+                    // the change is in the dead letter: the rest of the batch is landed
+                    continue;
+                }
+                failure = e;
             } catch (Exception e) {
-                attempt++;
-                failures.incrementAndGet();
-                lastError = String.valueOf(e.getMessage());
-                if (attempt == 1) {
-                    firstFailureAt = System.currentTimeMillis();
-                }
-                long elapsed = System.currentTimeMillis() - firstFailureAt;
-                String message = "Landing failed (retry #" + attempt + ") topic=" + topicOf(batch) + " messages="
-                        + batch.size() + " elapsed=" + elapsed + "ms: " + e.getMessage();
-                if (attempt == 1) {
-                    // The first failure carries the stack trace: the message of the exception is
-                    // often not enough to tell what went wrong (a constraint, a type, a timeout).
-                    // The retries only carry the message, a stack trace per second would drown
-                    // the log.
-                    LOG.log(Level.WARNING, message, e);
-                } else {
-                    LOG.log(Level.WARNING, message);
-                }
-                // The loop of the consumer is blocked here, so the progress line is written from
-                // here: it is the heartbeat that tells the operator that the sink is alive but
-                // stuck.
-                logProgress();
-                sleep(backoffMs(attempt));
+                failure = e;
+            }
+            // The batch is retried in place: the offset is not committed and nothing is lost.
+            attempt++;
+            failures.incrementAndGet();
+            lastError = String.valueOf(failure.getMessage());
+            if (attempt == 1) {
+                firstFailureAt = System.currentTimeMillis();
+            }
+            long elapsed = System.currentTimeMillis() - firstFailureAt;
+            String message = "Landing failed (retry #" + attempt + ") topic=" + topicOf(batch) + " messages="
+                    + batch.size() + " elapsed=" + elapsed + "ms: " + failure.getMessage();
+            if (attempt == 1) {
+                // The first failure carries the stack trace: the message of the exception is
+                // often not enough to tell what went wrong (a constraint, a type, a timeout).
+                // The retries only carry the message, a stack trace per second would drown
+                // the log.
+                LOG.log(Level.WARNING, message, failure);
+            } else {
+                LOG.log(Level.WARNING, message);
+            }
+            // The loop of the consumer is blocked here, so the progress line is written from
+            // here: it is the heartbeat that tells the operator that the sink is alive but
+            // stuck.
+            logProgress();
+            sleep(backoffMs(attempt));
+        }
+        return LandOutcome.ABANDONED;
+    }
+
+    /**
+     * Puts a change that cannot be landed into the dead letter and drops it from the batch.
+     *
+     * <p>It is the policy {@code skip} that decides this: with the policy {@code block} the batch
+     * waits for an operator, so that nothing is lost.
+     *
+     * @param pending the changes that wait to be landed
+     * @param failure the failure of the landing
+     * @return whether the change was skipped
+     */
+    private boolean skipBroken(List<SinkRecord> pending, NonRetryableException failure) {
+        if (!"skip".equals(landingPolicy)) {
+            return false;
+        }
+        SinkRecord broken = failure.record();
+        if (broken == null) {
+            // the implementation cannot tell which change it is: the batch waits
+            return false;
+        }
+        int index = indexOf(pending, broken);
+        if (index < 0) {
+            return false;
+        }
+        pending.remove(index);
+        reportSkipped(broken, failure.getMessage());
+        LOG.log(
+                Level.SEVERE,
+                "The change cannot be landed, it is skipped (landing-policy=skip): " + broken.summary() + ": "
+                        + failure.getMessage());
+        return true;
+    }
+
+    /**
+     * Reports a change that was dropped: it is counted and written to the dead letter.
+     *
+     * <p>It is called by the landing itself, when its own policy skips a change, and by the sink,
+     * when its landing policy does.
+     *
+     * @param record the change that was dropped
+     * @param reason why it was dropped
+     */
+    private void reportSkipped(SinkRecord record, String reason) {
+        if (record == null) {
+            return;
+        }
+        skipped.incrementAndGet();
+        lastSkipped = record.summary();
+        deadLetter.write(record, reason);
+    }
+
+    /**
+     * Finds a change in a list of changes.
+     *
+     * <p>The instance comes first: two changes of a batch can be equal (the same change twice),
+     * and the one that is skipped is the one that failed.
+     *
+     * @param records the changes
+     * @param record  the change to find
+     * @return the index of the change, -1 when it is not in the list
+     */
+    private static int indexOf(List<SinkRecord> records, SinkRecord record) {
+        for (int i = 0; i < records.size(); i++) {
+            if (records.get(i) == record) {
+                return i;
             }
         }
-        return false;
+        for (int i = 0; i < records.size(); i++) {
+            if (record.equals(records.get(i))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Normalizes the name of the policy of the landing.
+     *
+     * @param value the configured value
+     * @return {@code block} or {@code skip}; an unknown value falls back to {@code block}, the
+     *         policy that loses nothing
+     */
+    private static String normalizeLandingPolicy(String value) {
+        if (value == null || value.isBlank()) {
+            return "block";
+        }
+        String v = value.trim().toLowerCase(Locale.ROOT);
+        if ("skip".equals(v)) {
+            return "skip";
+        }
+        if (!"block".equals(v)) {
+            LOG.warning("Unknown landing policy '" + value + "', the policy 'block' is used");
+        }
+        return "block";
     }
 
     /**
@@ -511,11 +699,14 @@ public class SinkService implements LifecycleBean {
         counters.put("commits", commits.get());
         MessageDecoder d = this.decoder;
         counters.put("poisoned", d == null ? 0 : d.poisoned());
+        counters.put("decodeFailures", decodeFailures.get());
+        counters.put("skipped", skipped.get());
         out.put("counters", counters);
 
         out.put("last", lastSummary);
         out.put("lastError", lastError);
         out.put("lastPoison", d == null ? "" : d.lastPoison());
+        out.put("lastSkipped", lastSkipped);
         out.put("spi", spiStatus());
         return out;
     }
@@ -611,5 +802,41 @@ public class SinkService implements LifecycleBean {
      */
     public SinkConfig config() {
         return config;
+    }
+
+    /**
+     * Sets the configuration of the sink.
+     *
+     * <p>The application injects it; a test sets it itself, because the application is not
+     * started in a test.
+     *
+     * @param config the configuration
+     */
+    void setConfig(SinkConfig config) {
+        this.config = config;
+    }
+
+    /**
+     * What happened to a batch of messages.
+     */
+    private enum LandOutcome {
+
+        /**
+         * The batch was landed: every change of it, or every change but the ones that were
+         * skipped (they are in the dead letter).
+         */
+        LANDED,
+
+        /**
+         * The batch cannot be landed yet (a message that cannot be decoded): it is tried again
+         * with the same messages.
+         */
+        RETRY,
+
+        /**
+         * The sink is shutting down: the batch is abandoned, the offset is not committed and
+         * the batch is replayed after a restart.
+         */
+        ABANDONED
     }
 }
