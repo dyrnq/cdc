@@ -3,9 +3,10 @@
 # The chaos end-to-end test of the HA mode.
 #
 # It runs a write workload for ten minutes (by default) while the replicas of the capture are
-# killed and restarted over and over again (the "jitter"), and while the schema of the table
-# changes under the running stream. At the end the state of the source table is compared with the
-# state the sink landed, and a summary report is rendered.
+# killed and restarted over and over again (the "jitter"), while the schema of the table changes
+# under the running stream, and while the source stops answering every now and then (a network
+# partition, a broken connection, a slow link). At the end the state of the source table is
+# compared with the state the sink landed, and a summary report is rendered.
 #
 #   ./scripts/e2e-chaos.sh                          # 10 minutes
 #   E2E_DURATION_SECONDS=120 ./scripts/e2e-chaos.sh  # a shorter run
@@ -18,14 +19,17 @@
 #   - a writer that inserts, updates and deletes rows;
 #   - a chaos loop that kills the leader (SIGKILL) and the standby (SIGTERM) and measures how
 #     long the takeover takes;
-#   - a schema loop that adds and drops a column and an index.
+#   - a schema loop that adds and drops a column and an index;
+#   - a fault loop that cuts the connection of the capture to the source (and slows it down), with
+#     a toxiproxy that sits between the capture and the source.
 #
 # The verification (scripts/e2e-report.py) is the point of the test: the capture delivers
 # at-least-once, so duplicates are tolerated, but no row may be lost, no row may survive its
 # deletion and no value may differ.
 #
 # It needs: a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on 127.0.0.1:6379, the
-# built capture and sink jars, the built cdc-ha-jdbc jar and python3.
+# built capture and sink jars, the built cdc-ha-jdbc jar, python3 and docker (the toxiproxy of
+# the faults runs in a container).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,6 +45,8 @@ REPORT="$ROOT/scripts/e2e-report.py"
 REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
 # shellcheck source=scripts/lib/mysql-source.sh
 . "$ROOT/scripts/lib/mysql-source.sh"
+# shellcheck source=scripts/lib/toxiproxy.sh
+. "$ROOT/scripts/lib/toxiproxy.sh"
 
 WORK=${WORK:-/tmp/cdc-e2e-chaos}
 # the backends of the HA mode are add-on jars, they are put into the lib/ directory of the capture
@@ -50,6 +56,8 @@ MYSQL_HOST=${MYSQL_HOST:-127.0.0.1}
 MYSQL_PORT=${MYSQL_PORT:-3306}
 MYSQL_ROOT_USER=${MYSQL_ROOT_USER:-root}
 MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-root}
+# the JDBC URL of the source: the election and the shared offset of the jdbc backend live there
+SOURCE_JDBC_URL="jdbc:mysql://${MYSQL_HOST}:${MYSQL_PORT}/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8"
 CDC_USER=${CDC_USER:-cdc}
 CDC_PASSWORD=${CDC_PASSWORD:-cdc123}
 
@@ -79,6 +87,29 @@ SCHEMA_MAX=${SCHEMA_MAX_SECONDS:-75}
 # the pause between two write batches (seconds)
 WRITE_INTERVAL=${WRITE_INTERVAL_SECONDS:-0.25}
 
+# The faults of the source: the source stops answering for a while, over and over again. The
+# capture reads the binlog through a toxiproxy, and the fault is injected into that proxy: the
+# source itself is never touched.
+FAULT_ENABLED=${E2E_FAULT_ENABLED:-1}
+# the pause between two faults (seconds)
+FAULT_MIN=${E2E_FAULT_MIN_SECONDS:-30}
+FAULT_MAX=${E2E_FAULT_MAX_SECONDS:-60}
+# how long a fault lasts (seconds)
+FAULT_SECONDS=${E2E_FAULT_SECONDS:-8}
+# the types of the fault, in the order they are handed out
+FAULT_TYPES=(partition timeout latency bandwidth)
+# the toxiproxy of the faults
+TOXIPROXY_API=${TOXIPROXY_API:-127.0.0.1:8474}
+TOXIPROXY_IMAGE=${TOXIPROXY_IMAGE:-shopify/toxiproxy:latest}
+TOXIPROXY_CONTAINER=${TOXIPROXY_CONTAINER:-cdc-chaos-toxiproxy}
+TOXIPROXY_MANAGE=${TOXIPROXY_MANAGE:-auto}
+
+# The name of the proxy of the source: the capture reads the binlog through it.
+FAULT_PROXY="chaos-source"
+# The address of the proxy (the capture talks to it instead of the source).
+FAULT_HOST=""
+FAULT_PORT=""
+
 # the columns of the table that are compared (the scratch column of the schema changes is not)
 COLUMNS="id,order_no,amount,qty,note"
 
@@ -94,6 +125,9 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
   done
+  # the proxy of the source and the toxiproxy of the run
+  [ -n "${FAULT_PROXY:-}" ] && proxy_delete "$FAULT_PROXY" || true
+  stop_toxiproxy
 }
 trap cleanup EXIT
 
@@ -221,8 +255,10 @@ start_capture() {
   local tag="$1" port="$2" server_id="$3" log_file="$4"
   local args=(
     --server.port="$port"
-    --cdc.capture.mysql.host="$MYSQL_HOST"
-    --cdc.capture.mysql.port="$MYSQL_PORT"
+    # the capture reads the binlog through the proxy of the run: the fault of the source is
+    # injected into it, and the source itself is never touched
+    --cdc.capture.mysql.host="$FAULT_HOST"
+    --cdc.capture.mysql.port="$FAULT_PORT"
     --cdc.capture.mysql.username="$CDC_USER"
     --cdc.capture.mysql.password="$CDC_PASSWORD"
     --cdc.capture.mysql.server-id="$server_id"
@@ -236,6 +272,11 @@ start_capture() {
     --cdc.capture.ha.elector=jdbc
     --cdc.capture.offset-store=jdbc
     --cdc.capture.offset-options.schema=cdc
+    # The election and the shared offset live in the source MySQL. The fault of the source must
+    # not move the leadership (that is the job of the kills of the chaos), so the coordination
+    # points at the source itself and not at the proxy of the run.
+    "--cdc.capture.offset-options.url=$SOURCE_JDBC_URL"
+    "--cdc.capture.ha.options.url=$SOURCE_JDBC_URL"
     --cdc.capture.offset-options.table=cdc_offset
     --cdc.capture.offset-options.auto-create=false
     # a fast takeover: the standby retries every second and the leader checks its lease every
@@ -350,6 +391,44 @@ chaos_loop() {
 }
 
 # ---------------------------------------------------------------------------
+# the faults of the source
+# ---------------------------------------------------------------------------
+
+# The source stops answering for a while, over and over again. The types rotate, so that a run
+# covers a network partition, a broken connection, a slow source and a slow link.
+#
+# The capture has to reconnect and to go on where it stopped: the rows that are written during
+# the fault have to be delivered all the same (the comparison of the source with the sink at the
+# end of the run is the proof).
+fault_loop() {
+  local end=$(( $(date +%s) + DURATION ))
+  local count=0 partition=0 timeout=0 latency=0 bandwidth=0
+  : > "$WORK/faults.stats"
+  while [ "$(date +%s)" -lt "$end" ]; do
+    sleep $(( FAULT_MIN + RANDOM % (FAULT_MAX - FAULT_MIN + 1) ))
+    [ "$(date +%s)" -lt "$end" ] || break
+
+    local type="${FAULT_TYPES[$(( count % ${#FAULT_TYPES[@]} ))]}"
+    count=$(( count + 1 ))
+    case "$type" in
+      partition) partition=$(( partition + 1 )) ;;
+      timeout) timeout=$(( timeout + 1 )) ;;
+      latency) latency=$(( latency + 1 )) ;;
+      bandwidth) bandwidth=$(( bandwidth + 1 )) ;;
+    esac
+    chaos_log "fault-$type" "the source stops answering for ${FAULT_SECONDS}s"
+    fault_inject "$type" "$FAULT_PROXY"
+    sleep "$FAULT_SECONDS"
+    fault_release "$FAULT_PROXY"
+    chaos_log "fault-over" "the source answers again (the fault was $type)"
+    printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\n' \
+      "$count" "$partition" "$timeout" "$latency" "$bandwidth" > "$WORK/faults.stats"
+  done
+  printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\n' \
+    "$count" "$partition" "$timeout" "$latency" "$bandwidth" > "$WORK/faults.stats"
+}
+
+# ---------------------------------------------------------------------------
 # 0. preconditions
 # ---------------------------------------------------------------------------
 [ -f "$CAPTURE_JAR" ] || { echo "the capture jar is missing, run './mvnw clean package' first" >&2; exit 1; }
@@ -360,6 +439,24 @@ chaos_loop() {
 command -v curl >/dev/null || { echo "curl is missing" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "python3 is missing" >&2; exit 1; }
 mysql_root -e "SELECT 1" >/dev/null || { echo "MySQL is not reachable on $MYSQL_HOST:$MYSQL_PORT" >&2; exit 1; }
+
+# The proxy of the source: the capture reads the binlog through it, and the fault of the source
+# is injected into it. The source itself is never touched, so the fault is a fault of the
+# connection of the capture and not of the server.
+if [ "$FAULT_ENABLED" = "1" ]; then
+  log "the proxy of the source (the faults of the source)"
+  toxiproxy_prepare || { echo "there is no toxiproxy on $TOXIPROXY_API" >&2; exit 1; }
+  FAULT_PORT=$(proxy_create "$FAULT_PROXY" "$MYSQL_HOST" "$MYSQL_PORT")
+  if [ -z "$FAULT_PORT" ]; then
+    echo "the proxy of the source could not be created" >&2
+    exit 1
+  fi
+  FAULT_HOST="127.0.0.1"
+  info "the capture reads the source through $FAULT_HOST:$FAULT_PORT"
+else
+  FAULT_HOST="$MYSQL_HOST"
+  FAULT_PORT="$MYSQL_PORT"
+fi
 python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
   --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" ping >/dev/null 2>&1 \
   || { echo "Redis is not reachable on $REDIS_HOST:$REDIS_PORT" >&2; exit 1; }
@@ -467,6 +564,11 @@ PIDS+=("$SCHEMA_PID")
 chaos_loop &
 CHAOS_PID=$!
 PIDS+=("$CHAOS_PID")
+if [ "$FAULT_ENABLED" = "1" ]; then
+  fault_loop &
+  FAULT_PID=$!
+  PIDS+=("$FAULT_PID")
+fi
 
 # the progress of the run
 (
@@ -497,6 +599,7 @@ log "the workload is over, the replicas are stopped"
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 kill -TERM "$SCHEMA_PID" 2>/dev/null || true
 kill -TERM "$CHAOS_PID" 2>/dev/null || true
+[ -n "${FAULT_PID:-}" ] && kill -TERM "$FAULT_PID" 2>/dev/null || true
 
 # the status of the two replicas, before they are stopped
 curl -s --max-time 5 "localhost:$PORT_A/status" > "$WORK/status-a.json" 2>/dev/null || true
@@ -555,6 +658,7 @@ mysql_root -N -B -e "
   echo "duration=$DURATION"
   [ -f "$WORK/writer.stats" ] && cat "$WORK/writer.stats"
   [ -f "$WORK/chaos.stats" ] && cat "$WORK/chaos.stats"
+  [ -f "$WORK/faults.stats" ] && cat "$WORK/faults.stats"
   echo "schema_changes=$(cat "$WORK/schema.count" 2>/dev/null || echo 0)"
   if [ -s "$WORK/latencies.txt" ]; then
     python3 - "$WORK/latencies.txt" <<'PY'

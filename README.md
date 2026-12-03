@@ -1011,13 +1011,15 @@ be looked at later. The dead letter of the messages that could not be decoded is
 artifact.
 
 The chaos test (`scripts/e2e-chaos.sh`) starts two replicas of the capture in the HA mode and one
-sink, and then runs three things in parallel for ten minutes:
+sink, and then runs four things in parallel for ten minutes:
 
 - the **writer** inserts, updates and deletes rows every 250 ms;
 - the **chaos** kills the leader (a `SIGKILL`, without any cleanup) or the standby (a `SIGTERM`)
   every 20 to 50 seconds, measures how long the takeover takes and starts the killed replica
   again;
-- the **schema** adds and drops a column and an index of the table every 45 to 75 seconds.
+- the **schema** adds and drops a column and an index of the table every 45 to 75 seconds;
+- the **faults** make the source stop answering every 30 to 60 seconds, for eight seconds at a
+  time.
 
 At the end the final state of the source table is read and compared with the state the sink landed
 (the messages of the log of the sink are replayed). The comparison is the point of the test: the
@@ -1025,6 +1027,37 @@ capture delivers at-least-once, so the duplicates are tolerated, but no row may 
 survive its deletion and no value may differ. The summary is rendered into the summary of the job,
 and the test fails when a row is missing, when a row survives its deletion, when a value differs,
 when the schema guard had to drop an event or when no failover happened at all.
+
+### The faults of the source
+
+A kill of a replica is not the only way a stream breaks: the network between the capture and the
+source breaks too. The chaos test puts a **toxiproxy** between the capture and the source and
+injects the faults into that proxy — the MySQL server itself is never touched, so the fault is a
+fault of the connection and not of the server. The proxy works on the TCP level, so the capture
+sees a source that stops answering, which is what a network partition, a slow link or a restart
+of the source looks like.
+
+The types of the fault rotate over the run, so that a run of ten minutes covers all of them:
+
+| the fault | what the capture sees |
+| --- | --- |
+| `partition` | the proxy refuses the connections and closes the ones that are open: the binlog connection dies and the capture has to reconnect |
+| `timeout` | the connection dies a few seconds after it is made: a broken connection in the middle of the stream |
+| `latency` | the data is delayed: a source whose IO is slow |
+| `bandwidth` | the data is slow: a link with a limit of the throughput |
+
+The capture has to reconnect and to go on where it stopped: the rows that are written during a fault
+have to be delivered all the same. The comparison of the source with the sink at the end of the run
+is the proof of it — a row that was written during a fault and lost on the way would show up as a
+missing row.
+
+The election and the shared offset stay on the source itself (not on the proxy), so that a fault of
+the stream does not move the leadership: the takeovers are the job of the kills of the chaos, and
+the test measures them separately.
+
+The faults are off with `E2E_FAULT_ENABLED=0`, and the pause between them and their length are
+`E2E_FAULT_MIN_SECONDS`, `E2E_FAULT_MAX_SECONDS` and `E2E_FAULT_SECONDS`. The summary of the run
+counts the faults of every type.
 
 The same test runs on a local machine:
 
@@ -1034,8 +1067,9 @@ E2E_DURATION_SECONDS=120 ./scripts/e2e-chaos.sh  # a shorter run
 ```
 
 It needs a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on 127.0.0.1:6379, the built
-jars and python3. The verification itself is `scripts/e2e-report.py`: it parses the log of the sink,
-compares it with the state of the source table and renders the summary.
+jars and python3. The faults of the source need docker: the toxiproxy runs in a container (the
+script starts one when there is none). The verification itself is `scripts/e2e-report.py`: it
+parses the log of the sink, compares it with the state of the source table and renders the summary.
 
 ---
 

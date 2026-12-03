@@ -348,6 +348,23 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         )
     )
 
+    if "faults" in stats:
+        # the section is only there when the run injected faults (the chaos test does, a cell of
+        # the matrix without the fault does not)
+        out.append(
+            section(
+                "The faults (the source does not answer)",
+                [
+                    ["Item", "Value"],
+                    ["the faults", stats.get("faults", "?")],
+                    ["the network partitions", stats.get("fault_partition", "?")],
+                    ["the broken connections", stats.get("fault_timeout", "?")],
+                    ["the slow sources", stats.get("fault_latency", "?")],
+                    ["the slow links", stats.get("fault_bandwidth", "?")],
+                ],
+            )
+        )
+
     out.append(
         section(
             "The capture",
