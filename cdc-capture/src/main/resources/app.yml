@@ -140,6 +140,17 @@ cdc:
     #   schema: cdc
     #   table: cdc_offset
     #   auto-create: true
+    # What the capture does when the offset storage holds an offset that cannot be read (a broken
+    # offset file, an unreadable row of the table). It is not the same as "there is no offset": an
+    # empty storage is the first start of a capture, a broken one is a failure that an operator has
+    # to look at. The capture does not fall back to the current position of the source on its own,
+    # that would skip every increment that was written in the meantime.
+    #   fail      (the default) the capture refuses to start and says which storage is broken
+    #   earliest  the capture starts at the oldest binlog file of the source, everything is
+    #             replayed (the rows that were delivered are delivered again)
+    #   latest    the capture starts at the current position of the source, the increments of the
+    #             window are lost - which is why it has to be chosen explicitly
+    offset-corrupt-policy: fail
     # High availability: the replicas of the same job compete for a lock, the winner captures the
     # stream, the others wait in standby and take over when it dies.
     #

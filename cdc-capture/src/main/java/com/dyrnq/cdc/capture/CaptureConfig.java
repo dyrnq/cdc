@@ -301,6 +301,75 @@ public class CaptureConfig {
     public String offsetStore = "file";
 
     /**
+     * What the capture does when the offset storage holds an offset that cannot be read:
+     * {@code fail} (the default), {@code earliest} or {@code latest}.
+     *
+     * <p>A storage that cannot be read is <b>not</b> an empty storage: an empty one is the first
+     * start of a capture, a broken one is a failure that an operator has to look at. The capture
+     * does not decide on its own to start at the current position of the source - that would skip
+     * every increment that was written in the meantime, and the data would be lost without a
+     * trace.
+     *
+     * <ul>
+     *     <li>{@code fail}: the capture refuses to start and says which storage is broken;</li>
+     *     <li>{@code earliest}: the capture starts at the oldest binlog file of the source,
+     *     everything is replayed (the rows that were delivered already are delivered again);</li>
+     *     <li>{@code latest}: the capture starts at the current position of the source, the
+     *     increments of the window are <b>lost</b> - which is why it has to be chosen
+     *     explicitly.</li>
+     * </ul>
+     */
+    public String offsetCorruptPolicy = "fail";
+
+    /**
+     * The policy of a corrupted offset storage.
+     */
+    public enum OffsetCorruptPolicy {
+
+        /**
+         * The capture refuses to start.
+         */
+        FAIL,
+
+        /**
+         * The capture starts at the oldest binlog file of the source.
+         */
+        EARLIEST,
+
+        /**
+         * The capture starts at the current position of the source.
+         */
+        LATEST;
+
+        /**
+         * Parses the configured value.
+         *
+         * @param value the configured value; empty means {@link #FAIL}
+         * @return the policy, {@link #FAIL} when the value is not known (the safest one: the
+         *         capture does not start on a storage it cannot read)
+         */
+        public static OffsetCorruptPolicy parse(String value) {
+            if (value == null || value.isBlank()) {
+                return FAIL;
+            }
+            try {
+                return valueOf(value.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return FAIL;
+            }
+        }
+    }
+
+    /**
+     * The policy of a corrupted offset storage.
+     *
+     * @return the policy that is applied when the offset storage cannot be read
+     */
+    public OffsetCorruptPolicy effectiveOffsetCorruptPolicy() {
+        return OffsetCorruptPolicy.parse(offsetCorruptPolicy);
+    }
+
+    /**
      * Converts to the capture kernel configuration.
      *
      * @return the capture kernel configuration

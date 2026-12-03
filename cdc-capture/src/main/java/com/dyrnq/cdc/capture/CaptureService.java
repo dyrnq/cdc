@@ -7,11 +7,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.noear.solon.annotation.Component;
@@ -36,6 +38,7 @@ import com.dyrnq.cdc.spi.mq.MqFactory;
 import com.dyrnq.cdc.spi.mq.MqProducer;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreContext;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreFactory;
 
 /**
@@ -579,10 +582,32 @@ public class CaptureService implements LifecycleBean {
      * the case that is left open (nothing configured, nothing stored) asks the server for its
      * current offset ("start from now").
      *
+     * <p>An offset storage that <b>cannot be read</b> is not the case that is left open: the
+     * policy of a corrupted offset ({@code cdc.capture.offset-corrupt-policy}) decides, and the
+     * capture does not fall back to the current position of the source on its own.
+     *
      * @param sourceConfig the source configuration
      */
     private void resolveStartPosition(MySqlSourceConfig sourceConfig) {
-        String description = resolveStartPosition(sourceConfig, loadStoredOffset());
+        BinlogOffset saved = null;
+        String corruption = null;
+        try {
+            saved = loadStoredOffset();
+        } catch (OffsetStoreCorruptedException e) {
+            // The storage holds an offset that cannot be used. It is not an empty storage: the
+            // capture does not start at the current position of the source on its own, that would
+            // skip every increment that was written in the meantime. The policy decides.
+            corruption = e.getMessage();
+        }
+        if (corruption != null) {
+            String description = applyCorruptPolicy(sourceConfig, corruption);
+            if (description != null) {
+                // the policy has decided where the capture starts
+                this.startOffsetDesc = description;
+                return;
+            }
+        }
+        String description = resolveStartPosition(sourceConfig, saved);
         if (description != null) {
             this.startOffsetDesc = description;
             return;
@@ -595,6 +620,110 @@ public class CaptureService implements LifecycleBean {
         } else {
             this.startOffsetDesc = "unknown (MySQL will decide once the connection is established)";
         }
+    }
+
+    /**
+     * Applies the policy of a corrupted offset storage.
+     *
+     * @param sourceConfig the source configuration (it is updated with the resolved position)
+     * @param corruption   the reason the storage could not be read
+     * @return the description of the position, {@code null} when the normal resolution continues
+     *         (the {@code latest} policy)
+     */
+    private String applyCorruptPolicy(MySqlSourceConfig sourceConfig, String corruption) {
+        String configured = config.offsetCorruptPolicy;
+        CaptureConfig.OffsetCorruptPolicy policy = config.effectiveOffsetCorruptPolicy();
+        if (configured != null
+                && !configured.isBlank()
+                && CaptureConfig.OffsetCorruptPolicy.parse(configured) != policy) {
+            LOG.warning("The offset-corrupt-policy is unknown (" + configured + "): the policy '"
+                    + policy.name().toLowerCase(Locale.ROOT) + "' is applied");
+        }
+        return applyCorruptPolicy(policy, corruption, sourceConfig, () -> earliestServerOffset(sourceConfig));
+    }
+
+    /**
+     * Applies the policy of a corrupted offset storage.
+     *
+     * <p>{@code fail} (the default) refuses to start: the capture stops and says which storage is
+     * broken, so that an operator repairs it. {@code earliest} starts at the oldest binlog file of
+     * the source (everything is replayed). {@code latest} starts at the current position of the
+     * source - the increments of the window are lost, which is why it has to be chosen
+     * explicitly.
+     *
+     * @param policy         the policy
+     * @param corruption     the reason the storage could not be read
+     * @param sourceConfig   the source configuration (it is updated with the resolved position)
+     * @param earliestOffset reads the oldest binlog file of the source
+     * @return the description of the position, {@code null} when the normal resolution continues
+     *         (the {@code latest} policy)
+     * @throws IllegalStateException when the policy is {@code fail} (the capture does not start)
+     */
+    static String applyCorruptPolicy(
+            CaptureConfig.OffsetCorruptPolicy policy,
+            String corruption,
+            MySqlSourceConfig sourceConfig,
+            Supplier<BinlogOffset> earliestOffset) {
+        switch (policy) {
+            case EARLIEST -> {
+                BinlogOffset earliest = earliestOffset.get();
+                if (earliest == null) {
+                    throw new IllegalStateException("The offset storage is corrupted (" + corruption
+                            + ") and the policy 'earliest' cannot read the oldest binlog file of the source:"
+                            + " grant the REPLICATION CLIENT privilege to the account of the capture");
+                }
+                // the file/pos mode: the GTID set would decide the position otherwise
+                sourceConfig.setGtidSet(null);
+                sourceConfig.setBinlogFilename(earliest.getFile());
+                sourceConfig.setBinlogPosition(earliest.getPosition());
+                LOG.warning("The offset storage is corrupted (" + corruption + "): the capture starts at the"
+                        + " oldest binlog file of the source (" + earliest.getFile() + ":" + earliest.getPosition()
+                        + "), everything that was written in the meantime is replayed");
+                return earliest.getFile() + ":" + earliest.getPosition()
+                        + " (the oldest binlog file of the source: the offset storage is corrupted)";
+            }
+            case LATEST -> {
+                LOG.severe("The offset storage is corrupted (" + corruption + "): the capture starts at the"
+                        + " current position of the source, the increments that were written in the meantime"
+                        + " are LOST");
+                return null;
+            }
+            default ->
+                throw new IllegalStateException("The offset storage is corrupted (" + corruption + ")."
+                        + " The capture does not start: starting at the current position of the source would skip"
+                        + " the increments that were written in the meantime."
+                        + " Repair the offset storage (or copy the offset of a healthy replica over it), or set"
+                        + " cdc.capture.offset-corrupt-policy explicitly:"
+                        + " 'earliest' starts at the oldest binlog file of the source (everything is replayed,"
+                        + " the rows that were delivered are delivered again),"
+                        + " 'latest' starts at the current position of the source (the increments of the window"
+                        + " are lost)");
+        }
+    }
+
+    /**
+     * Asks the server for the oldest binlog file it still has.
+     *
+     * <p>The first file of {@code SHOW BINARY LOGS} is the oldest one that was not purged yet. The
+     * events of a file start at the position 4 (the first four bytes are the magic number of the
+     * file).
+     *
+     * @param sourceConfig the source configuration
+     * @return the oldest offset of the source, or {@code null} when it cannot be obtained
+     */
+    private BinlogOffset earliestServerOffset(MySqlSourceConfig sourceConfig) {
+        try (Connection conn = DriverManager.getConnection(
+                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                Statement st = conn.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
+                if (rs.next()) {
+                    return new BinlogOffset(rs.getString("Log_name"), 4L);
+                }
+            }
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "Failed to read the oldest binlog file of the source: " + e.getMessage());
+        }
+        return null;
     }
 
     /**
@@ -678,6 +807,7 @@ public class CaptureService implements LifecycleBean {
      * Reads the offset of the storage.
      *
      * @return the offset, {@code null} when there is no storage or no offset in it
+     * @throws OffsetStoreCorruptedException when the storage holds an offset that cannot be read
      */
     private BinlogOffset loadStoredOffset() {
         if (offsetStore == null) {

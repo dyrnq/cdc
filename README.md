@@ -419,6 +419,7 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.progress-log-interval-ms`                  | `60000`                  | how often the progress line is written to the log (ms), `0` switches it off                                                                                             |
 | `cdc.capture.offset-persist`                            | `true`                   | whether the offset is persisted                                                                                                                                          |
 | `cdc.capture.offset-store`                              | `file`                   | the implementation of the offset storage: `file` (local file, single instance, the only built-in one), `jdbc` (a table of a JDBC database), `zookeeper` (a znode) or `redis` (a hash); the last three are **required by the HA mode** and need their add-on jar in `lib/`; any other Java SPI implementation works too |
+| `cdc.capture.offset-corrupt-policy`                     | `fail`                   | what the capture does when the offset storage holds an offset that cannot be read: `fail` (the default, the capture refuses to start), `earliest` (the capture starts at the oldest binlog file of the source, everything is replayed) or `latest` (the capture starts at the current position of the source, the increments of the window are lost)
 | `cdc.capture.offset-options.*`                          | —                        | the options of the offset storage, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                   |
 | `cdc.capture.ha.enabled`                                | unset                    | `true`/`false` forces the HA mode on/off; when it is unset, the mode is on as soon as an election is configured (it requires a **shared** offset storage)                   |
 | `cdc.capture.ha.elector`                                | empty                    | the implementation of the leader election: `jdbc` (the advisory lock of a JDBC database), `zookeeper` (the ephemeral nodes), `redis` (a lease on a key) or any other Java SPI implementation; empty = no election, the HA mode is off; the backends are add-on jars in `lib/` |
@@ -1822,6 +1823,21 @@ Four storages ship with the CDC:
 
 Any other implementation is added through the Java SPI (see
 [Extension points](#extension-points-java-spi)).
+
+**A storage that cannot be read is a failure, not an empty storage.** An empty storage is the first
+start of a capture; a broken offset file (or an unreadable row of the table) is a failure that an
+operator has to look at. The capture does **not** fall back to the current position of the source
+on its own — that would skip every increment that was written in the meantime, and the data would
+be lost without a trace. The policy `cdc.capture.offset-corrupt-policy` decides instead:
+
+- `fail` (the default): the capture refuses to start and says which storage is broken;
+- `earliest`: the capture starts at the oldest binlog file of the source (`SHOW BINARY LOGS`), so
+  everything is replayed — the rows that were delivered already are delivered again;
+- `latest`: the capture starts at the current position of the source; the increments of the window
+  are **lost**, which is why it has to be chosen explicitly.
+
+The write of the offset fails loudly as well: the storage throws (like the shared ones do), the
+publisher retries the batch, and the offset does not move past a batch that is not on the disk.
 
 ### Scaling
 

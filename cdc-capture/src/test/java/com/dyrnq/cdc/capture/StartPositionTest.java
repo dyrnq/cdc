@@ -3,6 +3,8 @@ package com.dyrnq.cdc.capture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -157,5 +159,75 @@ class StartPositionTest {
         CaptureService.resolveStartPosition(config, stored("binlog.000004", 100, "also-not"));
 
         assertFalse(config.getGtidSet().isBlank(), "an empty set would ask the server for everything");
+    }
+
+    @Test
+    @DisplayName("a corrupted offset storage stops the capture by default")
+    void aCorruptedOffsetStopsTheCapture() {
+        MySqlSourceConfig config = config(null);
+
+        IllegalStateException e = assertThrows(
+                IllegalStateException.class,
+                () -> CaptureService.applyCorruptPolicy(
+                        CaptureConfig.OffsetCorruptPolicy.FAIL,
+                        "the offset file is corrupted: /data/cdc-offset.json",
+                        config,
+                        () -> new BinlogOffset("mysql-bin.000001", 4L)));
+
+        assertTrue(e.getMessage().contains("offset-corrupt-policy"), "the operator has to know what to do");
+        assertTrue(e.getMessage().contains("the offset file is corrupted"), "the operator has to know what is broken");
+    }
+
+    @Test
+    @DisplayName("the policy 'earliest' starts at the oldest binlog file of the source")
+    void theEarliestPolicyStartsAtTheOldestFile() {
+        MySqlSourceConfig config = config("uuid:1-10");
+
+        String description = CaptureService.applyCorruptPolicy(
+                CaptureConfig.OffsetCorruptPolicy.EARLIEST, "the offset file is corrupted", config, () -> {
+                    return new BinlogOffset("mysql-bin.000001", 4L);
+                });
+
+        assertEquals("mysql-bin.000001", config.getBinlogFilename());
+        assertEquals(4L, config.getBinlogPosition());
+        assertNull(config.getGtidSet(), "the GTID set would decide the position otherwise");
+        assertTrue(description.startsWith("mysql-bin.000001:4"), description);
+    }
+
+    @Test
+    @DisplayName("the policy 'earliest' fails when the source cannot tell its oldest file")
+    void theEarliestPolicyFailsWithoutTheOldestFile() {
+        MySqlSourceConfig config = config(null);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> CaptureService.applyCorruptPolicy(
+                        CaptureConfig.OffsetCorruptPolicy.EARLIEST, "the offset file is corrupted", config, () -> {
+                            return null;
+                        }));
+    }
+
+    @Test
+    @DisplayName("the policy 'latest' continues at the current position of the source")
+    void theLatestPolicyContinues() {
+        MySqlSourceConfig config = config(null);
+
+        String description = CaptureService.applyCorruptPolicy(
+                CaptureConfig.OffsetCorruptPolicy.LATEST, "the offset file is corrupted", config, () -> {
+                    return new BinlogOffset("mysql-bin.000001", 4L);
+                });
+
+        assertNull(description, "the resolution continues: the current position of the source is asked");
+        assertNull(config.getBinlogFilename());
+    }
+
+    @Test
+    @DisplayName("an unknown policy is the safe one: the capture does not start")
+    void anUnknownPolicyIsTheSafeOne() {
+        assertEquals(CaptureConfig.OffsetCorruptPolicy.FAIL, CaptureConfig.OffsetCorruptPolicy.parse("whatever"));
+        assertEquals(CaptureConfig.OffsetCorruptPolicy.FAIL, CaptureConfig.OffsetCorruptPolicy.parse(""));
+        assertEquals(CaptureConfig.OffsetCorruptPolicy.FAIL, CaptureConfig.OffsetCorruptPolicy.parse(null));
+        assertEquals(CaptureConfig.OffsetCorruptPolicy.EARLIEST, CaptureConfig.OffsetCorruptPolicy.parse("earliest"));
+        assertEquals(CaptureConfig.OffsetCorruptPolicy.LATEST, CaptureConfig.OffsetCorruptPolicy.parse("Latest"));
     }
 }
