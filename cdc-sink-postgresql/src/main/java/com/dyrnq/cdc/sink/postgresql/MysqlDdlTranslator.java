@@ -351,10 +351,34 @@ public final class MysqlDdlTranslator {
                     + quote(unquote(action.substring(11).trim())));
         }
         if (upper.startsWith("KEY ") || upper.startsWith("INDEX ")) {
-            return List.of(
-                    "DROP INDEX IF EXISTS " + quote(unquote(action.substring(4).trim())));
+            // The index lives in the schema of its table, and a name that is not in the path of
+            // the search is not resolved: the index has to be named with its schema, or the
+            // statement does not find it (and drops nothing).
+            String definition = action.substring(action.indexOf(' ') + 1).trim();
+            return List.of("DROP INDEX IF EXISTS " + qualified(definition, target));
         }
         return List.of();
+    }
+
+    /**
+     * The name of an object of the destination, qualified with the schema of the table it belongs
+     * to.
+     *
+     * @param action the action of MySQL (the name of the object, with the table when the
+     *               statement names it)
+     * @param target the fully qualified name of the table of the destination
+     * @return the name of the object, qualified with the schema of the table
+     */
+    private static String qualified(String action, String target) {
+        String text = action.trim();
+        // the statement may name the table of the object: the name of the object is the first one
+        int space = text.indexOf(' ');
+        if (space > 0) {
+            text = text.substring(0, space);
+        }
+        String object = quote(unquote(text));
+        int dot = target.lastIndexOf('.');
+        return dot > 0 ? target.substring(0, dot) + "." + object : object;
     }
 
     /**

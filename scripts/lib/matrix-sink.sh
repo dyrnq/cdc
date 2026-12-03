@@ -48,6 +48,9 @@ sink_args() {
         "--cdc.sink.sink.options.username=$MYSQL_ROOT_USER"
         "--cdc.sink.sink.options.password=$MYSQL_ROOT_PASSWORD"
         "--cdc.sink.sink.options.schema=$DEST"
+        # the DDL of the source is applied to the destination: the schema of the destination has
+        # to follow the schema of the source
+        --cdc.sink.sink.options.apply-ddl=true
       )
       ;;
     postgresql)
@@ -57,6 +60,9 @@ sink_args() {
         "--cdc.sink.sink.options.username=$PG_USER"
         "--cdc.sink.sink.options.password=$PG_PASSWORD"
         "--cdc.sink.sink.options.schema=$DEST"
+        # the DDL of the source is applied to the destination: the schema of the destination has
+        # to follow the schema of the source
+        --cdc.sink.sink.options.apply-ddl=true
       )
       ;;
     es)
@@ -162,6 +168,162 @@ sink_prepare() {
       curl -s -X DELETE --max-time 30 "$MATRIX_ES_URL/$DEST" >/dev/null 2>&1 || true
       ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# the schema of the destination
+# ---------------------------------------------------------------------------
+
+# Whether the landing has a destination whose schema can be compared with the schema of the
+# source: sink_has_destination <sink>
+#
+# The log landing has no destination at all: it writes the changes to the log.
+sink_has_destination() {
+  case "$1" in
+    log) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Whether the landing applies the DDL of the source to the destination: sink_applies_ddl <sink>
+#
+# The log landing has no destination at all, and an index of Elasticsearch has no table to alter:
+# both of them only log the DDL of the source.
+sink_applies_ddl() {
+  case "$1" in
+    jdbc|postgresql) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The columns of the destination: sink_dest_columns <sink>
+#
+# The names are one per line, in the order of the table. The landing that has no destination (the
+# log) has no columns either.
+sink_dest_columns() {
+  case "$1" in
+    log)
+      ;;
+    jdbc)
+      mysql_root -N -B -e "
+        SELECT COLUMN_NAME FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA='$DEST' AND TABLE_NAME='$TABLE' ORDER BY ORDINAL_POSITION;"
+      ;;
+    postgresql)
+      psql_root -t -A -c "
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema='$DEST' AND table_name='$TABLE' ORDER BY ordinal_position;"
+      ;;
+    es)
+      python3 - "$MATRIX_ES_URL" "$DEST" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+url, index = sys.argv[1], sys.argv[2]
+try:
+    with urllib.request.urlopen("%s/%s/_mapping" % (url, index), timeout=30) as response:
+        data = json.load(response)
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        # the index is not there: no column landed
+        sys.exit(0)
+    sys.stderr.write("the mapping of the index %s failed: %s\n" % (index, e))
+    sys.exit(1)
+except Exception as e:
+    sys.stderr.write("the cluster of Elasticsearch is not reachable: %s\n" % e)
+    sys.exit(1)
+
+for body in data.values():
+    properties = body.get("mappings", {}).get("properties", {})
+    for field in properties:
+        # the metadata of the change is not a column of the source
+        if field == "__cdc":
+            continue
+        print(field)
+PY
+      ;;
+    *)
+      echo "unknown landing: $1" >&2
+      return 1
+      ;;
+  esac
+}
+
+# The indexes of the destination: sink_dest_indexes <sink>
+#
+# The names are one per line. The primary key of the table has an index of its own in every
+# database, and its name is not the same in all of them, so the indexes of the destination are
+# not compared with the ones of the source: the ones of the evolution of the schema are looked up
+# by their name.
+sink_dest_indexes() {
+  case "$1" in
+    log)
+      ;;
+    jdbc)
+      mysql_root -N -B -e "
+        SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA='$DEST' AND TABLE_NAME='$TABLE' ORDER BY INDEX_NAME;"
+      ;;
+    postgresql)
+      psql_root -t -A -c "
+        SELECT indexname FROM pg_indexes WHERE schemaname='$DEST' AND tablename='$TABLE'
+        ORDER BY indexname;"
+      ;;
+    es)
+      # an index of Elasticsearch has no index of its own
+      ;;
+    *)
+      echo "unknown landing: $1" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Whether the destination has the column: sink_has_column <sink> <name>
+sink_has_column() {
+  local columns
+  columns=$(sink_dest_columns "$1")
+  printf '%s\n' "$columns" | grep -qx "$2"
+}
+
+# Whether the destination has the index: sink_has_index <sink> <name>
+sink_has_index() {
+  local indexes
+  indexes=$(sink_dest_indexes "$1")
+  printf '%s\n' "$indexes" | grep -qx "$2"
+}
+
+# Waits until the destination has the column (or does not have it any more):
+# sink_wait_for_column <sink> <name> <present|absent> <timeout>
+sink_wait_for_column() {
+  local deadline=$(( $(date +%s) + $4 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if sink_has_column "$1" "$2"; then
+      if [ "$3" = "present" ]; then
+        return 0
+      fi
+    elif [ "$3" = "absent" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until the destination has the index (or does not have it any more):
+# sink_wait_for_index <sink> <name> <present|absent> <timeout>
+sink_wait_for_index() {
+  local deadline=$(( $(date +%s) + $4 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if sink_has_index "$1" "$2"; then
+      if [ "$3" = "present" ]; then
+        return 0
+      fi
+    elif [ "$3" = "absent" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 # ---------------------------------------------------------------------------

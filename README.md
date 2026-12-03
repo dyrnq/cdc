@@ -2018,6 +2018,11 @@ rows of the source land in the destination (row by row, the values byte for byte
 hands the stream over to the other replica when the leader is killed (the fencing token moves on
 and the new leader resumes from the shared offset).
 
+The schema of the table of the source changes in every cell as well: a column is added, an index
+is created on it, and the index and the column are dropped again. The landing that has a
+destination applies the DDL of the source to it, so the destination follows every step of the
+evolution and ends up with the schema of the source (the column and the index are gone).
+
 ```bash
 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
 MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array of the combinations

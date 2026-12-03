@@ -295,6 +295,90 @@ wait_for_drain() {
   return 1
 }
 
+# The column and the index that the evolution of the schema of the source touches.
+DDL_COLUMN="scratch"
+DDL_INDEX="idx_mx_scratch"
+
+# The evolution of the schema of the source, and the way the destination follows it:
+# ddl_phase <sink>
+#
+# A column is added to the table of the source, an index is created on it, and the index and the
+# column are dropped again. The steps are applied one after the other, and the next one waits for
+# the destination to have followed the previous one: the sink cannot apply the steps at once (the
+# state in between would not be seen), and every step of the evolution is checked.
+#
+# The landing that applies the DDL of the source (the two JDBC ones) has to follow every step.
+# The landing that does not (the log landing has no destination, an index of Elasticsearch has no
+# table to alter) has to consume the messages of the DDL and to leave the destination alone.
+ddl_phase() {
+  local sink="$1"
+  local before
+  before=$(handled_count "$SINK_PORT")
+
+  if sink_applies_ddl "$sink"; then
+    mysql_root "$DB" -e "ALTER TABLE $TABLE ADD COLUMN $DDL_COLUMN VARCHAR(32) NULL;"
+    if sink_wait_for_column "$sink" "$DDL_COLUMN" present 90; then
+      pass "the destination has the column that the DDL of the source added"
+    else
+      fail "the destination does not have the column that the DDL of the source added" \
+           "the columns of the destination are: $(sink_dest_columns "$sink" | tr '\n' ' ')"
+    fi
+
+    mysql_root "$DB" -e "ALTER TABLE $TABLE ADD INDEX $DDL_INDEX ($DDL_COLUMN);"
+    if sink_wait_for_index "$sink" "$DDL_INDEX" present 90; then
+      pass "the destination has the index that the DDL of the source created"
+    else
+      fail "the destination does not have the index that the DDL of the source created" \
+           "the indexes of the destination are: $(sink_dest_indexes "$sink" | tr '\n' ' ')"
+    fi
+
+    mysql_root "$DB" -e "ALTER TABLE $TABLE DROP INDEX $DDL_INDEX;"
+    if sink_wait_for_index "$sink" "$DDL_INDEX" absent 90; then
+      pass "the index of the destination is gone"
+    else
+      fail "the index of the destination is not gone" \
+           "the indexes of the destination are: $(sink_dest_indexes "$sink" | tr '\n' ' ')"
+    fi
+
+    mysql_root "$DB" -e "ALTER TABLE $TABLE DROP COLUMN $DDL_COLUMN;"
+    if sink_wait_for_column "$sink" "$DDL_COLUMN" absent 90; then
+      pass "the column of the destination is gone"
+    else
+      fail "the column of the destination is not gone" \
+           "the columns of the destination are: $(sink_dest_columns "$sink" | tr '\n' ' ')"
+    fi
+  else
+    # The DDL is not applied to the destination: the sink has to consume the messages of it, and
+    # the destination must not change.
+    mysql_root "$DB" -e "
+      ALTER TABLE $TABLE ADD COLUMN $DDL_COLUMN VARCHAR(32) NULL;
+      ALTER TABLE $TABLE ADD INDEX $DDL_INDEX ($DDL_COLUMN);
+      ALTER TABLE $TABLE DROP INDEX $DDL_INDEX;
+      ALTER TABLE $TABLE DROP COLUMN $DDL_COLUMN;"
+
+    if wait_for_drain "$SINK_PORT" $(( before + 4 )) 120; then
+      pass "the sink consumed the messages of the DDL of the source"
+    else
+      fail "the sink did not consume the messages of the DDL of the source" \
+           "the sink handled $(handled_count "$SINK_PORT") messages instead of $(( before + 4 ))"
+    fi
+  fi
+
+  # The schema of the destination is the schema of the source: the column that the DDL added is
+  # gone and the index is gone.
+  if sink_has_destination "$sink"; then
+    local src_columns dst_columns
+    src_columns=$(source_columns | sort)
+    dst_columns=$(sink_dest_columns "$sink" | sort)
+    if [ "$src_columns" = "$dst_columns" ]; then
+      pass "the schema of the destination is the schema of the source"
+    else
+      fail "the schema of the destination is not the schema of the source" \
+           "the source holds the columns: $(echo "$src_columns" | tr '\n' ' '), the destination holds: $(echo "$dst_columns" | tr '\n' ' ')"
+    fi
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # a cell
 # ---------------------------------------------------------------------------
@@ -841,7 +925,16 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 8. the verification
+  # 8. the evolution of the schema of the source
+  # ---------------------------------------------------------------------------
+  # The schema of the table of the source changes while the sink is running: the DDL of the source
+  # is applied to the destination, and the destination has to follow every step of the evolution
+  # and to end up with the schema of the source.
+  log "the schema of the table of the source changes"
+  ddl_phase "$sink"
+
+  # ---------------------------------------------------------------------------
+  # 9. the verification
   # ---------------------------------------------------------------------------
   log "the rows of the source and of the destination"
   source_rows > "$CELL_DIR/source.tsv"
@@ -871,7 +964,7 @@ run_cell() {
       echo "inserted=8"
       echo "updated=1"
       echo "deleted=1"
-      echo "schema_changes=0"
+      echo "schema_changes=4"
       echo "leader_kills=$failover"
       echo "takeover_latency=${TAKEOVER_LATENCY:-0}"
       echo "takeover_min=${TAKEOVER_LATENCY:-0}"
@@ -897,7 +990,7 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 9. the result
+  # 10. the result
   # ---------------------------------------------------------------------------
   cell_result "$cell" "$mq" "$ha" "$sink" "$started" ""
   return 0

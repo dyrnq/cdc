@@ -175,6 +175,24 @@ class MysqlDdlTranslatorTest {
     }
 
     @Test
+    @DisplayName("an index is dropped with the schema of its table")
+    void anIndexIsDropped() {
+        List<String> statements = translate("ALTER TABLE `t_order` DROP INDEX `idx_name`");
+        assertEquals(1, statements.size());
+        // the index lives in the schema of the table: a name that is not in the path of the
+        // search is not resolved, and the index would not be dropped
+        assertEquals("DROP INDEX IF EXISTS \"landing\".\"idx_name\"", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("a key is dropped with the schema of its table")
+    void aKeyIsDropped() {
+        List<String> statements = translate("ALTER TABLE `t_order` DROP KEY `idx_name`");
+        assertEquals(1, statements.size());
+        assertEquals("DROP INDEX IF EXISTS \"landing\".\"idx_name\"", statements.get(0));
+    }
+
+    @Test
     @DisplayName("the foreign keys are dropped")
     void theForeignKeysAreDropped() {
         List<String> statements = translate("CREATE TABLE `t_order` ("

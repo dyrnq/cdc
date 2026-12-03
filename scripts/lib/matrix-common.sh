@@ -223,3 +223,12 @@ source_rows() {
     SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
     FROM $TABLE ORDER BY id;"
 }
+
+# The columns of the table of the source, in the order of the table: source_columns
+#
+# The names are one per line. They are the ones the schema of the destination has to hold.
+source_columns() {
+  mysql_root -N -B -e "
+    SELECT COLUMN_NAME FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA='$DB' AND TABLE_NAME='$TABLE' ORDER BY ORDINAL_POSITION;"
+}
