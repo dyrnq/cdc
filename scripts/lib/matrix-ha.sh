@@ -137,6 +137,23 @@ redis_hget() {
 # The position (file:position) of the shared offset: ha_shared_position <ha>
 ha_shared_position() {
   case "$1" in
+    none)
+      # The single instance deployment: the offset lives in a file of the process. A file that is
+      # missing or broken has no position: the capture starts from the current offset of the
+      # server then.
+      python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        offset = json.load(f)
+except Exception:
+    sys.exit(0)
+file = offset.get("file") or ""
+position = offset.get("position") or 0
+if file and position > 0:
+    print("%s:%s" % (file, position))
+' "$CELL_DIR/offset.json" 2>/dev/null || true
+      ;;
     jdbc)
       mysql_root -N -B -e "SELECT CONCAT(binlog_file,':',binlog_position)
                            FROM cdc.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'" 2>/dev/null

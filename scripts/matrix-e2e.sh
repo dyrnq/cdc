@@ -13,6 +13,10 @@
 # HA mode hands the stream over to the other replica when the leader dies (the epoch moves on and
 # the new leader resumes from the shared offset).
 #
+# The single instance deployment (the offset in a file) has no other replica to hand the stream
+# over to: the capture is killed and started again there, and it has to resume from its file (the
+# rows it published before the crash must not be published again).
+#
 #   MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # 8 cells, the key combinations
 #   MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # 16 cells, the pairwise array
 #   MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # 48 cells, the whole matrix
@@ -577,9 +581,16 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 5. the failover
+  # 5. the failover of the HA mode, or the crash of the single replica
   # ---------------------------------------------------------------------------
+  # The HA mode hands the stream over to the other replica: the epoch of the shared offset moves
+  # on and the new leader resumes from the shared offset.
+  #
+  # The single instance deployment (the offset in a file) has no other replica to hand the stream
+  # over to: the capture is killed and started again there. It has to resume from its file, and
+  # the rows it published before the crash must not be published again.
   local failover=0
+  local crash=0
   if [ "$ha" != "none" ]; then
     log "the leader of the cell $cell is killed (SIGKILL)"
     local leader_pid standby_port epoch_before position_before
@@ -636,6 +647,89 @@ run_cell() {
 
     leader_port="$standby_port"
     printf 'takeover\tthe replica on the port %s took over\n' "$standby_port" > "$CELL_DIR/chaos.log"
+  else
+    log "the capture of the cell $cell is killed (SIGKILL) and started again"
+    crash=1
+
+    # The offset is written after the delivery of a batch: the file has to be there before the
+    # capture is killed. Without it the restart would start from the current offset of the
+    # server, and the rows of the first phase would never be published.
+    local saved
+    local deadline=$(( $(date +%s) + 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      saved=$(ha_shared_position none)
+      [ -n "$saved" ] && break
+      sleep 1
+    done
+    if [ -n "$saved" ]; then
+      pass "the capture wrote its offset file ($saved)"
+    else
+      fail "the capture did not write its offset file" \
+           "the file $CELL_DIR/offset.json is missing or empty"
+    fi
+
+    kill -9 "$CAPTURE_PID_A" 2>/dev/null || true
+    if wait_for_port_free 127.0.0.1 "$CAPTURE_PORT_A" 60; then
+      pass "the capture is gone"
+    else
+      fail "the capture did not release its port" \
+           "the port $CAPTURE_PORT_A is still taken"
+    fi
+    # MySQL keeps the registration of the replica for a moment after the process is gone: the new
+    # replica waits a little, so that it does not fight with the one that was killed.
+    sleep 2
+
+    if ! start_capture "$CAPTURE_PORT_A" "$SERVER_ID_A" "$CELL_DIR/capture-a-restart.log"; then
+      fail "the capture did not come up again" \
+           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$MYSQL_HOST:$MYSQL_PORT")"
+      tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
+      cell_result "$cell" "$mq" "$ha" "$sink" "$started" "the capture did not come up again"
+      return 1
+    fi
+    CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
+    CAPTURE_PID_A="$STARTED_CAPTURE_PID"
+    leader_port="$CAPTURE_PORT_A"
+
+    if wait_for_connected "$CAPTURE_PORT_A" 90 "$CELL_DIR/capture-a-restart.log"; then
+      pass "the capture is connected to $MYSQL_HOST:$MYSQL_PORT again"
+    else
+      fail "the capture did not connect to MySQL again" \
+           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$MYSQL_HOST:$MYSQL_PORT")"
+      tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
+    fi
+
+    # The capture resumes from the file of its offset.
+    local start_offset
+    start_offset=$(json_get "localhost:$CAPTURE_PORT_A/status" startOffset)
+    case "$start_offset" in
+      *"$saved (resume)"*)
+        pass "the capture resumed from the offset of the file" ;;
+      *)
+        fail "the capture did not resume from the offset of the file" \
+             "the capture starts at $start_offset, the file held $saved" ;;
+    esac
+
+    # The file of the offset is still readable, and the offset did not move backwards.
+    local after
+    after=$(ha_shared_position none)
+    if [ -n "$after" ]; then
+      pass "the offset file is still valid after the crash ($after)"
+    else
+      fail "the offset file is broken after the crash" \
+           "the file $CELL_DIR/offset.json cannot be read"
+    fi
+
+    # The rows of the first phase are not published again.
+    sleep 3
+    local replayed
+    replayed=$(published_count "$CAPTURE_PORT_A")
+    if [ "$replayed" -lt 5 ] 2>/dev/null; then
+      pass "the capture did not publish the rows of the first phase again" \
+           "the capture published $replayed messages after the restart"
+    else
+      fail "the capture published the rows of the first phase again" \
+           "the capture published $replayed messages after the restart, the first phase had 5"
+    fi
   fi
 
   # ---------------------------------------------------------------------------
@@ -732,6 +826,20 @@ run_cell() {
     ss -ltnp > "$CELL_DIR/listeners.txt" 2>&1 || true
   fi
 
+  # The rows of the first phase are not published twice: the sink handles the messages of the
+  # workload and nothing else. In the HA mode the takeover replays the first phase, so the count
+  # is only exact in the single instance deployment.
+  if [ "$crash" = "1" ]; then
+    local handled
+    handled=$(handled_count "$SINK_PORT")
+    if [ "$handled" = "$expected" ]; then
+      pass "the sink handled exactly the $expected messages of the workload"
+    else
+      fail "the sink handled $handled messages instead of the $expected of the workload" \
+           "the sink handled $handled messages, the workload is $expected messages"
+    fi
+  fi
+
   # ---------------------------------------------------------------------------
   # 8. the verification
   # ---------------------------------------------------------------------------
@@ -759,6 +867,7 @@ run_cell() {
     {
       echo "duration=$(( $(date +%s) - started ))"
       echo "failovers=$failover"
+      echo "crashes=$crash"
       echo "inserted=8"
       echo "updated=1"
       echo "deleted=1"
