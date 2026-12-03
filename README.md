@@ -1045,6 +1045,7 @@ The types of the fault rotate over the run, so that a run of ten minutes covers 
 | `timeout` | the connection dies a few seconds after it is made: a broken connection in the middle of the stream |
 | `latency` | the data is delayed: a source whose IO is slow |
 | `bandwidth` | the data is slow: a link with a limit of the throughput |
+| `restart` | the source itself is restarted: the binlog connection dies and the coordination with the source (the election and the shared offset) goes down with it |
 
 The capture has to reconnect and to go on where it stopped: the rows that are written during a fault
 have to be delivered all the same. The comparison of the source with the sink at the end of the run
@@ -1053,10 +1054,15 @@ missing row.
 
 The election and the shared offset stay on the source itself (not on the proxy), so that a fault of
 the stream does not move the leadership: the takeovers are the job of the kills of the chaos, and
-the test measures them separately.
+the test measures them separately. The restart of the source is the exception — the coordination
+lives in the source, so it goes down with it, and the replicas compete for the leadership again
+when the source answers.
 
 The faults are off with `E2E_FAULT_ENABLED=0`, and the pause between them and their length are
-`E2E_FAULT_MIN_SECONDS`, `E2E_FAULT_MAX_SECONDS` and `E2E_FAULT_SECONDS`. The summary of the run
+`E2E_FAULT_MIN_SECONDS`, `E2E_FAULT_MAX_SECONDS` and `E2E_FAULT_SECONDS`. The restart of the source
+is off by default (`E2E_FAULT_RESTART=1` turns it on): the MySQL of a development machine is often
+shared with other programs, and the test has no business stopping it. The continuous integration
+turns it on, because the source there is a container of the job alone. The summary of the run
 counts the faults of every type.
 
 The same test runs on a local machine:

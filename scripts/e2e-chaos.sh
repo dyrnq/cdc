@@ -89,15 +89,24 @@ WRITE_INTERVAL=${WRITE_INTERVAL_SECONDS:-0.25}
 
 # The faults of the source: the source stops answering for a while, over and over again. The
 # capture reads the binlog through a toxiproxy, and the fault is injected into that proxy: the
-# source itself is never touched.
+# source itself is never touched (the restart of the source is the exception, and it is off by
+# default: the MySQL of a development machine is often shared with other programs).
 FAULT_ENABLED=${E2E_FAULT_ENABLED:-1}
 # the pause between two faults (seconds)
 FAULT_MIN=${E2E_FAULT_MIN_SECONDS:-30}
 FAULT_MAX=${E2E_FAULT_MAX_SECONDS:-60}
 # how long a fault lasts (seconds)
 FAULT_SECONDS=${E2E_FAULT_SECONDS:-8}
+# the restart of the source: it stops the server and starts it again. It is off by default, and
+# the continuous integration turns it on (the source there is a container of the job alone).
+FAULT_RESTART=${E2E_FAULT_RESTART:-0}
+# the container of the source (empty: the first container of the image of MySQL of the machine)
+FAULT_MYSQL_CONTAINER=${E2E_MYSQL_CONTAINER:-}
 # the types of the fault, in the order they are handed out
 FAULT_TYPES=(partition timeout latency bandwidth)
+if [ "$FAULT_RESTART" = "1" ]; then
+  FAULT_TYPES+=(restart)
+fi
 # the toxiproxy of the faults
 TOXIPROXY_API=${TOXIPROXY_API:-127.0.0.1:8474}
 TOXIPROXY_IMAGE=${TOXIPROXY_IMAGE:-shopify/toxiproxy:latest}
@@ -395,14 +404,15 @@ chaos_loop() {
 # ---------------------------------------------------------------------------
 
 # The source stops answering for a while, over and over again. The types rotate, so that a run
-# covers a network partition, a broken connection, a slow source and a slow link.
+# covers a network partition, a broken connection, a slow source and a slow link (and the restart
+# of the source, when it is enabled).
 #
 # The capture has to reconnect and to go on where it stopped: the rows that are written during
 # the fault have to be delivered all the same (the comparison of the source with the sink at the
 # end of the run is the proof).
 fault_loop() {
   local end=$(( $(date +%s) + DURATION ))
-  local count=0 partition=0 timeout=0 latency=0 bandwidth=0
+  local count=0 partition=0 timeout=0 latency=0 bandwidth=0 restart=0
   : > "$WORK/faults.stats"
   while [ "$(date +%s)" -lt "$end" ]; do
     sleep $(( FAULT_MIN + RANDOM % (FAULT_MAX - FAULT_MIN + 1) ))
@@ -415,17 +425,57 @@ fault_loop() {
       timeout) timeout=$(( timeout + 1 )) ;;
       latency) latency=$(( latency + 1 )) ;;
       bandwidth) bandwidth=$(( bandwidth + 1 )) ;;
+      restart) restart=$(( restart + 1 )) ;;
     esac
-    chaos_log "fault-$type" "the source stops answering for ${FAULT_SECONDS}s"
-    fault_inject "$type" "$FAULT_PROXY"
-    sleep "$FAULT_SECONDS"
-    fault_release "$FAULT_PROXY"
+    if [ "$type" = "restart" ]; then
+      # The source itself goes down and comes back: the binlog connection dies and the
+      # coordination with the source (the election and the shared offset) goes down with it.
+      chaos_log "fault-restart" "the source is restarted"
+      restart_source
+    else
+      chaos_log "fault-$type" "the source stops answering for ${FAULT_SECONDS}s"
+      fault_inject "$type" "$FAULT_PROXY"
+      sleep "$FAULT_SECONDS"
+      fault_release "$FAULT_PROXY"
+    fi
     chaos_log "fault-over" "the source answers again (the fault was $type)"
-    printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\n' \
-      "$count" "$partition" "$timeout" "$latency" "$bandwidth" > "$WORK/faults.stats"
+    printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\nfault_restart=%s\n' \
+      "$count" "$partition" "$timeout" "$latency" "$bandwidth" "$restart" > "$WORK/faults.stats"
   done
-  printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\n' \
-    "$count" "$partition" "$timeout" "$latency" "$bandwidth" > "$WORK/faults.stats"
+  printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\nfault_restart=%s\n' \
+    "$count" "$partition" "$timeout" "$latency" "$bandwidth" "$restart" > "$WORK/faults.stats"
+}
+
+# The source is restarted: the container of the source is stopped and started again.
+#
+# The container is the one of E2E_MYSQL_CONTAINER, or the first container of the image of MySQL
+# that runs on the machine. The restart is off by default: the MySQL of a development machine is
+# often shared with other programs, and the test has no business stopping it. The continuous
+# integration turns it on: the source there is a container of the job alone.
+restart_source() {
+  local container="${E2E_MYSQL_CONTAINER:-}"
+  if [ -z "$container" ]; then
+    container=$(docker ps --filter "ancestor=mysql:8.0" --format '{{.Names}}' 2>/dev/null | head -1)
+  fi
+  if [ -z "$container" ]; then
+    log "the source is not a container of docker: the restart of the source is skipped"
+    return 0
+  fi
+
+  log "the source is restarted (the container $container)"
+  docker restart "$container" >/dev/null 2>&1 || true
+
+  # The source has to answer again before the run goes on: the capture waits for it too.
+  local deadline=$(( $(date +%s) + 180 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if mysql_root -e "SELECT 1" >/dev/null 2>&1; then
+      info "the source answers again after the restart"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "the source did not answer again after the restart" >&2
+  return 1
 }
 
 # ---------------------------------------------------------------------------

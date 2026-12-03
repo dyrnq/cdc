@@ -81,6 +81,9 @@ jobs:
         id: chaos
         env:
           E2E_DURATION_SECONDS: ${{ inputs.duration || '600' }}
+          # The source of the job is a container of the job alone, so it can be restarted: the
+          # binlog connection dies and the coordination with the source goes down with it.
+          E2E_FAULT_RESTART: 1
         run: ./scripts/e2e-chaos.sh
       - name: the report and the logs
         if: always()
