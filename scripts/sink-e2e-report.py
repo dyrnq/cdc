@@ -10,7 +10,8 @@ Usage:
     sink-e2e-report.py --checks checks.tsv --source source.txt --mysql mysql.txt \
                        --postgresql postgresql.txt --workload workload.env \
                        --capture-status capture.json --sink-status sink.json \
-                       --pg-status pg.json --out report.md --summary summary.md
+                       --sink2-status sink2.json --pg-status pg.json \
+                       --out report.md --summary summary.md
 
 The exit code is 0 when every check passed and 1 when one of them failed.
 """
@@ -164,6 +165,7 @@ def build_report(args):
     postgresql = read_lines(args.postgresql)
     capture = read_json(args.capture_status)
     sink = read_json(args.sink_status)
+    sink2 = read_json(args.sink2_status)
     pg = read_json(args.pg_status)
 
     failed = [c for c in checks if c[0] != "ok"]
@@ -194,6 +196,9 @@ def build_report(args):
                     "%s.%s" % (workload.get("dest", "?"), workload.get("table", "?")),
                 ],
                 ["the rows of the test", workload.get("rows", "?")],
+                ["the consumer group of MySQL", workload.get("group", "?")],
+                ["the members of the group", workload.get("group_members", "?")],
+                ["the rows of the group", workload.get("group_rows", "?")],
                 ["the rows without a primary key", workload.get("nopk_rows", "?")],
                 ["the messages expected", workload.get("expected", "?")],
                 ["the messages handled", workload.get("handled", "?")],
@@ -255,6 +260,26 @@ def build_report(args):
                     ", ".join(sink.get("spi", {}).get("sinks", [])) or "?",
                 ],
                 [
+                    "the group of MySQL",
+                    sink.get("mq", {}).get("type", "?"),
+                    workload.get("group", "?"),
+                    sink.get("sink", {}).get("type", "?"),
+                    workload.get("handled", "?"),
+                    workload.get("poisoned", "?"),
+                    "-",
+                    "the sum of the counters of its members",
+                ],
+                [
+                    "the second sink of MySQL",
+                    sink2.get("mq", {}).get("type", "?"),
+                    sink2.get("mq", {}).get("groupId", "?"),
+                    sink2.get("sink", {}).get("type", "?"),
+                    counters(sink2).get("handled", "?"),
+                    counters(sink2).get("poisoned", "?"),
+                    counters(sink2).get("failures", "?"),
+                    ", ".join(sink2.get("spi", {}).get("sinks", [])) or "?",
+                ],
+                [
                     "the sink of PostgreSQL",
                     pg.get("mq", {}).get("type", "?"),
                     pg.get("mq", {}).get("groupId", "?"),
@@ -276,6 +301,7 @@ def build_report(args):
         for name, path in (
             ("the capture", args.capture_log),
             ("the sink of MySQL", args.sink_log),
+            ("the second sink of MySQL", args.sink2_log),
             ("the sink of PostgreSQL", args.pg_log),
         ):
             content = tail(path)
@@ -296,9 +322,13 @@ def main():
     parser.add_argument("--workload", default="", help="the file of the workload of the test")
     parser.add_argument("--capture-status", default="", help="the /status of the capture")
     parser.add_argument("--sink-status", default="", help="the /status of the sink of MySQL")
+    parser.add_argument(
+        "--sink2-status", default="", help="the /status of the second sink of MySQL")
     parser.add_argument("--pg-status", default="", help="the /status of the sink of PostgreSQL")
     parser.add_argument("--capture-log", default="", help="the log of the capture")
     parser.add_argument("--sink-log", default="", help="the log of the sink of MySQL")
+    parser.add_argument(
+        "--sink2-log", default="", help="the log of the second sink of MySQL")
     parser.add_argument("--pg-log", default="", help="the log of the sink of PostgreSQL")
     parser.add_argument("--out", default="", help="the report file")
     parser.add_argument("--summary", default="", help="the GitHub job summary file")

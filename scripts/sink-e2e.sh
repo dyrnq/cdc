@@ -20,9 +20,14 @@
 #   9. the sink commits its offsets;
 #  10. a message that cannot be decoded (a poison message) does not block the partition: it is
 #      skipped, counted, written to the dead letter, and the messages behind it land all the same.
+#  11. two sinks of the same consumer group share the work: every message of the group is handled
+#      by exactly one of them;
+#  12. a member of the group that dies does not stop the group: the other one goes on;
+#  13. the messages that a dead member had read but not acknowledged are taken over by the
+#      survivors: no row is lost.
 #
-# A markdown summary of the run is rendered at the end: the checks, the state of the three
-# processes and the rows of the source and of the two destinations. It is written into
+# A markdown summary of the run is rendered at the end: the checks, the state of the processes and
+# the rows of the source and of the two destinations. It is written into
 # $WORK/report.md, and it is appended to the summary of the job when the CI runs it (the variable
 # GITHUB_STEP_SUMMARY).
 #
@@ -103,6 +108,9 @@ REDIS_PREFIX=${REDIS_PREFIX:-cdc-sink-e2e}
 PORT=${PORT:-8090}
 SINK_PORT=${SINK_PORT:-8095}
 PG_SINK_PORT=${PG_SINK_PORT:-8096}
+# The second sink of the MySQL landing: it is a member of the same consumer group, so the two of
+# them share the work (the horizontal concurrency of the sink).
+SINK2_PORT=${SINK2_PORT:-8097}
 
 # The database of the source
 DB=${DB:-demo}
@@ -133,13 +141,36 @@ PG_URL=${PG_URL:-"jdbc:postgresql://$PG_HOST:$PG_PORT/$PG_DATABASE"}
 # so both of them see every message.
 GROUP_MYSQL=${GROUP_MYSQL:-cdc-sink-e2e-mysql}
 GROUP_PG=${GROUP_PG:-cdc-sink-e2e-pg}
+# The name of the consumer of the second sink of the MySQL landing inside its group: two members
+# of a group need two names.
+CONSUMER_MYSQL_2=${CONSUMER_MYSQL_2:-cdc-sink-e2e-mysql-2}
+# The rows of the test of the group: they are published when the members of the group are at
+# work (the first member of the group dies, then the second one dies, and then the entries of the
+# dead member are taken over by the one that comes back).
+GROUP_ROWS=${GROUP_ROWS:-3}
+# The rows of the phases of the group: three rounds of them (the first member of the group dies,
+# then the second one dies, then the entries of the dead member are taken over).
+GROUP_ROWS_TOTAL=$(( 3 * GROUP_ROWS ))
+# How long an entry of a consumer that died waits before another consumer claims it. It is short
+# here, so that the test does not wait for the default of half a minute.
+CLAIM_MIN_IDLE_MS=${CLAIM_MIN_IDLE_MS:-5000}
 # The topics of this run only: the sinks of a previous run may have left messages that were not
 # acknowledged (a run that was killed in the middle), and they would be delivered again and
 # counted, so that the counters of the run would not be the counters of the run.
 TOPIC_PATTERN="^flink\\.$DB\\.($TABLE|$NOPK_TABLE)$"
+# The topic of the table of the test: the messages of the group of the MySQL landing are
+# published in it
+MAIN_TOPIC="flink.$DB.$TABLE"
 
 FAILED=0
 PIDS=()
+# The counters of the members of the group of the MySQL landing: they are remembered when a
+# member dies, so that the sum of the group does not fall. A member that comes back starts at
+# zero, so the count it had before is kept aside and the count of the new process is added to it.
+SINK1_HANDLED=0
+SINK1_POISONED=0
+SINK2_HANDLED=0
+SINK2_POISONED=0
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -156,6 +187,7 @@ fail() { printf '\033[1;31m  FAIL\033[0m %s\n' "$1"; record failed "$1" "${2:-}"
 save_status() {
   { curl -s --max-time 3 "localhost:$PORT/status" 2>/dev/null || true; } > "$WORK/capture-status.json"
   { curl -s --max-time 3 "localhost:$SINK_PORT/status" 2>/dev/null || true; } > "$WORK/sink-status.json"
+  { curl -s --max-time 3 "localhost:$SINK2_PORT/status" 2>/dev/null || true; } > "$WORK/sink2-status.json"
   { curl -s --max-time 3 "localhost:$PG_SINK_PORT/status" 2>/dev/null || true; } > "$WORK/pg-status.json"
 }
 
@@ -171,9 +203,11 @@ render_report() {
     --workload "$WORKLOAD"
     --capture-status "$WORK/capture-status.json"
     --sink-status "$WORK/sink-status.json"
+    --sink2-status "$WORK/sink2-status.json"
     --pg-status "$WORK/pg-status.json"
     --capture-log "$WORK/capture.log"
     --sink-log "$WORK/sink-mysql.log"
+    --sink2-log "$WORK/sink-mysql-2.log"
     --pg-log "$WORK/sink-postgresql.log"
     --out "$WORK/report.md"
   )
@@ -200,10 +234,13 @@ write_workload() {
     echo "rows=$ROWS"
     echo "nopk_rows=$NOPK_ROWS"
     echo "expected=${EXPECTED:-0}"
-    echo "handled=$(handled_count "$SINK_PORT")"
-    echo "poisoned=$(poisoned_count "$SINK_PORT")"
+    echo "handled=$(group_handled)"
+    echo "poisoned=$(group_poisoned)"
     echo "published=${published:-0}"
     echo "source_rows=$source_rows"
+    echo "group=$GROUP_MYSQL"
+    echo "group_members=2"
+    echo "group_rows=$GROUP_ROWS"
   } > "$WORKLOAD"
 }
 
@@ -295,6 +332,53 @@ handled_count() {
   echo "$count"
 }
 
+# The counter of a sink, empty when the sink is not reachable any more: sink_counter <port> <name>
+sink_counter() {
+  json_get "localhost:$1/status" "counters.$2"
+}
+
+# The number of the messages that the group of the MySQL landing handled: the counters of its
+# members are added up, because a message of the group is handled by exactly one of them.
+#
+# The counter of a member that is gone is the one it had reached when it died: the sum of the
+# group must not fall when a member is killed. A member that comes back starts at zero, so the
+# count it had before is kept aside and the count of the new process is added to it.
+group_handled() {
+  local first second count
+  count=$(sink_counter "$SINK_PORT" handled)
+  first=$(( SINK1_HANDLED + ${count:-0} ))
+  count=$(sink_counter "$SINK2_PORT" handled)
+  second=$(( SINK2_HANDLED + ${count:-0} ))
+  echo "$(( first + second ))"
+}
+
+# The number of the messages that the group of the MySQL landing could not decode: the counters
+# of its members are added up (the message that cannot be decoded is delivered to one of them
+# only, so the counter of the other one stays at zero).
+group_poisoned() {
+  local first second count
+  count=$(sink_counter "$SINK_PORT" poisoned)
+  first=$(( SINK1_POISONED + ${count:-0} ))
+  count=$(sink_counter "$SINK2_PORT" poisoned)
+  second=$(( SINK2_POISONED + ${count:-0} ))
+  echo "$(( first + second ))"
+}
+
+# Remembers the counters of a member of the group of the MySQL landing before it is killed:
+# remember_member <1|2> <port>
+remember_member() {
+  local which="$1" port="$2" handled poisoned
+  handled=$(sink_counter "$port" handled)
+  poisoned=$(sink_counter "$port" poisoned)
+  if [ "$which" = "1" ]; then
+    SINK1_HANDLED=$(( SINK1_HANDLED + ${handled:-0} ))
+    SINK1_POISONED=$(( SINK1_POISONED + ${poisoned:-0} ))
+  else
+    SINK2_HANDLED=$(( SINK2_HANDLED + ${handled:-0} ))
+    SINK2_POISONED=$(( SINK2_POISONED + ${poisoned:-0} ))
+  fi
+}
+
 # The number of the messages that a sink could not decode: poisoned_count <port>
 poisoned_count() {
   local count
@@ -359,6 +443,57 @@ redis_xadd() {
   python3 "$REDIS_SCRIPT" "${args[@]}" 2>/dev/null || true
 }
 
+# Reads the entries of a stream as a member of a consumer group: the entries are delivered to the
+# consumer and stay in the pending list of the group, they are not acknowledged.
+#
+# It stands for a consumer that read the entries and died before it could acknowledge them: the
+# entries stay pending until another member of the group claims them.
+#
+# The ids of the entries that were read come out, one per line.
+redis_xreadgroup() {
+  local key="$1" group="$2" consumer="$3" count="$4"
+  python3 "$REDIS_SCRIPT" xreadgroup --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --key "$key" --group "$group" --consumer "$consumer" --count "$count" 2>/dev/null || true
+}
+
+# Inserts <count> rows of the source and waits until the capture published them:
+# publish_rows <count> <tag>
+#
+# The rows are new ones: a row that two members of the group write would not have a defined
+# order in the destination.
+publish_rows() {
+  local count="$1" tag="$2" i values=""
+  local published
+  published=$(published_count)
+  for i in $(seq 1 "$count"); do
+    [ -n "$values" ] && values="$values,"
+    values="$values('$tag-$i',$i.0000,$i,NULL)"
+  done
+  mysql_root "$DB" -e "INSERT INTO $TABLE(order_no, amount, qty, note) VALUES $values;"
+  wait_for_published $(( published + count )) 60
+}
+
+# Publishes <count> rows of the group and checks that the group handled exactly <count> messages
+# more: publish_and_check <count> <tag> <before> <what>
+#
+# The group handles a message once and only once, so the sum of the counters of its members grows
+# by the number of the messages that were published.
+publish_and_check() {
+  local count="$1" tag="$2" before="$3" what="$4" after
+  publish_rows "$count" "$tag"
+  if ! wait_for_group_handled $(( before + count )) 60; then
+    fail "$what" "the group handled $(group_handled) messages instead of the $(( before + count )) of the workload"
+    return 1
+  fi
+  after=$(group_handled)
+  if [ "$after" = "$(( before + count ))" ]; then
+    pass "$what" "the group handled $after messages"
+    return 0
+  fi
+  fail "$what" "the group handled $after messages instead of the $(( before + count )) of the workload"
+  return 1
+}
+
 # The topics that a sink committed the offsets of: the JSON of the offsets goes in, the names of
 # the topics come out.
 offset_topics() {
@@ -379,13 +514,110 @@ wait_for_handled() {
   local want="$1" timeout="$2"
   local deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ "$(handled_count "$SINK_PORT")" -ge "$want" ] \
+    if [ "$(group_handled)" -ge "$want" ] \
        && [ "$(handled_count "$PG_SINK_PORT")" -ge "$want" ]; then
       return 0
     fi
     sleep 1
   done
   return 1
+}
+
+# Waits until the group of the MySQL landing handled at least <want> messages and its counter
+# does not move anymore: wait_for_group_handled <want> <timeout>
+wait_for_group_handled() {
+  local want="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout )) last=-1 stable=0 count
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    count=$(group_handled)
+    if [ "$count" = "$last" ] && [ "$count" -ge "$want" ]; then
+      stable=$(( stable + 1 ))
+      [ "$stable" -ge 2 ] && return 0
+    else
+      stable=0
+      last="$count"
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The number of the entries of the group that have been delivered to one of its members and have
+# not been acknowledged yet: the entries of a member that died wait there until another member
+# claims them.
+group_pending() {
+  local count
+  count=$(python3 "$REDIS_SCRIPT" xpending --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --key "$REDIS_PREFIX$MAIN_TOPIC" --group "$GROUP_MYSQL" 2>/dev/null || true)
+  case "$count" in
+    ''|*[!0-9]*) echo 0 ;;
+    *) echo "$count" ;;
+  esac
+}
+
+# Waits until the group has no entry that waits for its acknowledgement:
+# wait_for_group_pending <timeout>
+wait_for_group_pending() {
+  local timeout="$1"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(group_pending)" = "0" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until the port does not take a connection any more:
+# wait_for_port_free <port> <timeout>
+wait_for_port_free() {
+  local port="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if ! port_open 127.0.0.1 "$port"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Starts the sink of the MySQL landing:
+# start_sink_mysql <port> <log> <instance-id> [consumer]
+#
+# The name of the consumer inside the group is left out when it is not given: the sink then names
+# itself after the group, the host and its process, so that every member of the group is a
+# consumer of its own.
+start_sink_mysql() {
+  local port="$1" logfile="$2" instance="$3" consumer="${4:-}"
+  local args=(
+    --server.port="$port"
+    --cdc.sink.mq.type=redis
+    --cdc.sink.mq.options.host="$REDIS_HOST"
+    --cdc.sink.mq.options.port="$REDIS_PORT"
+    --cdc.sink.mq.options.key-prefix="$REDIS_PREFIX"
+    --cdc.sink.mq.env=PROD
+    --cdc.sink.mq.group-id="$GROUP_MYSQL"
+    --cdc.sink.mq.topic-pattern="$TOPIC_PATTERN"
+    --cdc.sink.mq.options.claim-min-idle-ms="$CLAIM_MIN_IDLE_MS"
+    --cdc.sink.sink.type=jdbc
+    "--cdc.sink.sink.options.url=$MYSQL_URL"
+    "--cdc.sink.sink.options.username=$MYSQL_ROOT_USER"
+    "--cdc.sink.sink.options.password=$MYSQL_ROOT_PASSWORD"
+    "--cdc.sink.sink.options.schema=$DEST"
+    --cdc.sink.dead-letter-dir="$DEAD_LETTER"
+    --cdc.sink.poison-policy="$POISON_POLICY"
+    --cdc.sink.instance-id="$instance"
+  )
+  if [ -n "$consumer" ]; then
+    args+=(--cdc.sink.mq.options.consumer-name="$consumer")
+  fi
+  CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_JDBC" "$SINK_LAUNCHER" "${args[@]}" >> "$logfile" 2>&1 &
+  SINK_STARTED_PID=$!
+  # the sink is killed on purpose in the phases of the group: the shell must not report the
+  # termination of the job, it is not a failure of the test
+  disown "$SINK_STARTED_PID" 2>/dev/null || true
 }
 
 # The type of a column of the destination of MySQL: mysql_type <table> <column>
@@ -499,30 +731,18 @@ CDC_JAR="$CAPTURE_JAR" CDC_LIB="$LIB_CAPTURE" "$CAPTURE_LAUNCHER" \
   --cdc.capture.mq.options.key-prefix="$REDIS_PREFIX" \
   --cdc.capture.offset-options.path="$WORK/offset.json" \
   > "$WORK/capture.log" 2>&1 &
-PIDS+=($!)
+CAPTURE_PID=$!
+PIDS+=("$CAPTURE_PID")
 
 log "starting the sink of the MySQL landing (sink=jdbc)"
 # The DDL of the source is not applied: the table of the destination is built out of the schema
 # of the source (the cdc.schema header), the way the Debezium JDBC sink does it.
-CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_JDBC" "$SINK_LAUNCHER" \
-  --server.port="$SINK_PORT" \
-  --cdc.sink.mq.type=redis \
-  --cdc.sink.mq.options.host="$REDIS_HOST" \
-  --cdc.sink.mq.options.port="$REDIS_PORT" \
-  --cdc.sink.mq.options.key-prefix="$REDIS_PREFIX" \
-  --cdc.sink.mq.env=PROD \
-  --cdc.sink.mq.group-id="$GROUP_MYSQL" \
-  --cdc.sink.mq.topic-pattern="$TOPIC_PATTERN" \
-  --cdc.sink.sink.type=jdbc \
-  "--cdc.sink.sink.options.url=$MYSQL_URL" \
-  --cdc.sink.sink.options.username="$MYSQL_ROOT_USER" \
-  --cdc.sink.sink.options.password="$MYSQL_ROOT_PASSWORD" \
-  --cdc.sink.sink.options.schema="$DEST" \
-  --cdc.sink.dead-letter-dir="$DEAD_LETTER" \
-  --cdc.sink.poison-policy="$POISON_POLICY" \
-  --cdc.sink.instance-id=sink-e2e-mysql \
-  > "$WORK/sink-mysql.log" 2>&1 &
-PIDS+=($!)
+#
+# The sink is started by a function, because the group of the MySQL landing starts it again and
+# again: a member of the group that comes back has to be a member of the group too.
+start_sink_mysql "$SINK_PORT" "$WORK/sink-mysql.log" "sink-e2e-mysql"
+SINK_PID=$SINK_STARTED_PID
+PIDS+=("$SINK_PID")
 
 log "starting the sink of the PostgreSQL landing (sink=postgresql)"
 # The DDL of the source is applied: the statement of MySQL is translated into the statement of
@@ -536,6 +756,7 @@ CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_PG" "$SINK_LAUNCHER" \
   --cdc.sink.mq.env=PROD \
   --cdc.sink.mq.group-id="$GROUP_PG" \
   --cdc.sink.mq.topic-pattern="$TOPIC_PATTERN" \
+  --cdc.sink.mq.options.claim-min-idle-ms="$CLAIM_MIN_IDLE_MS" \
   --cdc.sink.sink.type=postgresql \
   "--cdc.sink.sink.options.url=$PG_URL" \
   --cdc.sink.sink.options.username="$PG_USER" \
@@ -546,7 +767,8 @@ CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_PG" "$SINK_LAUNCHER" \
   --cdc.sink.poison-policy="$POISON_POLICY" \
   --cdc.sink.instance-id=sink-e2e-postgresql \
   > "$WORK/sink-postgresql.log" 2>&1 &
-PIDS+=($!)
+PG_SINK_PID=$!
+PIDS+=("$PG_SINK_PID")
 
 # the capture has to be connected and the sinks have to be running
 DEADLINE=$(( $(date +%s) + 60 ))
@@ -652,7 +874,6 @@ fi
 # land all the same.
 log "publishing a message that cannot be decoded"
 POISON_BODY="this is not a change of this protocol"
-POISON_TOPIC="flink.$DB.$TABLE"
 
 # the message before the poison message: it makes sure that the poison message is in the middle
 # of the stream and not at its end
@@ -665,12 +886,12 @@ else
        "the capture published $(published_count) of $(( PUBLISHED + 1 )) messages"
 fi
 
-POISON_ID=$(redis_xadd "$REDIS_PREFIX$POISON_TOPIC" "$POISON_BODY" "cdc.db=$DB" "cdc.table=$TABLE")
+POISON_ID=$(redis_xadd "$REDIS_PREFIX$MAIN_TOPIC" "$POISON_BODY" "cdc.db=$DB" "cdc.table=$TABLE")
 if [ -n "$POISON_ID" ]; then
   info "the message that cannot be decoded is $POISON_ID"
 else
   fail "the message that cannot be decoded was published" \
-       "the message could not be written into the stream of $POISON_TOPIC"
+       "the message could not be written into the stream of $MAIN_TOPIC"
 fi
 POISON_MS=${POISON_ID%%-*}
 
@@ -718,8 +939,8 @@ else
 fi
 
 # the offset moved past the message that could not be decoded: the partition is not blocked
-MYSQL_OFFSET=$(committed_offset "$SINK_PORT" "$POISON_TOPIC")
-PG_OFFSET=$(committed_offset "$PG_SINK_PORT" "$POISON_TOPIC")
+MYSQL_OFFSET=$(committed_offset "$SINK_PORT" "$MAIN_TOPIC")
+PG_OFFSET=$(committed_offset "$PG_SINK_PORT" "$MAIN_TOPIC")
 if [ -n "$MYSQL_OFFSET" ] && [ -n "$POISON_MS" ] && [ "$MYSQL_OFFSET" -ge "$POISON_MS" ]; then
   pass "the sink of MySQL committed its offset past the message that could not be decoded" \
        "the offset is $MYSQL_OFFSET, the message was $POISON_ID"
@@ -749,7 +970,182 @@ PG_NOTE=$(psql_root -t -A -c "SELECT note FROM \"$DEST\".\"$TABLE\" WHERE order_
 write_workload
 
 # ---------------------------------------------------------------------------
-# 6. the verification
+# 6. two sinks of the same consumer group
+# ---------------------------------------------------------------------------
+# The second sink of the MySQL landing is a member of the same consumer group as the first one:
+# the two of them share the work, and a message of the group is handled by exactly one of them.
+#
+# The group is checked with the members it has: one of them dies and the other one goes on with
+# the work, a member that comes back takes the work of the group again, and the entries that a
+# dead member had read but not acknowledged are claimed by the one that is left.
+log "starting the second sink of the MySQL landing (the same consumer group)"
+start_sink_mysql "$SINK2_PORT" "$WORK/sink-mysql-2.log" "sink-e2e-mysql-2" "$CONSUMER_MYSQL_2"
+SINK2_PID=$SINK_STARTED_PID
+PIDS+=("$SINK2_PID")
+
+DEADLINE=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  [ "$(json_get "localhost:$SINK2_PORT/status" running)" = "True" ] && break
+  sleep 1
+done
+if [ "$(json_get "localhost:$SINK2_PORT/status" running)" = "True" ]; then
+  pass "the second sink of the MySQL landing is running" "it listens on the port $SINK2_PORT"
+else
+  fail "the second sink of the MySQL landing did not start" "it is not running on the port $SINK2_PORT"
+  tail -20 "$WORK/sink-mysql-2.log" >&2 || true
+fi
+
+# the log of the sink says which group it joined and under which name
+IN_GROUP=""
+DEADLINE=$(( $(date +%s) + 30 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  if grep -q "group=$GROUP_MYSQL consumer=$CONSUMER_MYSQL_2" "$WORK/sink-mysql-2.log" 2>/dev/null; then
+    IN_GROUP="yes"
+    break
+  fi
+  sleep 1
+done
+if [ -n "$IN_GROUP" ]; then
+  pass "the second sink is a member of the group of the first one" \
+       "group=$GROUP_MYSQL, consumer=$CONSUMER_MYSQL_2"
+else
+  fail "the second sink is not a member of the group of the first one" \
+       "its log does not hold 'group=$GROUP_MYSQL consumer=$CONSUMER_MYSQL_2'"
+fi
+
+# the first member of the group dies: the member that is left goes on with the work
+log "killing the first member of the group"
+BEFORE=$(group_handled)
+if wait_for_group_pending 30; then
+  remember_member 1 "$SINK_PORT"
+  kill -9 "$SINK_PID" 2>/dev/null || true
+  if wait_for_port_free "$SINK_PORT" 30; then
+    pass "the first member of the group is gone" "the port $SINK_PORT is free"
+  else
+    fail "the first member of the group did not go away" "the port $SINK_PORT is still taken"
+  fi
+else
+  fail "the group had entries that waited for their acknowledgement before the kill" \
+       "$(group_pending) entries are pending"
+fi
+
+publish_and_check "$GROUP_ROWS" "GROUP-A" "$BEFORE" \
+  "the member of the group that was left handled the work of the group"
+
+# the member that comes back takes the work of the group again: the second one dies this time
+log "starting the first member of the group again"
+start_sink_mysql "$SINK_PORT" "$WORK/sink-mysql.log" "sink-e2e-mysql"
+SINK_PID=$SINK_STARTED_PID
+PIDS+=("$SINK_PID")
+
+DEADLINE=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  [ "$(json_get "localhost:$SINK_PORT/status" running)" = "True" ] && break
+  sleep 1
+done
+if [ "$(json_get "localhost:$SINK_PORT/status" running)" = "True" ]; then
+  pass "the first member of the group is a member of the group again" "it listens on the port $SINK_PORT"
+else
+  fail "the first member of the group did not start again" "it is not running on the port $SINK_PORT"
+  tail -20 "$WORK/sink-mysql.log" >&2 || true
+fi
+
+log "killing the second member of the group"
+BEFORE=$(group_handled)
+if wait_for_group_pending 30; then
+  remember_member 2 "$SINK2_PORT"
+  kill -9 "$SINK2_PID" 2>/dev/null || true
+  if wait_for_port_free "$SINK2_PORT" 30; then
+    pass "the second member of the group is gone" "the port $SINK2_PORT is free"
+  else
+    fail "the second member of the group did not go away" "the port $SINK2_PORT is still taken"
+  fi
+else
+  fail "the group had entries that waited for their acknowledgement before the kill" \
+       "$(group_pending) entries are pending"
+fi
+
+publish_and_check "$GROUP_ROWS" "GROUP-B" "$BEFORE" \
+  "the member of the group that came back handled the work of the group"
+
+# ---------------------------------------------------------------------------
+# 7. the entries that a dead member of the group left behind
+# ---------------------------------------------------------------------------
+# The last member of the group dies, and a consumer that is not a member of the sink reads the
+# entries that are published: they stay in the pending list of the group, and the member that
+# comes back claims them. No row is lost.
+log "the last member of the group dies, and the entries are left behind"
+BEFORE=$(group_handled)
+if wait_for_group_pending 30; then
+  remember_member 1 "$SINK_PORT"
+  kill -9 "$SINK_PID" 2>/dev/null || true
+  if wait_for_port_free "$SINK_PORT" 30; then
+    pass "the group has no member any more" "the port $SINK_PORT is free"
+  else
+    fail "the last member of the group did not go away" "the port $SINK_PORT is still taken"
+  fi
+else
+  fail "the group had entries that waited for their acknowledgement before the kill" \
+       "$(group_pending) entries are pending"
+fi
+
+publish_rows "$GROUP_ROWS" "GROUP-C"
+
+# the consumer reads the entries and does not acknowledge them: they wait in the pending list of
+# the group, the way the entries of a member that died wait there
+GHOST_IDS=$(redis_xreadgroup "$REDIS_PREFIX$MAIN_TOPIC" "$GROUP_MYSQL" "cdc-sink-e2e-ghost" "$GROUP_ROWS")
+GHOST_COUNT=$(printf '%s' "$GHOST_IDS" | grep -c . || true)
+if [ "$GHOST_COUNT" = "$GROUP_ROWS" ]; then
+  pass "the entries of the group wait for their acknowledgement" \
+       "$GHOST_COUNT entries are pending in the group"
+else
+  fail "the entries of the group do not wait for their acknowledgement" \
+       "$GHOST_COUNT entries are pending instead of $GROUP_ROWS"
+fi
+
+# the member that comes back claims the entries and lands them
+log "starting a member of the group again"
+start_sink_mysql "$SINK_PORT" "$WORK/sink-mysql.log" "sink-e2e-mysql"
+SINK_PID=$SINK_STARTED_PID
+PIDS+=("$SINK_PID")
+
+DEADLINE=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  [ "$(json_get "localhost:$SINK_PORT/status" running)" = "True" ] && break
+  sleep 1
+done
+if [ "$(json_get "localhost:$SINK_PORT/status" running)" = "True" ]; then
+  pass "a member of the group is there again" "it listens on the port $SINK_PORT"
+else
+  fail "a member of the group did not start again" "it is not running on the port $SINK_PORT"
+  tail -20 "$WORK/sink-mysql.log" >&2 || true
+fi
+
+if wait_for_group_handled $(( BEFORE + GROUP_ROWS )) 120; then
+  AFTER=$(group_handled)
+  if [ "$AFTER" = "$(( BEFORE + GROUP_ROWS ))" ]; then
+    pass "the entries that the dead member had read were taken over by the group" \
+         "the group handled $AFTER messages"
+  else
+    fail "the group handled $AFTER messages instead of the $(( BEFORE + GROUP_ROWS )) of the workload" \
+         "the group handled $AFTER messages"
+  fi
+else
+  fail "the entries that the dead member had read were not taken over by the group" \
+       "the group handled $(group_handled) messages instead of the $(( BEFORE + GROUP_ROWS )) of the workload"
+fi
+
+if wait_for_group_pending 60; then
+  pass "the group has no entry that waits for its acknowledgement any more" \
+       "the entries were acknowledged"
+else
+  fail "the group still has entries that wait for their acknowledgement" \
+       "$(group_pending) entries are pending"
+fi
+write_workload
+
+# ---------------------------------------------------------------------------
+# 8. the verification
 # ---------------------------------------------------------------------------
 log "comparing the rows of the source with the rows of the destinations"
 SOURCE_ROWS=$(mysql_root -N -B "$DB" -e "SELECT CONCAT_WS('|', id, order_no, amount, qty, COALESCE(note, '#NULL#'), COALESCE(extra, '#NULL#')) FROM $TABLE ORDER BY id;")
@@ -780,15 +1176,45 @@ else
   diff -u "$WORK/source.txt" "$WORK/postgresql.txt" >&2 || true
 fi
 
+# every message of the capture was handled by the group, and by one of its members only: the sum
+# of the counters of the members is the number of the messages
+log "checking that every message of the capture was handled once by the group"
+PUBLISHED_TOTAL=$(published_count)
+if wait_for_handled "$PUBLISHED_TOTAL" 60; then
+  GROUP_TOTAL=$(group_handled)
+  PG_TOTAL=$(handled_count "$PG_SINK_PORT")
+  if [ "$GROUP_TOTAL" = "$PUBLISHED_TOTAL" ]; then
+    pass "the members of the group handled every message of the capture once" \
+         "$GROUP_TOTAL messages"
+  else
+    fail "the members of the group handled $GROUP_TOTAL messages of the $PUBLISHED_TOTAL of the capture" \
+         "$GROUP_TOTAL messages instead of $PUBLISHED_TOTAL"
+  fi
+  if [ "$PG_TOTAL" = "$PUBLISHED_TOTAL" ]; then
+    pass "the sink of PostgreSQL handled every message of the capture" \
+         "$PG_TOTAL messages"
+  else
+    fail "the sink of PostgreSQL handled $PG_TOTAL messages of the $PUBLISHED_TOTAL of the capture" \
+         "$PG_TOTAL messages instead of $PUBLISHED_TOTAL"
+  fi
+else
+  fail "the group and the sink of PostgreSQL did not handle the $PUBLISHED_TOTAL messages of the capture" \
+       "the group handled $(group_handled), PostgreSQL: $(handled_count "$PG_SINK_PORT")"
+fi
+
 # the update landed as an upsert: the row is overwritten, it is not duplicated
 MYSQL_COUNT=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE;")
 PG_COUNT=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\";")
-[ "$MYSQL_COUNT" = "$(( ROWS - 1 ))" ] && pass "the update did not duplicate the row in MySQL" \
-                                     "$MYSQL_COUNT rows" \
-                                     || fail "the MySQL destination holds $MYSQL_COUNT rows (expected $(( ROWS - 1 )))" "$MYSQL_COUNT rows"
-[ "$PG_COUNT" = "$(( ROWS - 1 ))" ] && pass "the update did not duplicate the row in PostgreSQL" \
-                                  "$PG_COUNT rows" \
-                                  || fail "the PostgreSQL destination holds $PG_COUNT rows (expected $(( ROWS - 1 )))" "$PG_COUNT rows"
+[ "$MYSQL_COUNT" = "$(( ROWS - 1 + GROUP_ROWS_TOTAL ))" ] \
+  && pass "the update did not duplicate the row in MySQL" \
+       "$MYSQL_COUNT rows" \
+  || fail "the MySQL destination holds $MYSQL_COUNT rows (expected $(( ROWS - 1 + GROUP_ROWS_TOTAL )))" \
+         "$MYSQL_COUNT rows"
+[ "$PG_COUNT" = "$(( ROWS - 1 + GROUP_ROWS_TOTAL ))" ] \
+  && pass "the update did not duplicate the row in PostgreSQL" \
+       "$PG_COUNT rows" \
+  || fail "the PostgreSQL destination holds $PG_COUNT rows (expected $(( ROWS - 1 + GROUP_ROWS_TOTAL )))" \
+         "$PG_COUNT rows"
 
 # the deleted row is gone
 MYSQL_DELETED=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE WHERE order_no='SINK-03';")
@@ -859,7 +1285,7 @@ MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHER
                                         || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
-# 7. the offsets
+# 9. the offsets
 # ---------------------------------------------------------------------------
 log "checking the committed offsets"
 OFFSETS=$(json_get "localhost:$SINK_PORT/offsets" committed)

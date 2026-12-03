@@ -10,6 +10,8 @@ few commands that the scripts need are spoken over the socket here.
     redis-stream.py hget   --key cdc:offset:... --field epoch
     redis-stream.py del    --key cdc:offset:...        # the keys of the previous run
     redis-stream.py xadd   --key flink.demo.t_order --body '...' --header cdc.db=demo
+    redis-stream.py xreadgroup --key flink.demo.t_order --group g --consumer c  # the ids
+    redis-stream.py xpending  --key flink.demo.t_order --group g  # the pending entries
     redis-stream.py ping
 
 The connection is closed after every command, the scripts call it once per check.
@@ -108,7 +110,8 @@ class Connection:
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["stream", "hget", "del", "xadd", "ping"])
+    parser.add_argument(
+        "command", choices=["stream", "hget", "del", "xadd", "xreadgroup", "xpending", "ping"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument("--username", default="")
@@ -121,6 +124,11 @@ def parse_args(argv):
     parser.add_argument("--message-key", default="", help="the key of the message (xadd)")
     parser.add_argument(
         "--header", default=[], action="append", help="a header of the message, name=value (xadd)")
+    parser.add_argument("--group", default="", help="the consumer group (xreadgroup)")
+    parser.add_argument(
+        "--consumer", default="", help="the name of the consumer inside the group (xreadgroup)")
+    parser.add_argument(
+        "--count", type=int, default=10, help="the number of the entries that are read (xreadgroup)")
     return parser.parse_args(argv)
 
 
@@ -160,6 +168,34 @@ def main(argv):
             fields.extend(["body", args.body])
             entry_id = connection.command("XADD", args.key[0], "*", *fields)
             print(entry_id)
+            return 0
+        if args.command == "xreadgroup":
+            # The entries are delivered to the consumer and stay in the pending list of the group:
+            # they are delivered again when another consumer claims them. The ids of the entries
+            # that were read come out, one per line.
+            entries = connection.command(
+                "XREADGROUP",
+                "GROUP",
+                args.group,
+                args.consumer,
+                "COUNT",
+                str(args.count),
+                "STREAMS",
+                args.key[0],
+                ">",
+            ) or []
+            for stream in entries:
+                if len(stream) < 2:
+                    continue
+                for entry in stream[1]:
+                    print(entry[0])
+            return 0
+        if args.command == "xpending":
+            # The summary of the pending list of the group: [count, min, max, [[consumer, count]]].
+            # The count is the number of the entries that have been delivered to a consumer of the
+            # group and have not been acknowledged yet.
+            summary = connection.command("XPENDING", args.key[0], args.group) or []
+            print(summary[0] if len(summary) > 0 else 0)
             return 0
         # the entries of a stream: [id, [field, value, ...]]
         entries = connection.command("XRANGE", args.key[0], "-", "+") or []
