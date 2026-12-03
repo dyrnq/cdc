@@ -136,16 +136,17 @@ CREATE TABLE demo.t_order(
 -- capture account: it must be able to read the binlog and read the table schema
 CREATE USER IF NOT EXISTS 'cdc'@'%' IDENTIFIED BY 'cdc123';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc'@'%';
-GRANT SELECT ON *.* TO 'cdc'@'%';          -- ← without this line the schema cannot be read and the rows are dropped by the schema guard
+GRANT SELECT ON *.* TO 'cdc'@'%';          -- ← without this line the schema cannot be read and the capture blocks on the rows
 FLUSH PRIVILEGES;
 ```
 
 > **Granting only the REPLICATION privileges is not enough**: the column names are not in the
 > binlog, so they have to come from JDBC `DatabaseMetaData`. Without the SELECT privilege
 > `getColumns()` returns empty, and the schema guard then decides
-> "the columns of the binlog ≠ the columns of the source" and **drops** these rows (dropping is
-> preferable to misaligning them). The `schema.mismatch` / `schema.skipped` values in `/status`
-> are exactly this counter.
+> "the columns of the binlog ≠ the columns of the source": the rows **cannot be decoded**, so
+> they are not consumed (the capture cuts the connection and reads the transaction again — it
+> prefers to block to misaligning them). The `schema.mismatch` / `schema.blocked` values in
+> `/status` are exactly this counter.
 
 > **The source should send the column names of the position**: with `binlog_row_metadata=FULL` the
 > TABLE_MAP event of the binlog carries them, and the capture can rebuild the schema of a position
@@ -1084,7 +1085,7 @@ At the end the final state of the source table is read and compared with the sta
 capture delivers at-least-once, so the duplicates are tolerated, but no row may be lost, no row may
 survive its deletion and no value may differ. The summary is rendered into the summary of the job,
 and the test fails when a row is missing, when a row survives its deletion, when a value differs,
-when the schema guard had to drop an event or when no failover happened at all.
+when the capture had to block on a row it cannot decode or when no failover happened at all.
 
 ### The faults of the source
 
@@ -1746,7 +1747,7 @@ capture (default 8090):
 | Endpoint                 | Description                                                                                                                |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health`            | liveness probe                                                                                                             |
-| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `publishFailures`, `ha.role` (leader / standby), `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
+| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, `ha.role` (leader / standby), `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
 | `POST /pause`            | pause publishing (queue full → the binlog thread blocks → the binlog piles up on the source database, **no data is lost**) |
 | `POST /resume`           | resume publishing                                                                                                          |
 | `POST /reload-schema`    | invalidate the whole table schema cache                                                                                    |
@@ -1781,6 +1782,10 @@ sink (default 8091):
   Streams answer with an error object in the list of the pipeline. Both are checked one by one, so
   a batch that holds a record that was not delivered fails as a whole and is retried — the offset
   never moves past a message that was not delivered.
+- capture: a row that **cannot be decoded** (the TABLE_MAP of its table is missing, or its schema
+  does not match the binlog) is not consumed either: the offset does not move past it, the capture
+  cuts the connection and reads the transaction again. The capture is blocked until the source can
+  be decoded (the operator has to repair it), and its log says why.
 - sink: the consumption offset is committed only after a whole batch has been landed; a failed
   landing is retried in place and **does not commit the offset**, so after a process restart
   that batch of messages is replayed.
@@ -1958,10 +1963,13 @@ safeguards:
    DDL goes into the `cdc.ddl` header) and the schema cache of that table is invalidated;
 2. **Column guard**: the columns of the TABLE_MAP event do not agree with the ones of the cache —
    the **names** when the source sends them, the **count** otherwise → reload the schema; if it
-   still disagrees after the reload → **drop this batch of rows** and count it into
-   `schema.mismatch` (misaligned data is never emitted).
+   still disagrees after the reload → the rows of the position **cannot be decoded**: they are not
+   consumed, the capture cuts the connection and reads the transaction again, and the event is
+   counted into `schema.mismatch` (misaligned data is never emitted).
 
-A dropped window means **lost rows**: the offset moves past them.
+A row that cannot be decoded is **never consumed**: the offset does not move past it, so it is
+read again as soon as the source can be decoded. The capture is blocked until then (it cuts the
+connection and connects again), and it says so in its log.
 
 The count alone is not enough: a source that dropped a column and added another one has the same
 number of columns as before, and the rows would be decoded against the wrong columns (the values
@@ -1973,12 +1981,12 @@ source sends them.
 The JDBC metadata only knows the schema of a table *now*. A capture that resumes at a position that
 lies **before** a DDL (a DDL ran while the capture was not reading) reads the events of the old
 shape, while the source already has the new one: the two do not fit, and the schema guard would
-drop the rows of that window.
+block the capture on the rows of that window.
 
 The binlog knows the columns of its own position: with `binlog_row_metadata=FULL` the TABLE_MAP
 event carries the names, the signedness, the nullability and the primary key of that position.
 The capture rebuilds the schema of the position from them, so the rows of that window are decoded
-and published instead of being dropped. The **types** of the columns the source still knows come
+and published instead of blocking the capture. The **types** of the columns the source still knows come
 from the JDBC (the binlog carries the type of a column, but not its declaration); a column that
 the source **dropped** after the position has no type in the JDBC any more, and the binlog carries
 its own (the type, the size, the precision and the scale, the fractional seconds, the candidate
@@ -1990,22 +1998,23 @@ values of an enum and the charset). The rebuild therefore covers both directions
   that is gone comes from the binlog.
 
 **The source has to send the metadata**: `binlog_row_metadata=FULL` (the default of MySQL is
-`MINIMAL`). Without it the schema of a past position cannot be rebuilt, and the rows between a DDL
-and the resume are dropped.
+`MINIMAL`). Without it the schema of a past position cannot be rebuilt, and the capture blocks on
+the rows between a DDL and the resume: they are not lost (the offset does not move past them), but
+they are not published either, until the source sends the metadata.
 
 > The setting is a global variable of MySQL and it applies to the sessions that are connected as
 > well: `SET GLOBAL binlog_row_metadata='FULL'` is enough, and it needs no restart. It does not
 > survive one, though: a source that is restarted goes back to the default (`MINIMAL`), and the
 > events it writes after the restart carry no column names any more. Use
 > `SET PERSIST binlog_row_metadata='FULL'` (or the `my.cnf` of the server) when the source is
-> restarted — otherwise the rows of the window between a DDL and the resume are dropped, and the
-> data is lost. The capture says so in its log:
+> restarted — otherwise the capture blocks on the rows of the window between a DDL and the resume.
+> The capture says so in its log:
 >
 > ```
-> WARNING: the table schema does not match the binlog, the event was dropped: demo.t_order
->          binlogColumnCount=5 jdbcColumnCount=6
->          reason=the source does not send the column names of the position
->                  (binlog_row_metadata=FULL is needed to rebuild the schema of a position)
+> SEVERE: the rows of demo.t_order cannot be decoded, the capture is blocked and the connection is cut:
+>         the table schema does not match the binlog: binlogColumnCount=5 jdbcColumnCount=6
+>         reason=the source does not send the column names of the position
+>                 (binlog_row_metadata=FULL is needed to rebuild the schema of a position)
 > ```
 
 ### The logs
@@ -2024,7 +2033,7 @@ operator needs:
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
-| `the table schema does not match the binlog, the event was dropped: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or the schema of the table cannot be read). The row is lost — the offset moves past it — and the counter `schema.skipped` of `/status` counts it |
+| `the rows of … cannot be decoded, the capture is blocked and the connection is cut: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or the schema of the table cannot be read). The row is **not lost** — the offset does not move past it, the transaction is read again — and the counters `schema.mismatch` / `schema.blocked` of `/status` count it |
 | `the schema of the position is rebuilt: … columnCount=…` | the capture resumed at a position that lies before a DDL and rebuilt the schema of that position out of the binlog: the rows of that window are published instead of being dropped |
 | `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
 | `[SINK] topic=… op=… db=… table=… key=… ts=… row={…}`                        | the changes themselves (the `log` landing)                                                                              |
@@ -2060,8 +2069,8 @@ reach the operator.
    the primary key columns", not the whole row (the Debezium connector behaves the same way).
    `FULL` is recommended for the target database. With **`binlog_row_metadata=MINIMAL`** (the
    default) the binlog carries no column names at all: the capture cannot rebuild the schema of a
-   position that lies before a DDL, so the rows of that window are dropped (see
-   [Table schema guard](#table-schema-guard)). `FULL` is recommended for the source.
+   position that lies before a DDL, so it blocks on the rows of that window until the source sends
+   the names (see [Table schema guard](#table-schema-guard)). `FULL` is recommended for the source.
 4. **`caching_sha2_password` + no TLS**: the connector does its authentication through its own
    path, so the JDBC `allowPublicKeyRetrieval` has no effect on it. If the target database uses
    `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.

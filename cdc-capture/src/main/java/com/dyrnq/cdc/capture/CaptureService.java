@@ -913,7 +913,7 @@ public class CaptureService implements LifecycleBean {
         Map<String, Object> schema = new LinkedHashMap<>();
         if (s != null) {
             schema.put("mismatch", s.router().schemaMismatch());
-            schema.put("skipped", s.router().skippedRows());
+            schema.put("blocked", s.router().blockedRows());
         }
         TableSchemaCache cache = this.schemaCache;
         schema.put("cached", cache == null ? 0 : cache.size());

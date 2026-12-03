@@ -787,7 +787,7 @@ merged = {
     "ha": leader.get("ha", {}),
     "schema": {
         "mismatch": a.get("schema", {}).get("mismatch", 0) + b.get("schema", {}).get("mismatch", 0),
-        "skipped": a.get("schema", {}).get("skipped", 0) + b.get("schema", {}).get("skipped", 0),
+        "blocked": a.get("schema", {}).get("blocked", 0) + b.get("schema", {}).get("blocked", 0),
     },
     "published": a.get("published", 0) + b.get("published", 0),
     "publishFailures": a.get("publishFailures", 0) + b.get("publishFailures", 0),

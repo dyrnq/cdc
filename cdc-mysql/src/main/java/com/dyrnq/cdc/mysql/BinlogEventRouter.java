@@ -38,10 +38,12 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *     <li><b>schema guard</b>: when the columns of the TABLE_MAP are not the columns of the table
  *         schema in the cache, rebuild the schema from the binlog (the binlog carries the columns
  *         of its own position); if that is not possible, invalidate and reload the schema; if it
- *         still does not match after the reload, drop the event and count it,
- *         <b>never emit misaligned data</b>. A source that does not answer is not a mismatch: the
- *         rows cannot be decoded at all, so they are not consumed either (the capture cuts the
- *         connection and reads them again, see {@link SchemaUnavailableException}).</li>
+ *         still does not match after the reload, the rows of the position <b>cannot be decoded</b>:
+ *         they are not consumed (the capture cuts the connection and reads the transaction again,
+ *         see {@link UndecodableRowException}), and misaligned data is never emitted either. A
+ *         source that does not answer is not a mismatch: the rows cannot be decoded at all, so
+ *         they are not consumed either (the capture cuts the connection and reads them again, see
+ *         {@link SchemaUnavailableException}).</li>
  * </ul>
  */
 public class BinlogEventRouter {
@@ -60,7 +62,14 @@ public class BinlogEventRouter {
 
     private final AtomicLong schemaMismatch = new AtomicLong();
 
-    private final AtomicLong skippedRows = new AtomicLong();
+    /**
+     * The rows that could not be decoded.
+     *
+     * <p>They are not skipped: the capture is blocked on them and reads them again (the offset
+     * does not move past them), so this is the number of the attempts, not the number of the
+     * lost rows.
+     */
+    private final AtomicLong blockedRows = new AtomicLong();
 
     private final AtomicLong recordCount = new AtomicLong();
 
@@ -124,6 +133,8 @@ public class BinlogEventRouter {
      *
      * @param event the binlog event
      * @return the change records produced by that event (usually 0 or 1)
+     * @throws UndecodableRowException when the rows of the event cannot be decoded: they must
+     *     not be consumed, so the position does not move past them and the event is read again
      */
     public List<CdcRecord> route(Event event) {
         List<CdcRecord> out = new ArrayList<>();
@@ -136,46 +147,54 @@ public class BinlogEventRouter {
         // header by 1000, do not multiply again here - otherwise cdc.ts would become microseconds
         long ts = header.getTimestamp();
 
-        switch (type) {
-            case ROTATE:
-                binlogFile = ((RotateEventData) data).getBinlogFilename();
-                break;
-            case GTID:
-                // Only tag, do not open a transaction - the reason is in the class comment of
-                // TransactionAssembler
-                currentGtid = ((GtidEventData) data).getGtid();
-                pendingGtid = currentGtid;
-                markTxStart(header);
-                break;
-            case ANONYMOUS_GTID:
-                // With gtid_mode=OFF, MySQL 8.0 also writes an "anonymous GTID" event
-                // (event type 34).
-                // The connector registers no deserializer for it, so event.getData() is null;
-                // here we only look at the event type.
-                currentGtid = "";
-                pendingGtid = "";
-                markTxStart(header);
-                break;
-            case QUERY:
-                handleQuery((QueryEventData) data, header, ts, out);
-                break;
-            case XID:
-                out.addAll(commitTransaction());
-                break;
-            case WRITE_ROWS:
-            case EXT_WRITE_ROWS:
-                handleWrite((WriteRowsEventData) data, header, ts, out);
-                break;
-            case UPDATE_ROWS:
-            case EXT_UPDATE_ROWS:
-                handleUpdate((UpdateRowsEventData) data, header, ts, out);
-                break;
-            case DELETE_ROWS:
-            case EXT_DELETE_ROWS:
-                handleDelete((DeleteRowsEventData) data, header, ts, out);
-                break;
-            default:
-                break;
+        try {
+            switch (type) {
+                case ROTATE:
+                    binlogFile = ((RotateEventData) data).getBinlogFilename();
+                    break;
+                case GTID:
+                    // Only tag, do not open a transaction - the reason is in the class comment of
+                    // TransactionAssembler
+                    currentGtid = ((GtidEventData) data).getGtid();
+                    pendingGtid = currentGtid;
+                    markTxStart(header);
+                    break;
+                case ANONYMOUS_GTID:
+                    // With gtid_mode=OFF, MySQL 8.0 also writes an "anonymous GTID" event
+                    // (event type 34).
+                    // The connector registers no deserializer for it, so event.getData() is null;
+                    // here we only look at the event type.
+                    currentGtid = "";
+                    pendingGtid = "";
+                    markTxStart(header);
+                    break;
+                case QUERY:
+                    handleQuery((QueryEventData) data, header, ts, out);
+                    break;
+                case XID:
+                    out.addAll(commitTransaction());
+                    break;
+                case WRITE_ROWS:
+                case EXT_WRITE_ROWS:
+                    handleWrite((WriteRowsEventData) data, header, ts, out);
+                    break;
+                case UPDATE_ROWS:
+                case EXT_UPDATE_ROWS:
+                    handleUpdate((UpdateRowsEventData) data, header, ts, out);
+                    break;
+                case DELETE_ROWS:
+                case EXT_DELETE_ROWS:
+                    handleDelete((DeleteRowsEventData) data, header, ts, out);
+                    break;
+                default:
+                    break;
+            }
+        } catch (UndecodableRowException e) {
+            // The rows of this event cannot be decoded: the transaction is not complete, so the
+            // records that were decoded until now are dropped. The position does not move (the
+            // line below is not reached), so the transaction is read again from its beginning.
+            tx.reset();
+            throw e;
         }
 
         lastPosition = header.getNextPosition();
@@ -272,39 +291,76 @@ public class BinlogEventRouter {
     private void handleWrite(WriteRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
         TableMapEventData tableMap = tableMaps.find(data.getTableId());
         if (tableMap == null) {
-            LOG.warning("WRITE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
-            skippedRows.addAndGet(data.getRows().size());
-            return;
+            // The row cannot be decoded: it must not be consumed (the offset would move past
+            // it), so the capture cuts the connection and reads the transaction again.
+            throw undecodable(
+                    "tableId=" + data.getTableId(), data.getRows().size(), "the TABLE_MAP of the table is missing");
         }
-        for (Serializable[] row : data.getRows()) {
-            emit(tableMap, row, OpType.INSERT, header, ts, out);
+        try {
+            for (Serializable[] row : data.getRows()) {
+                emit(tableMap, row, OpType.INSERT, header, ts, out);
+            }
+        } catch (UndecodableRowException e) {
+            // The whole event is blocked: the rows that come after the failed one cannot be
+            // decoded either.
+            blockedRows.addAndGet(data.getRows().size());
+            throw e;
         }
     }
 
     private void handleUpdate(UpdateRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
         TableMapEventData tableMap = tableMaps.find(data.getTableId());
         if (tableMap == null) {
-            LOG.warning("UPDATE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
-            skippedRows.addAndGet(data.getRows().size());
-            return;
+            // The row cannot be decoded: it must not be consumed (the offset would move past
+            // it), so the capture cuts the connection and reads the transaction again.
+            throw undecodable(
+                    "tableId=" + data.getTableId(), data.getRows().size(), "the TABLE_MAP of the table is missing");
         }
-        for (Map.Entry<Serializable[], Serializable[]> entry : data.getRows()) {
-            // The contract: an UPDATE only produces op=2 (the after image), it does not produce op=1
-            emit(tableMap, entry.getValue(), OpType.UPDATE_AFTER, header, ts, out);
+        try {
+            for (Map.Entry<Serializable[], Serializable[]> entry : data.getRows()) {
+                // The contract: an UPDATE only produces op=2 (the after image), it does not produce op=1
+                emit(tableMap, entry.getValue(), OpType.UPDATE_AFTER, header, ts, out);
+            }
+        } catch (UndecodableRowException e) {
+            // The whole event is blocked: the rows that come after the failed one cannot be
+            // decoded either.
+            blockedRows.addAndGet(data.getRows().size());
+            throw e;
         }
     }
 
     private void handleDelete(DeleteRowsEventData data, EventHeaderV4 header, long ts, List<CdcRecord> out) {
         TableMapEventData tableMap = tableMaps.find(data.getTableId());
         if (tableMap == null) {
-            LOG.warning("DELETE_ROWS cannot find the TABLE_MAP, tableId=" + data.getTableId());
-            skippedRows.addAndGet(data.getRows().size());
-            return;
+            // The row cannot be decoded: it must not be consumed (the offset would move past
+            // it), so the capture cuts the connection and reads the transaction again.
+            throw undecodable(
+                    "tableId=" + data.getTableId(), data.getRows().size(), "the TABLE_MAP of the table is missing");
         }
-        for (Serializable[] row : data.getRows()) {
-            // A DELETE carries the before image
-            emit(tableMap, row, OpType.DELETE, header, ts, out);
+        try {
+            for (Serializable[] row : data.getRows()) {
+                // A DELETE carries the before image
+                emit(tableMap, row, OpType.DELETE, header, ts, out);
+            }
+        } catch (UndecodableRowException e) {
+            // The whole event is blocked: the rows that come after the failed one cannot be
+            // decoded either.
+            blockedRows.addAndGet(data.getRows().size());
+            throw e;
         }
+    }
+
+    /**
+     * Counts the rows that cannot be decoded and builds the exception that stops the capture.
+     *
+     * @param table  the table whose rows cannot be decoded
+     * @param rows   the number of the rows that cannot be decoded
+     * @param reason why they cannot be decoded
+     * @return the exception
+     */
+    private UndecodableRowException undecodable(String table, int rows, String reason) {
+        blockedRows.addAndGet(rows);
+        return new UndecodableRowException(table, reason);
     }
 
     private void emit(
@@ -320,13 +376,10 @@ public class BinlogEventRouter {
             return;
         }
 
+        // The schema of the position cannot always be rebuilt: when it cannot, the row cannot be
+        // decoded, so it must not be consumed (the offset would move past it) and the capture
+        // cuts the connection and reads the transaction again.
         TableSchema schema = resolveSchema(db, table, tableMap);
-        if (schema == null) {
-            // The schema does not match: drop the event and count it, never emit misaligned data
-            schemaMismatch.incrementAndGet();
-            skippedRows.incrementAndGet();
-            return;
-        }
 
         Map<String, Object> values = rowDecoder.decode(schema, tableMap, row);
         CdcRecord record = new CdcRecord(db, table, op);
@@ -404,9 +457,12 @@ public class BinlogEventRouter {
      * @param db       the database name
      * @param table    the table name
      * @param tableMap the TABLE_MAP definition
-     * @return the table schema, {@code null} when the schema does not match
+     * @return the table schema
      * @throws SchemaUnavailableException when the source does not answer: the rows of the
      *     position cannot be decoded, so they must not be consumed
+     * @throws UndecodableRowException when the schema of the position cannot be rebuilt and
+     *     the schema of the source does not match the binlog: the rows of the position cannot
+     *     be decoded, so they must not be consumed either
      */
     private TableSchema resolveSchema(String db, String table, TableMapEventData tableMap) {
         int binlogColumns = tableMap.getColumnTypes().length;
@@ -458,11 +514,16 @@ public class BinlogEventRouter {
             LOG.log(Level.WARNING, "failed to read the table schema: " + db + "." + table, e);
             throw new SchemaUnavailableException(db + "." + table, e);
         }
-        LOG.warning("the table schema does not match the binlog, the event was dropped: " + db + "." + table
-                + " binlogColumnCount=" + binlogColumns
-                + " jdbcColumnCount=" + (schema == null ? -1 : schema.size())
-                + " reason=" + (reason == null ? "unknown" : reason));
-        return null;
+        // The schema of the position cannot be rebuilt and the schema of the source does not
+        // match the binlog: the rows of this position cannot be decoded. They must not be
+        // consumed (dropping them would lose the data: the offset moves past them), so the
+        // capture cuts the connection and reads the transaction again.
+        schemaMismatch.incrementAndGet();
+        throw new UndecodableRowException(
+                db + "." + table,
+                "the table schema does not match the binlog: binlogColumnCount=" + binlogColumns
+                        + " jdbcColumnCount=" + (schema == null ? -1 : schema.size())
+                        + " reason=" + (reason == null ? "unknown" : reason));
     }
 
     /**
@@ -595,10 +656,10 @@ public class BinlogEventRouter {
     }
 
     /**
-     * @return the number of dropped rows
+     * @return the number of the rows that could not be decoded (the capture is blocked on them)
      */
-    public long skippedRows() {
-        return skippedRows.get();
+    public long blockedRows() {
+        return blockedRows.get();
     }
 
     /**

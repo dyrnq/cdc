@@ -142,7 +142,7 @@ class BinlogEventRouterUnreachableTest {
                 () -> router.route(writeRows()),
                 "the capture has to know that the rows cannot be decoded");
 
-        assertEquals(0, router.skippedRows(), "the rows are not dropped, they are read again later");
+        assertEquals(0, router.blockedRows(), "the rows are not dropped, they are read again later");
         assertEquals(0, router.schemaMismatch(), "an unreachable source is not a mismatch of the schema");
 
         // The position did not move past the row that could not be decoded

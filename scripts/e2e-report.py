@@ -31,26 +31,26 @@ from decimal import Decimal, InvalidOperation
 # A DDL carries the statement between "ddl=" and "row=".
 FIELD = re.compile(r"(\w+)=(\S*)")
 
-# The line the capture logs when the schema guard drops an event:
-#   WARNING: the table schema does not match the binlog, the event was dropped: ...
-DROPPED = "the table schema does not match the binlog, the event was dropped"
+# The line the capture logs when the rows of a position cannot be decoded:
+#   SEVERE: the rows of demo.t_order cannot be decoded, the capture is blocked and the connection is cut: ...
+BLOCKED = "cannot be decoded, the capture is blocked"
 
 
-def count_dropped(paths):
-    """Counts the events that the schema guard dropped, in the logs of the capture.
+def count_blocked(paths):
+    """Counts the times the capture was blocked on rows it cannot decode, in the logs of the capture.
 
     The counters of the capture are the ones of the process that is running at the end of the
     run: a replica that was restarted in the meantime has lost them, the logs keep them.
 
     :param paths: the log files
-    :return: the number of the dropped events
+    :return: the number of the blocked rows
     """
     total = 0
     for path in paths:
         try:
             with open(path, errors="replace") as handle:
                 for line in handle:
-                    if DROPPED in line:
+                    if BLOCKED in line:
                         total += 1
         except OSError:
             continue
@@ -308,12 +308,12 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 break
 
     schema_mismatch = number(capture.get("schema", {}).get("mismatch"))
-    schema_skipped = number(capture.get("schema", {}).get("skipped"))
+    schema_blocked = number(capture.get("schema", {}).get("blocked"))
     # the counters of the capture belong to the process that is running at the end of the run: a
     # replica that was restarted in the meantime has lost them, the logs keep them
-    dropped = count_dropped(getattr(args, "capture_log", None) or [])
-    schema_mismatch = max(schema_mismatch, dropped)
-    schema_skipped = max(schema_skipped, dropped)
+    blocked = count_blocked(getattr(args, "capture_log", None) or [])
+    schema_mismatch = max(schema_mismatch, blocked)
+    schema_blocked = max(schema_blocked, blocked)
     sink_failures = number(sink.get("counters", {}).get("failures"))
     failovers = number(stats.get("failovers"))
     schema_changes = number(stats.get("schema_changes"))
@@ -326,9 +326,10 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         problems.append("%d row(s) are in the sink but not in the source anymore" % len(extra))
     if mismatched:
         problems.append("%d row(s) differ between the source and the sink" % len(mismatched))
-    if schema_mismatch or schema_skipped:
+    if schema_mismatch or schema_blocked:
         problems.append(
-            "the schema guard dropped %d event(s) (mismatch=%d)" % (schema_skipped, schema_mismatch))
+            "the capture was blocked on %d row(s) that cannot be decoded (mismatch=%d)"
+            % (schema_blocked, schema_mismatch))
     if row_metadata and row_metadata != "FULL":
         problems.append(
             "the source does not send the column names of the position (binlog_row_metadata=%s):"
@@ -408,7 +409,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 ["the offset store", capture.get("ha", {}).get("offsetStore", "?")],
                 ["the elector", capture.get("ha", {}).get("elector", "?")],
                 ["the schema mismatches", schema_mismatch],
-                ["the rows skipped by the schema guard", schema_skipped],
+                ["the rows the capture was blocked on", schema_blocked],
                 ["the row metadata of the source", row_metadata or "?"],
                 ["the publish failures", number(capture.get("publishFailures"))],
             ],

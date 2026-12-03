@@ -35,6 +35,15 @@ public class MySqlBinlogSource implements Closeable {
     private static final Logger LOG = Logger.getLogger(MySqlBinlogSource.class.getName());
 
     /**
+     * How often the line of a blocked capture is written (milliseconds).
+     *
+     * <p>The capture tries again every few seconds, and a position that cannot be decoded cannot
+     * be decoded for as long as the source is not repaired: one line per attempt would drown the
+     * log.
+     */
+    private static final long BLOCKED_LOG_INTERVAL_MS = 30_000L;
+
+    /**
      * Change record callback.
      */
     public interface RecordListener {
@@ -86,9 +95,15 @@ public class MySqlBinlogSource implements Closeable {
     private volatile boolean connected;
 
     /**
-     * The capture cut the connection itself, because the schema of the source was not readable.
+     * The capture cut the connection itself, because the rows of a position cannot be decoded
+     * (the schema of the source was not readable, or the rows cannot be decoded at all).
      */
-    private volatile boolean cutBySchema;
+    private volatile boolean cutByCapture;
+
+    /**
+     * The moment of the last line of a blocked capture.
+     */
+    private volatile long lastBlockedLogTs;
 
     public MySqlBinlogSource(
             MySqlSourceConfig config,
@@ -171,16 +186,16 @@ public class MySqlBinlogSource implements Closeable {
                 if (stateListener != null) {
                     stateListener.onDisconnected(e);
                 }
-                // The capture cut the connection itself (the schema of the source was not
-                // readable): the wait of the reconnect is the one that is needed.
-                cutBySchema = false;
+                // The capture cut the connection itself (the rows of a position cannot be
+                // decoded): the wait of the reconnect is the one that is needed.
+                cutByCapture = false;
                 sleepQuietly(3000L);
             }
-            if (cutBySchema) {
-                // The capture cut the connection itself: the schema of the source was not
-                // readable. It waits a moment before it connects again, so that a source that
-                // stays unreachable does not turn into a busy loop.
-                cutBySchema = false;
+            if (cutByCapture) {
+                // The capture cut the connection itself: the rows of the position cannot be
+                // decoded. It waits a moment before it connects again, so that a source that
+                // stays broken does not turn into a busy loop.
+                cutByCapture = false;
                 sleepQuietly(3000L);
             }
         }
@@ -294,13 +309,48 @@ public class MySqlBinlogSource implements Closeable {
                     Level.WARNING,
                     "the schema of the source cannot be read, the connection is cut: " + e.getMessage(),
                     e);
-            cutBySchema = true;
+            cutByCapture = true;
+            cutConnection();
+            return;
+        } catch (UndecodableRowException e) {
+            // The rows of this position cannot be decoded (the TABLE_MAP of their table is
+            // missing, or their schema does not match the binlog). They must not be consumed:
+            // the offset would move past them and they would never be read again. The connection
+            // is cut, and the capture reads the transaction again from its beginning - the rows
+            // are published as soon as they can be decoded.
+            logBlocked(e);
+            cutByCapture = true;
             cutConnection();
             return;
         }
         if (!records.isEmpty() && recordListener != null) {
             recordListener.onRecords(records);
         }
+        // the capture is not blocked any more: the next block is written in the log again
+        lastBlockedLogTs = 0L;
+    }
+
+    /**
+     * Writes the line of a blocked capture.
+     *
+     * <p>The capture stays blocked as long as the source cannot be decoded, and it tries again
+     * every few seconds: one line per attempt would drown the log, so the line is written at
+     * most once every {@link #BLOCKED_LOG_INTERVAL_MS} milliseconds.
+     *
+     * @param e the failure of the decoding
+     */
+    private void logBlocked(UndecodableRowException e) {
+        long now = System.currentTimeMillis();
+        long last = lastBlockedLogTs;
+        if (last != 0L && now - last < BLOCKED_LOG_INTERVAL_MS) {
+            return;
+        }
+        lastBlockedLogTs = now;
+        LOG.log(
+                Level.SEVERE,
+                "the rows of " + e.table() + " cannot be decoded, the capture is blocked and the connection is cut: "
+                        + e.reason(),
+                e);
     }
 
     /**
