@@ -283,8 +283,7 @@ public final class CellDecoder {
      * @throws IOException when the read fails
      */
     public static byte[] decodeBit(ByteArrayInputStream in, int metadata) throws IOException {
-        int nbits = ((metadata >> 8) * 8) + (metadata & 0xFF);
-        int len = (nbits + 7) / 8;
+        int len = bitByteCount(metadata);
         if (len <= 0) {
             return new byte[0];
         }
@@ -293,6 +292,22 @@ public final class CellDecoder {
             throw new IOException("truncated bit value: expect " + len + " bytes");
         }
         return raw;
+    }
+
+    /**
+     * The number of bytes taken by the value of a BIT column.
+     *
+     * <p>The metadata of a BIT column is {@code (byte count-1) << 8 | (bit count - (byte count-1)*8)}:
+     * the high byte is the byte count <b>minus one</b>, the low byte holds the bits that do not fit
+     * in the bytes before. So the byte count is the high byte plus one (which is also the number of
+     * bytes the value occupies on the disk).
+     *
+     * @param metadata the column metadata
+     * @return the number of bytes
+     */
+    public static int bitByteCount(int metadata) {
+        int nbits = ((metadata >> 8) * 8) + (metadata & 0xFF);
+        return (nbits + 7) / 8;
     }
 
     /**

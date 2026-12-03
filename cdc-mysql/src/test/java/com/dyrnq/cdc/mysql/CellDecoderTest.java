@@ -198,6 +198,15 @@ class CellDecoderTest {
         assertArrayEquals(new byte[] {0x01}, one);
     }
 
+    @Test
+    @DisplayName("BIT: the byte count of the value is the high byte of the metadata plus one")
+    void bitByteCount() {
+        assertEquals(1, CellDecoder.bitByteCount(0x0001), "a BIT(1) takes one byte");
+        assertEquals(2, CellDecoder.bitByteCount(0x0101), "a BIT(9) takes two bytes");
+        assertEquals(2, CellDecoder.bitByteCount(0x0102), "a BIT(10) takes two bytes");
+        assertEquals(8, CellDecoder.bitByteCount(0x0708), "a BIT(64) takes eight bytes");
+    }
+
     // ------------------------------------------------------------------
     // Variable length strings
     // ------------------------------------------------------------------

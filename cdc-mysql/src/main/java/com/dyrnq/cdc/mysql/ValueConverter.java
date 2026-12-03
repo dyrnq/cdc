@@ -58,7 +58,8 @@ public final class ValueConverter {
      * @param column     column metadata
      * @param raw        the raw value decoded from the binlog
      * @param binlogMeta the metadata of that column in the TABLE_MAP
-     *                    (fsp for the time types, the byte count for BIT)
+     *                    (the fractional second precision for the time types, the byte count of
+     *                    the BIT minus one for a BIT)
      * @return the JSON value
      */
     public static Object convert(ColumnMeta column, Object raw, int binlogMeta) {
@@ -92,7 +93,9 @@ public final class ValueConverter {
             return renderBytes(column, (byte[]) raw);
         }
         if (raw instanceof BitSet) {
-            byte[] bytes = bitSetToBytes((BitSet) raw, binlogMeta >> 8);
+            // The metadata of a BIT is (byte count-1) << 8 | ..., so the byte count is the high
+            // byte plus one (see CellDecoder.bitByteCount)
+            byte[] bytes = bitSetToBytes((BitSet) raw, CellDecoder.bitByteCount(binlogMeta));
             return Base64.getEncoder().encodeToString(bytes);
         }
         if (raw instanceof Number) {
@@ -194,7 +197,8 @@ public final class ValueConverter {
      * To restore the big endian bytes as stored on the MySQL disk we have to flip them back.
      *
      * @param bits         the bit set
-     * @param expectedByte the expected byte count (from the high byte of the TABLE_MAP metadata)
+     * @param expectedByte the expected byte count (the number of bytes the value takes on the disk,
+     *                     see {@link CellDecoder#bitByteCount(int)})
      * @return the byte array
      */
     static byte[] bitSetToBytes(BitSet bits, int expectedByte) {

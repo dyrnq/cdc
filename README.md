@@ -405,7 +405,7 @@ values (see [the landings of the sink](#the-landings-of-the-sink)).
 | TIME                                 | `"HH:mm:ss.SSSSSSZ"` (a TIME can be negative or >24h, it is rendered from the raw millis)       |
 | YEAR                                 | number                                                                                          |
 | CHAR/VARCHAR/TEXT/ENUM/SET           | string                                                                                          |
-| BINARY/VARBINARY/BLOB/JSON/GEOMETRY  | **base64 string**                                                                               |
+| BINARY/VARBINARY/BLOB/JSON/GEOMETRY/BIT | **base64 string**                                                                             |
 | NULL                                 | `null` (the key is kept)                                                                        |
 
 ---

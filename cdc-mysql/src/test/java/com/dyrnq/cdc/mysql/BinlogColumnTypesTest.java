@@ -153,6 +153,21 @@ class BinlogColumnTypesTest {
     }
 
     @Test
+    @DisplayName("the values of a BIT are binary and its length is the byte count of the value")
+    void aBit() {
+        // 16 is the code of the BIT, the metadata is
+        // (byte count-1) << 8 | (bit count - (byte count-1)*8)
+        TableMapEventData tableMap = tableMap(new byte[] {16}, new int[] {0x0102}, List.of("flags"), null, null);
+
+        ColumnMeta column = BinlogColumnTypes.from(tableMap, 0, tableMap.getEventMetadata());
+
+        assertEquals("BIT", column.getTypeName());
+        assertEquals(Types.BIT, column.getJdbcType());
+        assertTrue(column.isBinary(), "a BIT is rendered as base64");
+        assertEquals(2, column.getLength(), "the value of a BIT(10) takes two bytes");
+    }
+
+    @Test
     @DisplayName("the values of a blob are binary")
     void aBlob() {
         // 252 is the code of the BLOB

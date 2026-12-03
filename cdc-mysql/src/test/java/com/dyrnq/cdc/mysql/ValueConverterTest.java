@@ -128,15 +128,30 @@ class ValueConverterTest {
 
         BitSet bits = new BitSet();
         bits.set(0);
-        // The high byte of meta is the expected byte count: 1 byte
-        assertEquals("AQ==", ValueConverter.convert(bit, bits, 1 << 8));
+        // The metadata of a BIT(1) is (byte count-1) << 8 | (bit count-(byte count-1)*8) = 1:
+        // the value takes one byte
+        assertEquals("AQ==", ValueConverter.convert(bit, bits, 0x0001));
 
         // The connector reverses the big endian integer before putting it into the BitSet,
         // so the rendering has to flip it back:
         // BIT(10)=512 -> 02 00 on the disk (not 00 02)
         BitSet wide = new BitSet();
         wide.set(9);
-        assertEquals("AgA=", ValueConverter.convert(bit, wide, 2 << 8));
+        // The metadata of a BIT(10) is 1 << 8 | (10-8) = 0x0102: the value takes two bytes
+        assertEquals("AgA=", ValueConverter.convert(bit, wide, 0x0102));
+    }
+
+    @Test
+    @DisplayName("the byte count of a BIT comes from the metadata of the column")
+    void bitByteCount() {
+        ColumnMeta bit = column(Types.BIT);
+        bit.setBinary(true);
+
+        // The metadata of a BIT(9) is 1 << 8 | (9-8) = 0x0101: the value takes two bytes
+        // (the high byte is the byte count minus one)
+        BitSet bits = new BitSet();
+        bits.set(8);
+        assertEquals("AQA=", ValueConverter.convert(bit, bits, 0x0101));
     }
 
     @Test

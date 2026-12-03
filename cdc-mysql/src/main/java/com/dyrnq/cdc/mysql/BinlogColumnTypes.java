@@ -218,6 +218,11 @@ public final class BinlogColumnTypes {
      * column: the binary charset (the id 63) is the one of the binary types. The binary columns
      * are rendered as base64 (see {@link ValueConverter}), the other ones as text.
      *
+     * <p>The BIT columns are binary as well: the contract renders them as base64, and the columns
+     * that the JDBC knows are marked the same way (see
+     * {@code TableSchemaCache.isBinaryType(Types.BIT)}), so that a column that is rebuilt out of
+     * the binlog is rendered like the one that is read from the source.
+     *
      * @param type         the type of the column in the binlog
      * @param metadata     the metadata of the position
      * @param charsetIndex the index of the column in the list of the charsets
@@ -230,6 +235,7 @@ public final class BinlogColumnTypes {
             case LONG_BLOB:
             case BLOB:
             case GEOMETRY:
+            case BIT:
                 return true;
             default:
                 break;
@@ -386,8 +392,9 @@ public final class BinlogColumnTypes {
                 column.setColumnType(declaration(column, column.getFsp() > 0 ? "(" + column.getFsp() + ")" : ""));
                 break;
             case BIT:
-                // the metadata of a BIT is its byte count (the high byte) and its bits (the low one)
-                column.setLength((meta >> 8) + 1);
+                // the high byte of the metadata is the byte count of the value minus one, the low
+                // byte holds the bits that do not fit in the bytes before
+                column.setLength(CellDecoder.bitByteCount(meta));
                 column.setColumnType(declaration(column, "(" + column.getLength() + ")"));
                 break;
             default:
