@@ -19,10 +19,6 @@ on:
         required: false
         default: "600"
 
-concurrency:
-  group: e2e-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
     name: the build and the unit tests
