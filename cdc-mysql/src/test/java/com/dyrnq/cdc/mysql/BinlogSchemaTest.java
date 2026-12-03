@@ -2,6 +2,7 @@ package com.dyrnq.cdc.mysql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -129,5 +130,36 @@ class BinlogSchemaTest {
     @DisplayName("a table that cannot be read has no schema to rebuild")
     void withoutTheSourceSchema() {
         assertNull(BinlogSchema.from(null, tableMap()));
+    }
+
+    @Test
+    @DisplayName("the reason of a drop says that the source does not send the column names")
+    void tellsThatTheColumnNamesAreMissing() {
+        TableMapEventData data = tableMap();
+        data.setEventMetadata(null);
+
+        String reason = BinlogSchema.notRebuildable(jdbcSchema(), data);
+
+        assertNotNull(reason, "the schema cannot be rebuilt, so there is a reason");
+        assertTrue(
+                reason.contains("binlog_row_metadata"), "the reason has to name the setting of the source: " + reason);
+    }
+
+    @Test
+    @DisplayName("the reason of a drop names the column that the source does not have any more")
+    void tellsTheColumnThatIsGone() {
+        TableMapEventData data = tableMap();
+        data.getEventMetadata().setColumnNames(List.of("id", "order_no", "amount", "qty", "gone"));
+
+        String reason = BinlogSchema.notRebuildable(jdbcSchema(), data);
+
+        assertNotNull(reason, "the schema cannot be rebuilt, so there is a reason");
+        assertTrue(reason.contains("gone"), "the reason has to name the column: " + reason);
+    }
+
+    @Test
+    @DisplayName("there is no reason when the schema of the position can be rebuilt")
+    void hasNoReasonWhenTheSchemaCanBeRebuilt() {
+        assertNull(BinlogSchema.notRebuildable(jdbcSchema(), tableMap()), "the schema of the position can be rebuilt");
     }
 }

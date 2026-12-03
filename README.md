@@ -1872,7 +1872,19 @@ the JDBC (a column that was dropped after the position has no type any more) —
 schema guard decides, as before.
 
 > The setting is a global variable of MySQL and it applies to the sessions that are connected as
-> well: `SET GLOBAL binlog_row_metadata='FULL'` is enough, and it needs no restart.
+> well: `SET GLOBAL binlog_row_metadata='FULL'` is enough, and it needs no restart. It does not
+> survive one, though: a source that is restarted goes back to the default (`MINIMAL`), and the
+> events it writes after the restart carry no column names any more. Use
+> `SET PERSIST binlog_row_metadata='FULL'` (or the `my.cnf` of the server) when the source is
+> restarted — otherwise the rows of the window between a DDL and the resume are dropped, and the
+> data is lost. The capture says so in its log:
+>
+> ```
+> WARNING: the table schema does not match the binlog, the event was dropped: demo.t_order
+>          binlogColumnCount=5 jdbcColumnCount=6
+>          reason=the source does not send the column names of the position
+>                  (binlog_row_metadata=FULL is needed to rebuild the schema of a position)
+> ```
 
 ### The logs
 
@@ -1890,6 +1902,7 @@ operator needs:
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
+| `the table schema does not match the binlog, the event was dropped: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or a column of the position is not in the schema of the source any more). The row is lost — the offset moves past it — and the counter `schema.skipped` of `/status` counts it |
 | `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
 | `[SINK] topic=… op=… db=… table=… key=… ts=… row={…}`                        | the changes themselves (the `log` landing)                                                                              |
 

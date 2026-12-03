@@ -31,6 +31,31 @@ from decimal import Decimal, InvalidOperation
 # A DDL carries the statement between "ddl=" and "row=".
 FIELD = re.compile(r"(\w+)=(\S*)")
 
+# The line the capture logs when the schema guard drops an event:
+#   WARNING: the table schema does not match the binlog, the event was dropped: ...
+DROPPED = "the table schema does not match the binlog, the event was dropped"
+
+
+def count_dropped(paths):
+    """Counts the events that the schema guard dropped, in the logs of the capture.
+
+    The counters of the capture are the ones of the process that is running at the end of the
+    run: a replica that was restarted in the meantime has lost them, the logs keep them.
+
+    :param paths: the log files
+    :return: the number of the dropped events
+    """
+    total = 0
+    for path in paths:
+        try:
+            with open(path, errors="replace") as handle:
+                for line in handle:
+                    if DROPPED in line:
+                        total += 1
+        except OSError:
+            continue
+    return total
+
 
 def parse_sink_line(line):
     """Parses one line of the sink log.
@@ -284,10 +309,16 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
 
     schema_mismatch = number(capture.get("schema", {}).get("mismatch"))
     schema_skipped = number(capture.get("schema", {}).get("skipped"))
+    # the counters of the capture belong to the process that is running at the end of the run: a
+    # replica that was restarted in the meantime has lost them, the logs keep them
+    dropped = count_dropped(getattr(args, "capture_log", None) or [])
+    schema_mismatch = max(schema_mismatch, dropped)
+    schema_skipped = max(schema_skipped, dropped)
     sink_failures = number(sink.get("counters", {}).get("failures"))
     failovers = number(stats.get("failovers"))
     schema_changes = number(stats.get("schema_changes"))
     ddl_seen = len(ddl_statements)
+    row_metadata = stats.get("row_metadata", "")
 
     if missing:
         problems.append("%d row(s) of the source are missing in the sink" % len(missing))
@@ -298,6 +329,10 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
     if schema_mismatch or schema_skipped:
         problems.append(
             "the schema guard dropped %d event(s) (mismatch=%d)" % (schema_skipped, schema_mismatch))
+    if row_metadata and row_metadata != "FULL":
+        problems.append(
+            "the source does not send the column names of the position (binlog_row_metadata=%s):"
+            " the capture cannot rebuild the schema of a position that lies before a DDL" % row_metadata)
     if sink_failures:
         problems.append("the sink reported %d processing failure(s)" % sink_failures)
     if failovers < 1 and failover_required(args):
@@ -374,6 +409,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 ["the elector", capture.get("ha", {}).get("elector", "?")],
                 ["the schema mismatches", schema_mismatch],
                 ["the rows skipped by the schema guard", schema_skipped],
+                ["the row metadata of the source", row_metadata or "?"],
                 ["the publish failures", number(capture.get("publishFailures"))],
             ],
         )
@@ -442,6 +478,12 @@ def main():
     parser.add_argument("--source-tsv", required=True, help="the final state of the source table")
     parser.add_argument("--columns", required=True, help="the compared columns, comma separated")
     parser.add_argument("--capture-status", default="", help="the /status of the capture")
+    parser.add_argument(
+        "--capture-log",
+        action="append",
+        default=[],
+        help="the log of a capture replica (the events that the schema guard dropped are counted there)",
+    )
     parser.add_argument("--sink-status", default="", help="the /status of the sink")
     parser.add_argument("--chaos-log", default="", help="the log of the chaos")
     parser.add_argument(

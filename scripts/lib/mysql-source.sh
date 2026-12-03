@@ -19,14 +19,38 @@
 # source has to run with binlog_row_metadata=FULL. The variable is a global one and it applies to
 # the sessions that are connected as well, so one statement is enough.
 
+# The mode of the row metadata of the source: row_metadata_mode
+#
+# The result is the mode of the setting (FULL or MINIMAL), or an empty string when the server is
+# older than 8.0 and does not know the variable at all (or when it does not answer).
+#
+# The argument is the word that is used when the mode is not known (nothing by default: the
+# callers that put the mode into a report want an empty value then, not a guess).
+row_metadata_mode() {
+  local mode
+  mode=$(mysql_root -N -B -e "SELECT @@global.binlog_row_metadata;" 2>/dev/null | head -1 | tr -d '\r')
+  [ -n "$mode" ] || mode="${1:-}"
+  echo "$mode"
+}
+
 # Turns the row metadata of the source on: enable_row_metadata
 #
 # The server is asked only when it knows the variable: a MySQL before 8.0 does not have it, and
 # the tests run with the source as it is.
 #
+# The setting is persisted (SET PERSIST): a source that is restarted (the chaos test restarts it)
+# goes back to the default (MINIMAL) otherwise, and the events it writes after the restart carry
+# no column names any more. The capture could not rebuild the schema of a position any more and
+# the schema guard would drop the rows of the window - the data would be lost.
+#
 # The result is the exit code of the function: 0 when the source sends the metadata (or when it
 # cannot send it at all), 1 when the server knows the variable but did not accept the setting.
 enable_row_metadata() {
+  if mysql_root -e "SET PERSIST binlog_row_metadata='FULL';" 2>/dev/null; then
+    return 0
+  fi
+  # the server does not accept SET PERSIST (no privilege, a datadir that cannot be written):
+  # the setting is only in the memory of the server then, it does not survive a restart
   if mysql_root -e "SET GLOBAL binlog_row_metadata='FULL';" 2>/dev/null; then
     return 0
   fi

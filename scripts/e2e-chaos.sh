@@ -470,6 +470,15 @@ restart_source() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if mysql_root -e "SELECT 1" >/dev/null 2>&1; then
       info "the source answers again after the restart"
+      # A source that comes back has the default settings: the row metadata is one of them. The
+      # capture needs it to rebuild the schema of a position that lies before a DDL, so it is
+      # turned on again (it is persisted, so it survives the next restart as well).
+      if ! enable_row_metadata; then
+        fail "the source does not send the row metadata after the restart" \
+             "the server did not accept binlog_row_metadata=FULL"
+      else
+        info "the row metadata of the source is $(row_metadata_mode unknown) again"
+      fi
       return 0
     fi
     sleep 2
@@ -527,6 +536,7 @@ if ! enable_row_metadata; then
   fail "the source does not send the row metadata" \
        "the server did not accept binlog_row_metadata=FULL"
 fi
+info "the row metadata of the source is $(row_metadata_mode unknown)"
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS demo;
 -- The table is dropped first: a run that was interrupted in the middle of the schema changes
@@ -710,6 +720,9 @@ mysql_root -N -B -e "
   [ -f "$WORK/chaos.stats" ] && cat "$WORK/chaos.stats"
   [ -f "$WORK/faults.stats" ] && cat "$WORK/faults.stats"
   echo "schema_changes=$(cat "$WORK/schema.count" 2>/dev/null || echo 0)"
+  # the mode of the row metadata of the source: the capture needs the column names of a position
+  # to rebuild the schema of a position that lies before a DDL
+  echo "row_metadata=$(row_metadata_mode)"
   if [ -s "$WORK/latencies.txt" ]; then
     python3 - "$WORK/latencies.txt" <<'PY'
 import sys
@@ -728,6 +741,8 @@ REPORT_ARGS=(
   --source-tsv "$WORK/source.tsv"
   --columns "$COLUMNS"
   --capture-status "$WORK/capture-status.json"
+  --capture-log "$WORK/a.log"
+  --capture-log "$WORK/b.log"
   --sink-status "$WORK/sink-status.json"
   --chaos-log "$WORK/chaos.log"
   --stats "$WORK/stats.env"

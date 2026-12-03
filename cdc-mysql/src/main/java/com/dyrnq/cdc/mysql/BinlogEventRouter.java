@@ -400,6 +400,9 @@ public class BinlogEventRouter {
     private TableSchema resolveSchema(String db, String table, TableMapEventData tableMap) {
         int binlogColumns = tableMap.getColumnTypes().length;
         TableSchema schema;
+        // Why the schema of the position could not be rebuilt (the operator needs it to repair
+        // the source: the column names of the position are what the rebuild needs).
+        String reason = null;
         try {
             schema = schemaCache.get(db, table);
             if (schema != null && schema.size() == binlogColumns) {
@@ -415,6 +418,9 @@ public class BinlogEventRouter {
             if (rebuilt != null) {
                 return rebuilt;
             }
+            // Why the schema of the position could not be rebuilt: the operator needs it to
+            // repair the source (the column names of the position are what the rebuild needs).
+            reason = BinlogSchema.notRebuildable(schema, tableMap);
             // The schema is inconsistent (most of the time a DDL just ran):
             // invalidate it and reload it synchronously once
             schemaCache.invalidate(db, table);
@@ -433,7 +439,8 @@ public class BinlogEventRouter {
         }
         LOG.warning("the table schema does not match the binlog, the event was dropped: " + db + "." + table
                 + " binlogColumnCount=" + binlogColumns
-                + " jdbcColumnCount=" + (schema == null ? -1 : schema.size()));
+                + " jdbcColumnCount=" + (schema == null ? -1 : schema.size())
+                + " reason=" + (reason == null ? "unknown" : reason));
         return null;
     }
 

@@ -38,28 +38,17 @@ public final class BinlogSchema {
      *         the binlog is not in the schema of the JDBC)
      */
     public static TableSchema from(TableSchema jdbc, TableMapEventData tableMap) {
-        if (jdbc == null || tableMap == null) {
+        if (notRebuildable(jdbc, tableMap) != null) {
             return null;
         }
         TableMapEventMetadata metadata = tableMap.getEventMetadata();
-        if (metadata == null) {
-            // The server does not send the column names (binlog_row_metadata=MINIMAL)
-            return null;
-        }
         List<String> names = metadata.getColumnNames();
-        if (names == null || names.isEmpty()) {
-            return null;
-        }
 
         // Every column of the binlog has to be known to the JDBC, otherwise the type of one of
         // them would be unknown and the values could not be decoded correctly.
         List<ColumnMeta> columns = new ArrayList<>(names.size());
         for (String name : names) {
-            ColumnMeta declared = jdbc.column(name);
-            if (declared == null) {
-                return null;
-            }
-            columns.add(new ColumnMeta(declared));
+            columns.add(new ColumnMeta(jdbc.column(name)));
         }
 
         BitSet signedness = metadata.getSignedness();
@@ -91,6 +80,47 @@ public final class BinlogSchema {
         }
 
         return new TableSchema(jdbc.getDb(), jdbc.getTable(), columns, primaryKeys);
+    }
+
+    /**
+     * Tells why the schema of a position cannot be rebuilt from the binlog.
+     *
+     * <p>The reason is what the operator needs: the two causes have a very different remedy. When
+     * the server does not send the column names, the source has to run with
+     * {@code binlog_row_metadata=FULL}; when a column of the position is not in the schema of the
+     * source any more, the column was dropped after the position and its type is unknown, so no
+     * remedy can rebuild that window.
+     *
+     * @param jdbc     the schema of the table as the JDBC knows it now; {@code null} when the
+     *                 table cannot be read (no privilege, the table does not exist)
+     * @param tableMap the TABLE_MAP event of the position
+     * @return the reason, or {@code null} when the schema can be rebuilt
+     */
+    public static String notRebuildable(TableSchema jdbc, TableMapEventData tableMap) {
+        if (jdbc == null) {
+            return "the schema of the table cannot be read from the source";
+        }
+        if (tableMap == null) {
+            return "the TABLE_MAP event of the position is missing";
+        }
+        TableMapEventMetadata metadata = tableMap.getEventMetadata();
+        if (metadata == null) {
+            return "the source does not send the column names of the position"
+                    + " (binlog_row_metadata=FULL is needed to rebuild the schema of a position)";
+        }
+        List<String> names = metadata.getColumnNames();
+        if (names == null || names.isEmpty()) {
+            // the server sends the row metadata of the position, but not the names of the columns
+            return "the source does not send the column names of the position"
+                    + " (binlog_row_metadata=FULL is needed to rebuild the schema of a position)";
+        }
+        for (String name : names) {
+            if (jdbc.column(name) == null) {
+                return "the column '" + name + "' of the position is not in the schema of the source any more"
+                        + " (it was dropped after the position, so its type is unknown)";
+            }
+        }
+        return null;
     }
 
     /**
