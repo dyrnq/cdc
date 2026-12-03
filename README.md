@@ -294,6 +294,13 @@ topic that was just created only reaches the name server when the broker registe
 thirty seconds), so the first changes of a new table can wait up to forty seconds before the sink
 consumes them — the messages are not lost, they are just late.
 
+**A landing that is slower than `ack-timeout-ms` (10 minutes by default) makes the broker deliver
+the message again.** The consumer asks the broker for a redelivery when the sink has not landed
+the message in time, so that a sink that hangs does not block the queue for ever. The landing
+therefore has to be **idempotent** (the JDBC landing uses an upsert by the primary key). The
+consumer keeps only the newest delivery of a message: the list of the delivered messages does not
+grow with every redelivery, and a message that was delivered again is not acknowledged twice.
+
 ---
 
 ## Wire format contract
@@ -1365,6 +1372,7 @@ The options of the message queue implementations:
 | `rocketmq`     | `retry-times`           | `2`                | how many times a failed send is retried                                      |
 | `rocketmq`     | `pull-batch-size`       | `32`               | the messages of a single pull                                                |
 | `rocketmq`     | `max-reconsume-times`   | `16`               | how many times a message is redelivered after a failure                      |
+| `rocketmq`     | `ack-timeout-ms`        | `600000`           | how long the consumer waits for the sink to land a message before it asks the broker for a redelivery|
 | `rocketmq`     | `tls`                   | `false`            | whether the connection to the broker is encrypted                            |
 | `rocketmq`     | `acl-access-key` / `acl-secret-key` | —    | the credentials of the ACL of the broker                                     |
 | `rocketmq`     | `acl-hook-class`        | `org.apache.rocketmq.acl.common.AclClientRPCHook` | the class of the hook of the ACL (the jar that holds it is not a dependency, it is dropped into `lib/`) |

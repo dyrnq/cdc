@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
@@ -54,6 +55,11 @@ import com.dyrnq.cdc.spi.mq.MqMessage;
 public class RocketMqConsumer implements MqConsumer {
 
     private static final Logger LOG = Logger.getLogger(RocketMqConsumer.class.getName());
+
+    /**
+     * The number of the deliveries, it tells the newest delivery of a message from the older ones.
+     */
+    private static final AtomicLong DELIVERIES = new AtomicLong();
 
     /**
      * The properties the broker adds to a message; they are not part of the headers of the
@@ -337,10 +343,64 @@ public class RocketMqConsumer implements MqConsumer {
         return consumer;
     }
 
+    /**
+     * Remembers a message that the sink polled.
+     *
+     * <p><b>Only the newest delivery of a message is kept</b>: when the landing is slower than
+     * {@code ack-timeout-ms}, the broker delivers the message again, and the list of the
+     * delivered messages would grow with every redelivery (a message that is delivered a hundred
+     * times would have a hundred slots). The older delivery is removed and expired: its listener
+     * must not wait for a landing that belongs to the newer one, and the sink must not
+     * acknowledge it later (the broker is going to deliver the message again).
+     *
+     * @param slot the message that was polled
+     */
     private void remember(Slot slot) {
         synchronized (delivered) {
-            delivered.add(slot);
+            rememberNewest(delivered, slot);
         }
+    }
+
+    /**
+     * Keeps only the newest delivery of a message.
+     *
+     * <p>The older delivery of a message is removed and expired: its listener must not wait for a
+     * landing that belongs to the newer one, and the sink must not acknowledge it later (the
+     * broker is going to deliver the message again).
+     *
+     * @param delivered the messages that the sink polled and did not commit yet
+     * @param slot      the message that was polled
+     */
+    static void rememberNewest(List<Slot> delivered, Slot slot) {
+        for (int i = delivered.size() - 1; i >= 0; i--) {
+            Slot previous = delivered.get(i);
+            if (!previous.msgId().equals(slot.msgId())) {
+                continue;
+            }
+            if (previous.sequence() > slot.sequence()) {
+                // the newer delivery was polled first: it stays, this one is the older one
+                slot.expire();
+                return;
+            }
+            delivered.remove(i);
+            previous.expire();
+        }
+        delivered.add(slot);
+    }
+
+    /**
+     * Ends a delivery that the sink did not land in time.
+     *
+     * <p>The slot is removed from the delivered messages: the broker is going to deliver the
+     * message again, so the sink must not acknowledge it later.
+     *
+     * @param slot the message that was not landed in time
+     */
+    private void expire(Slot slot) {
+        synchronized (delivered) {
+            delivered.remove(slot);
+        }
+        slot.expire();
     }
 
     private void subscribePhysical(String physical, String cdcTopic) {
@@ -462,7 +522,7 @@ public class RocketMqConsumer implements MqConsumer {
         public ConsumeConcurrentlyStatus consumeMessage(List<MessageExt> msgs, ConsumeConcurrentlyContext ctx) {
             List<Slot> slots = new ArrayList<>(msgs.size());
             for (MessageExt raw : msgs) {
-                Slot slot = new Slot(convert(raw));
+                Slot slot = new Slot(convert(raw), raw.getMsgId());
                 slots.add(slot);
                 if (!offer(slot)) {
                     return ConsumeConcurrentlyStatus.RECONSUME_LATER;
@@ -472,9 +532,14 @@ public class RocketMqConsumer implements MqConsumer {
             for (Slot slot : slots) {
                 try {
                     if (!slot.await(options.ackTimeoutMs())) {
-                        LOG.warning("the sink did not take the message within " + options.ackTimeoutMs()
-                                + "ms, a redelivery is asked for: "
-                                + slot.message().getTopic());
+                        // The landing is slower than the timeout: the broker delivers the message
+                        // again, so the slot must not be acknowledged later.
+                        expire(slot);
+                        LOG.warning("the sink did not land the message within " + options.ackTimeoutMs()
+                                + "ms, a redelivery is asked for: topic="
+                                + slot.message().getTopic()
+                                + " key=" + slot.message().getKey()
+                                + " msgId=" + slot.msgId());
                         return ConsumeConcurrentlyStatus.RECONSUME_LATER;
                     }
                 } catch (InterruptedException e) {
@@ -482,6 +547,10 @@ public class RocketMqConsumer implements MqConsumer {
                     return ConsumeConcurrentlyStatus.RECONSUME_LATER;
                 }
                 if (slot.failed()) {
+                    return ConsumeConcurrentlyStatus.RECONSUME_LATER;
+                }
+                if (slot.expired()) {
+                    // The message was delivered again in the meantime: this delivery is over
                     return ConsumeConcurrentlyStatus.RECONSUME_LATER;
                 }
             }
@@ -512,20 +581,45 @@ public class RocketMqConsumer implements MqConsumer {
     /**
      * A message that waits for the sink to land it.
      */
-    private static final class Slot {
+    static final class Slot {
 
         private final MqMessage message;
+
+        /**
+         * The id of the message on the broker.
+         *
+         * <p>It is the same for every delivery of the message, so it tells the deliveries of one
+         * message apart from the messages themselves.
+         */
+        private final String msgId;
+
+        /**
+         * The number of the delivery, it tells the newest delivery of a message from the older
+         * ones.
+         */
+        private final long sequence = DELIVERIES.incrementAndGet();
 
         private final CountDownLatch ack = new CountDownLatch(1);
 
         private volatile boolean failed;
 
-        Slot(MqMessage message) {
+        private volatile boolean expired;
+
+        Slot(MqMessage message, String msgId) {
             this.message = message;
+            this.msgId = msgId == null ? "" : msgId;
         }
 
         MqMessage message() {
             return message;
+        }
+
+        String msgId() {
+            return msgId;
+        }
+
+        long sequence() {
+            return sequence;
         }
 
         /**
@@ -543,8 +637,23 @@ public class RocketMqConsumer implements MqConsumer {
             ack.countDown();
         }
 
+        /**
+         * The delivery is over: the message was delivered again (or the broker gave up on it).
+         *
+         * <p>The slot must not wait for a landing any more, and the sink must not acknowledge it
+         * later: the broker is going to deliver the message again.
+         */
+        void expire() {
+            expired = true;
+            ack.countDown();
+        }
+
         boolean failed() {
             return failed;
+        }
+
+        boolean expired() {
+            return expired;
         }
 
         boolean await(long millis) throws InterruptedException {
