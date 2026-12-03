@@ -32,8 +32,8 @@ def read_cells(directory):
     """Reads the result of the cells of the run.
 
     Every cell writes a file whose fields are tab separated: the name of the cell, the queue, the
-    HA mode, the landing, the position mode of the capture, the status, the duration in seconds
-    and the detail of a failure.
+    HA mode, the landing, the position mode of the capture, the status, the duration in seconds,
+    the detail of a failure and the fault the cell was put under (empty when it had none).
 
     :param directory: the directory of the results
     :return: the cells, the name of the cell -> the result
@@ -61,6 +61,7 @@ def read_cells(directory):
                     status = parts[4]
                     seconds = parts[5] if len(parts) > 5 else ""
                     detail = parts[6] if len(parts) > 6 else ""
+                fault = parts[8] if len(parts) >= 9 else ""
                 cells[name] = {
                     "name": name,
                     "queue": parts[1],
@@ -70,6 +71,7 @@ def read_cells(directory):
                     "status": status,
                     "seconds": seconds,
                     "detail": detail,
+                    "fault": fault,
                 }
     return cells
 
@@ -168,6 +170,24 @@ def build_report(cells):
             ])
         out.append(section("The cells of the GTID mode", rows))
 
+    # The cells that were put under a fault: the source (and the queue) of the cell stopped
+    # answering for a while, and the capture had to reconnect and to resume from its offset.
+    faulted_cells = [c for c in cells.values() if c.get("fault")]
+    if faulted_cells:
+        rows = [["the cell", "the queue", "the HA mode", "the landing", "the fault", "the result",
+                 "the seconds"]]
+        for cell in faulted_cells:
+            rows.append([
+                cell["name"],
+                cell["queue"],
+                cell["mode"],
+                cell["landing"],
+                cell["fault"],
+                mark(cell),
+                cell["seconds"],
+            ])
+        out.append(section("The cells under a fault", rows))
+
     duration = 0
     for cell in cells.values():
         try:
@@ -183,6 +203,7 @@ def build_report(cells):
                 ["the cells", len(cells)],
                 ["the passed cells", len(passed)],
                 ["the failed cells", len(failed)],
+                ["the cells under a fault", len(faulted_cells)],
                 ["the time of the cells", "%ss" % duration],
             ],
         )

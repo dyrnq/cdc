@@ -420,7 +420,8 @@ jobs:
       - name: the matrix
         # the pairwise array of the combinations on a pull request, the whole matrix every night.
         # The script starts the brokers that are not there yet (the Kafka and the Elasticsearch)
-        # with docker and stops them at the end.
+        # with docker and stops them at the end. The same goes for the toxiproxy, which injects
+        # the faults into the cells.
         id: matrix
         env:
           MATRIX_TIER: ${{ github.event_name == 'schedule' && 'full' || 'pr' }}

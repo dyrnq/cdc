@@ -2100,12 +2100,39 @@ run.
 
 The run renders a **markdown summary** into `/tmp/cdc-matrix-e2e/report.md`: the matrix itself
 (one table per landing, the queue on the rows and the HA mode on the columns), the cells of the
-GTID mode and the summary of the run. When the CI runs it, the summary is appended to the summary
-of the job. The rendering itself is `scripts/matrix-e2e-report.py`, and the cells are driven by
-`scripts/matrix-e2e.sh` (the adapters of the axes are in `scripts/lib/matrix-*.sh`).
+GTID mode, the cells that were put under a fault and the summary of the run. When the CI runs it,
+the summary is appended to the summary of the job. The rendering itself is
+`scripts/matrix-e2e-report.py`, and the cells are driven by `scripts/matrix-e2e.sh` (the adapters
+of the axes are in `scripts/lib/matrix-*.sh`).
 
 The continuous integration runs the pairwise array on every pull request and the whole matrix
 every night.
+
+### The faults of the cells
+
+The cells of a run share the source and the queue, so a fault on the server itself would break the
+other cells as well. Every third cell is therefore put under a **fault**: a toxiproxy sits between
+the cell and the source (and between the cell and the queue, when the client of the queue talks to
+one server), and the fault is injected into the proxy of that cell alone. The server is never
+touched, so the cells that run at the same time do not disturb each other.
+
+The types of the fault rotate over the faulted cells, so that a run that has four of them covers a
+network partition (`partition`), a broken connection (`timeout`), a slow source (`latency`) and a
+slow link (`bandwidth`).
+
+A faulted cell writes a row while the source does not answer. The cell checks that:
+
+- the fault broke the connection of the capture (the two faults that cut it);
+- the capture is connected to the source again when the fault is over;
+- the row that crossed the fault is published — no row of the window of the fault is lost;
+- the position did not go backwards — the capture resumed where it stopped.
+
+The election and the shared offset of a faulted cell stay on the source itself, so that the fault
+of the stream does not move the leadership: the takeovers are verified by their own checks.
+
+The faults are off with `MATRIX_FAULT=none`, the type of them is `MATRIX_FAULT` (a single type for
+every faulted cell), and every `MATRIX_FAULT_EVERY`-th cell is the one that is faulted. The
+toxiproxy runs in a container (the script starts one when there is none).
 
 ### Directory
 
@@ -2142,6 +2169,7 @@ cdc/
 ├── scripts/matrix-e2e.sh   the end-to-end verification of the combinations (the queue, the HA mode, the landing)
 ├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
 ├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode)
+├── scripts/lib/toxiproxy.sh the adapter of the toxiproxy (the faults of the source)
 ├── .github/workflows/      the continuous integration (the build, the chaos test, the backends, the matrix)
 └── cdc-capture/Dockerfile, cdc-sink/Dockerfile
 ```

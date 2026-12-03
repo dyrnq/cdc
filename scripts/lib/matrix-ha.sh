@@ -30,6 +30,30 @@ ha_jar() {
   esac
 }
 
+# The JDBC URL of the source of the cell: the named lock of the election and the shared table of
+# the offset of the jdbc backend live there.
+#
+# It is read when the options are built, not when the file is sourced: the driver sets the source
+# of the cell after it sourced this file.
+source_jdbc_url() {
+  echo "jdbc:mysql://${MYSQL_HOST:-127.0.0.1}:${MYSQL_PORT:-3306}/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8"
+}
+
+# The identity of the stream of the cell: the capture uses the address it talks to as the source
+# id, and that address is the proxy of the cell when the cell is faulted. The shared offset is
+# stored under that id, so the test has to look it up under the same one.
+#
+# It is read when it is needed, not when the file is sourced: the driver sets the address of the
+# capture after it sourced this file.
+capture_source_id() {
+  echo "${CAPTURE_SOURCE_ID:-${MYSQL_HOST:-127.0.0.1}:${MYSQL_PORT:-3306}}"
+}
+
+# The key of the hash that holds the shared offset (the redis backend).
+redis_offset_key() {
+  echo "${CELL_PREFIX}cdc:offset:$(capture_source_id)"
+}
+
 # The options of the capture for the HA mode of the cell: ha_capture_args <ha>
 # (the result is in HA_ARGS).
 ha_capture_args() {
@@ -52,6 +76,13 @@ ha_capture_args() {
         # the table of the shared offset is created by the test, not by the capture
         --cdc.capture.offset-options.auto-create=false
         "--cdc.capture.ha.lock-name=$LOCK_NAME"
+        # The election and the shared offset live in the source MySQL. A faulted cell reads the
+        # binlog through a proxy, and the fault would cut the coordination with it: the
+        # leadership would change in the middle of the fault, and the checks of the cell would
+        # be about the takeover instead of the fault. The coordination points at the source
+        # itself, so that the fault of the stream does not move the election.
+        "--cdc.capture.offset-options.url=$(source_jdbc_url)"
+        "--cdc.capture.ha.options.url=$(source_jdbc_url)"
       )
       ;;
     zookeeper)
@@ -156,7 +187,7 @@ if file and position > 0:
       ;;
     jdbc)
       mysql_root -N -B -e "SELECT CONCAT(binlog_file,':',binlog_position)
-                           FROM cdc.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'" 2>/dev/null
+                           FROM cdc.$OFFSET_TABLE WHERE source_id = '$(capture_source_id)'" 2>/dev/null
       ;;
     zookeeper)
       zk_get "$ZK_OFFSET_PATH" \
@@ -164,8 +195,8 @@ if file and position > 0:
       ;;
     redis)
       local file position
-      file=$(redis_hget "$REDIS_OFFSET_KEY" file)
-      position=$(redis_hget "$REDIS_OFFSET_KEY" position)
+      file=$(redis_hget "$(redis_offset_key)" file)
+      position=$(redis_hget "$(redis_offset_key)" position)
       if [ -n "$file" ]; then
         echo "$file:$position"
       fi
@@ -177,13 +208,13 @@ if file and position > 0:
 ha_shared_epoch() {
   case "$1" in
     jdbc)
-      mysql_root -N -B -e "SELECT epoch FROM cdc.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'" 2>/dev/null
+      mysql_root -N -B -e "SELECT epoch FROM cdc.$OFFSET_TABLE WHERE source_id = '$(capture_source_id)'" 2>/dev/null
       ;;
     zookeeper)
       zk_get "$ZK_OFFSET_PATH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])' 2>/dev/null
       ;;
     redis)
-      redis_hget "$REDIS_OFFSET_KEY" epoch
+      redis_hget "$(redis_offset_key)" epoch
       ;;
   esac
 }
@@ -207,13 +238,13 @@ print(offset.get("gtid") or "")
 ' "$CELL_DIR/offset.json" 2>/dev/null || true
       ;;
     jdbc)
-      mysql_root -N -B -e "SELECT gtid FROM cdc.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID'" 2>/dev/null
+      mysql_root -N -B -e "SELECT gtid FROM cdc.$OFFSET_TABLE WHERE source_id = '$(capture_source_id)'" 2>/dev/null
       ;;
     zookeeper)
       zk_get "$ZK_OFFSET_PATH" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("gtid") or "")' 2>/dev/null
       ;;
     redis)
-      redis_hget "$REDIS_OFFSET_KEY" gtid
+      redis_hget "$(redis_offset_key)" gtid
       ;;
   esac
 }
@@ -246,7 +277,7 @@ ha_prepare() {
       zk_delete "$ZK_OFFSET_PATH"
       ;;
     redis)
-      redis_cmd del --key "$REDIS_OFFSET_KEY" --key "$REDIS_LOCK_KEY" >/dev/null 2>&1 || true
+      redis_cmd del --key "$(redis_offset_key)" --key "$REDIS_LOCK_KEY" >/dev/null 2>&1 || true
       ;;
   esac
 }

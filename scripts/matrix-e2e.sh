@@ -23,11 +23,19 @@
 # has the GTID mode of MySQL turned on: the driver starts one with docker for those cells (the
 # source of the other cells does not need it).
 #
+# Every cell but the ones that are left out is put under a fault: a toxiproxy sits between the
+# cell and the source (and between the cell and the queue, when the queue is a single server),
+# and the fault cuts the connections or slows them down. The capture has to reconnect and to
+# resume from its offset, and no row may be lost on the way. The type of the fault rotates over
+# the faulted cells, so that a run that has four of them covers a network partition, a broken
+# connection, a slow source and a slow link.
+#
 #   MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
 #   MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array
 #   MATRIX_TIER=full MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh  # the whole matrix
 #   MATRIX_TIER=gtid ./scripts/matrix-e2e.sh                   # the cells of the GTID mode only
 #   MATRIX_CELLS=redis/jdbc/jdbc,redis/none/log ./scripts/matrix-e2e.sh   # these cells only
+#   MATRIX_FAULT=none ./scripts/matrix-e2e.sh                  # without any fault
 #
 # The cells are isolated from each other: every cell has its own database of the source, its own
 # table of the shared offset, its own lock, its own keys of the Redis, its own path of ZooKeeper,
@@ -60,6 +68,15 @@
 #   MATRIX_CELLS                   the cells of the run, comma separated (overrides the tier)
 #   MATRIX_PARALLEL                the cells that run at the same time (default 1)
 #   MATRIX_WORK                    the directory of the run (default /tmp/cdc-matrix-e2e)
+#   MATRIX_FAULT                   the fault of the cells (auto, none, partition, timeout, latency,
+#                                  bandwidth; default auto: the type rotates over the cells)
+#   MATRIX_FAULT_EVERY             how many cells there are between two faulted ones (default 3)
+#   MATRIX_FAULT_SECONDS           how long the fault lasts (default 8)
+#   MATRIX_TOXIPROXY_MANAGE        auto (use the toxiproxy of the machine, start one when there is
+#                                  none), 1 (always start one), 0 (never start one)
+#   MATRIX_TOXIPROXY_IMAGE         the image of the toxiproxy
+#   TOXIPROXY_API                  the address of the API of the toxiproxy (default
+#                                  127.0.0.1:8474)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -73,6 +90,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib/matrix-sink.sh"
 # shellcheck source=scripts/lib/matrix-gtid.sh
 . "$ROOT/scripts/lib/matrix-gtid.sh"
+# shellcheck source=scripts/lib/matrix-fault.sh
+. "$ROOT/scripts/lib/matrix-fault.sh"
 
 CAPTURE_JAR="$ROOT/cdc-capture/target/cdc-capture.jar"
 SINK_JAR="$ROOT/cdc-sink/target/cdc-sink.jar"
@@ -123,6 +142,18 @@ MATRIX_ES_URL=${MATRIX_ES_URL:-http://127.0.0.1:9200}
 MATRIX_TIER=${MATRIX_TIER:-pr}
 MATRIX_PARALLEL=${MATRIX_PARALLEL:-1}
 MATRIX_CELLS=${MATRIX_CELLS:-}
+
+# the faults of the cells: a toxiproxy sits between the cell and the source (and between the
+# cell and the queue), and the fault is injected into the proxy of the cell alone.
+MATRIX_FAULT=${MATRIX_FAULT:-auto}
+MATRIX_FAULT_EVERY=${MATRIX_FAULT_EVERY:-3}
+MATRIX_FAULT_SECONDS=${MATRIX_FAULT_SECONDS:-8}
+# The toxiproxy of the faults: the adapter of it is scripts/lib/toxiproxy.sh, and the matrix
+# gives it its own container (the one of the machine may be busy with another run).
+TOXIPROXY_API=${TOXIPROXY_API:-127.0.0.1:8474}
+TOXIPROXY_MANAGE=${TOXIPROXY_MANAGE:-${MATRIX_TOXIPROXY_MANAGE:-auto}}
+TOXIPROXY_IMAGE=${TOXIPROXY_IMAGE:-${MATRIX_TOXIPROXY_IMAGE:-shopify/toxiproxy:latest}}
+TOXIPROXY_CONTAINER=${TOXIPROXY_CONTAINER:-${MATRIX_TOXIPROXY_CONTAINER:-cdc-matrix-toxiproxy}}
 
 # the ports of the cells: every cell has its own, so that the cells can run at the same time
 MATRIX_CAPTURE_PORT_BASE=${MATRIX_CAPTURE_PORT_BASE:-8200}
@@ -321,6 +352,149 @@ wait_for_drain() {
   return 1
 }
 
+# Waits until the capture published at least <want> messages (the two replicas are added up):
+# wait_for_published_total <want> <timeout>
+wait_for_published_total() {
+  local deadline=$(( $(date +%s) + $2 )) count
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    count=$(published_total)
+    [ "$count" -ge "$1" ] 2>/dev/null && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# Whether the connection of the capture on the port <port> is broken:
+# wait_for_disconnected <port> <timeout>
+wait_for_disconnected() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(json_get "localhost:$1/status" connected)" = "True" ] || return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Whether one of the replicas of the cell is connected to the source: cell_connected
+#
+# Only the leader reads the binlog, so the standby of a cell that has just taken over is the one
+# that is connected.
+cell_connected() {
+  [ "$(json_get "localhost:$CAPTURE_PORT_A/status" connected)" = "True" ] && return 0
+  [ "$(json_get "localhost:$CAPTURE_PORT_B/status" connected)" = "True" ] && return 0
+  return 1
+}
+
+# Waits until one of the replicas of the cell is connected to the source:
+# wait_for_cell_connected <timeout>
+wait_for_cell_connected() {
+  local deadline=$(( $(date +%s) + $1 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    cell_connected && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Whether the position moved forward (or stayed where it was):
+# position_not_backward <before> <after>
+#
+# The positions are of the form "file:position". The files of the binlog are numbered, so a
+# different file is a position that moved forward.
+position_not_backward() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+
+
+def parse(value):
+    if not value or ":" not in value:
+        return None
+    file, _, position = value.rpartition(":")
+    try:
+        return file, int(position)
+    except ValueError:
+        return None
+
+
+before = parse(sys.argv[1])
+after = parse(sys.argv[2])
+if before is None or after is None:
+    # there is no position to compare
+    sys.exit(0)
+if before[0] == after[0]:
+    sys.exit(0 if after[1] >= before[1] else 1)
+# the binlog rotated: the files are numbered, so the new file is in front
+sys.exit(0 if after[0] >= before[0] else 1)
+PY
+}
+
+# The fault of the cell: fault_phase <fault> <ha>
+#
+# The fault is injected into the proxies of the cell: the source stops answering and the queue
+# does too. A row is written while the fault is on: it has to cross the fault and land in the
+# destination, the capture has to reconnect, and the position must not go backwards.
+fault_phase() {
+  local type="$1" ha="$2"
+  local seconds="${MATRIX_FAULT_SECONDS:-8}"
+
+  log "the fault of the cell: $type (the source and the queue stop answering for ${seconds}s)"
+
+  local position_before published_before
+  position_before=$(ha_shared_position "$ha")
+  published_before=$(published_total)
+
+  fault_cell_inject "$type"
+  # the fault needs a moment to reach the connections that are open
+  sleep 2
+
+  # The row that crosses the fault: it is written while the source does not answer, so the
+  # capture can only read it after the fault is over.
+  mysql_root "$DB" -e "
+    INSERT INTO $TABLE(order_no, amount, qty, note) VALUES
+      ('MX-F',0.0000,0,'the row that crossed the fault');"
+
+  if fault_breaks "$type"; then
+    if wait_for_disconnected "$leader_port" 30; then
+      pass "the fault broke the connection of the capture"
+    else
+      fail "the fault did not break the connection of the capture" \
+           "the capture is still connected to the source after the fault"
+    fi
+  fi
+
+  sleep "$seconds"
+
+  fault_cell_release
+  info "the fault is over"
+
+  if fault_breaks "$type"; then
+    if wait_for_cell_connected 90; then
+      pass "the capture is connected to the source again after the fault"
+    else
+      fail "the capture did not reconnect to the source after the fault" \
+           "neither of the replicas of the cell is connected to the source"
+    fi
+  fi
+
+  # The row that crossed the fault is published: no row of the window of the fault is lost.
+  if wait_for_published_total $(( published_before + 1 )) 120; then
+    pass "the capture published the row that crossed the fault"
+  else
+    fail "the capture did not publish the row that crossed the fault" \
+         "the capture published $(published_total) messages, it had published $published_before before the fault"
+  fi
+
+  # The position did not go backwards: the capture resumed where it stopped.
+  local position_after
+  position_after=$(ha_shared_position "$ha")
+  if position_not_backward "$position_before" "$position_after"; then
+    pass "the position did not go backwards during the fault ($position_before -> $position_after)"
+  else
+    fail "the position went backwards during the fault" \
+         "the position was $position_before before the fault and $position_after after it"
+  fi
+}
+
 # The column and the index that the evolution of the schema of the source touches.
 DDL_COLUMN="scratch"
 DDL_INDEX="idx_mx_scratch"
@@ -409,14 +583,17 @@ ddl_phase() {
 # a cell
 # ---------------------------------------------------------------------------
 
-# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <position> <index>
+# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <position> <index> <fault>
 #
 # The position mode of the capture is "pos" (the file and the position in the binlog) or "gtid"
 # (the set of the transactions that the server has executed).
 #
+# The fault is the type of the fault of the cell (empty when the cell has no fault): a proxy
+# sits between the cell and the source, and the fault is injected into it.
+#
 # The cell runs in a subshell: its variables, its processes and its trap belong to it alone.
 run_cell() {
-  local mq="$1" ha="$2" sink="$3" position="$4" idx="$5"
+  local mq="$1" ha="$2" sink="$3" position="$4" idx="$5" fault="${6:-}"
   [ -n "$position" ] || position="pos"
   # The cells of the GTID mode have their own names: they do not share the database, the topic,
   # the offset table and the lock with the cells of the other position mode.
@@ -459,12 +636,14 @@ run_cell() {
   # The name of the lock of the election.
   LOCK_NAME="cdc-mx-${mq}-${ha}-${sink}${suffix}"
   SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
+  # The identity of the stream of the capture: it is the address the capture talks to, which is
+  # the proxy of the cell when the cell is faulted. The shared offset is stored under it.
+  CAPTURE_SOURCE_ID="$SOURCE_ID"
   # The paths of the zookeeper backend.
   ZK_ROOT="/cdc-mx/${mq}-${ha}-${sink}${suffix}"
   ZK_OFFSET_PATH="$ZK_ROOT/offset"
   ZK_ELECTION_PATH="$ZK_ROOT/election"
   # The keys of the Redis of the HA mode.
-  REDIS_OFFSET_KEY="${CELL_PREFIX}cdc:offset:${SOURCE_ID}"
   REDIS_LOCK_KEY="${CELL_PREFIX}cdc:lock:${LOCK_NAME}"
   # The JDBC URLs of the destinations.
   MYSQL_DEST_URL="jdbc:mysql://${MYSQL_HOST}:${MYSQL_PORT}/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8"
@@ -499,13 +678,19 @@ run_cell() {
   SINK_PID=""
   TAKEOVER_LATENCY=0
 
+  # The address of the source that the capture talks to. It is the source of the machine, unless
+  # the fault of the cell puts a proxy in front of it.
+  CAPTURE_MYSQL_HOST="$MYSQL_HOST"
+  CAPTURE_MYSQL_PORT="$MYSQL_PORT"
+
   # The processes of the cell are killed when it ends, and a cell that stops early is reported as
   # a failure instead of disappearing from the matrix.
   cell_cleanup() {
     local rc=$?
     kill -9 "$CAPTURE_PID_A" "$CAPTURE_PID_B" "$SINK_PID" 2>/dev/null || true
+    fault_cell_cleanup "$cell"
     if [ "$rc" != "0" ] && [ ! -f "$CELLS_DIR/$cell.tsv" ]; then
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the cell stopped with the exit code $rc"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the cell stopped with the exit code $rc" "$fault"
     fi
   }
   trap cell_cleanup EXIT
@@ -540,7 +725,7 @@ run_cell() {
       fail "the source does not have the GTID mode of MySQL turned on" \
            "the set of the executed transactions of $MYSQL_HOST:$MYSQL_PORT is empty"
       cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" \
-        "the source does not have the GTID mode of MySQL turned on"
+        "the source does not have the GTID mode of MySQL turned on" "$fault"
       return 1
     fi
   fi
@@ -569,6 +754,29 @@ run_cell() {
   # ---------------------------------------------------------------------------
   # 3. the capture
   # ---------------------------------------------------------------------------
+  # The proxies of the cell: the capture talks to the source (and to the queue) through them, so
+  # that the fault of the cell hits the cell alone and not the other cells of the run.
+  if [ -n "$fault" ]; then
+    log "the proxies of the cell $cell (the fault is $fault)"
+    if fault_cell_prepare "$cell" "$MYSQL_HOST" "$MYSQL_PORT" "$mq"; then
+      CAPTURE_MYSQL_HOST="$FAULT_SOURCE_HOST"
+      CAPTURE_MYSQL_PORT="$FAULT_SOURCE_PORT"
+      # The shared offset is stored under the identity of the stream of the capture, and that
+      # identity is the address of the proxy now.
+      CAPTURE_SOURCE_ID="$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT"
+      if [ -n "$FAULT_MQ_PORT" ]; then
+        MQ_REDIS_HOST="$FAULT_MQ_HOST"
+        MQ_REDIS_PORT="$FAULT_MQ_PORT"
+      fi
+    else
+      fail "the proxies of the cell could not be created" \
+           "the toxiproxy on $TOXIPROXY_API did not answer"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" \
+        "the proxies of the cell could not be created" "$fault"
+      return 1
+    fi
+  fi
+
   mq_capture_args "$mq"
   ha_capture_args "$ha"
 
@@ -576,8 +784,8 @@ run_cell() {
   capture_args() {
     CAPTURE_ARGS=(
       --server.port="$1"
-      --cdc.capture.mysql.host="$MYSQL_HOST"
-      --cdc.capture.mysql.port="$MYSQL_PORT"
+      --cdc.capture.mysql.host="$CAPTURE_MYSQL_HOST"
+      --cdc.capture.mysql.port="$CAPTURE_MYSQL_PORT"
       --cdc.capture.mysql.username="$CDC_USER"
       --cdc.capture.mysql.password="$CDC_PASSWORD"
       --cdc.capture.mysql.server-id="$2"
@@ -605,7 +813,7 @@ run_cell() {
   for port in "$CAPTURE_PORT_A" "$CAPTURE_PORT_B" "$SINK_PORT"; do
     if ! wait_for_port_free 127.0.0.1 "$port" 60; then
       fail "the port $port is not free" "something is still listening on the port $port"
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the port $port is not free"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the port $port is not free" "$fault"
       return 1
     fi
   done
@@ -660,9 +868,9 @@ run_cell() {
 
   if ! start_capture "$CAPTURE_PORT_A" "$SERVER_ID_A" "$CELL_DIR/capture-a.log"; then
     fail "the capture did not come up" \
-         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
+         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up" "$fault"
     return 1
   fi
   CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -670,20 +878,20 @@ run_cell() {
 
   if ! wait_for_connected "$CAPTURE_PORT_A" 90 "$CELL_DIR/capture-a.log"; then
     fail "the capture did not connect to MySQL" \
-         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$MYSQL_HOST:$MYSQL_PORT")"
+         "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not connect to MySQL"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not connect to MySQL" "$fault"
     return 1
   fi
-  pass "the capture is connected to $MYSQL_HOST:$MYSQL_PORT"
+  pass "the capture is connected to $CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT"
 
   if [ "$ha" != "none" ]; then
     # The second replica competes for the lock.
     if ! start_capture "$CAPTURE_PORT_B" "$SERVER_ID_B" "$CELL_DIR/capture-b.log"; then
       fail "the second replica did not come up" \
-           "$(capture_failure_reason "$CELL_DIR/capture-b.log" "$MYSQL_HOST:$MYSQL_PORT")"
+           "$(capture_failure_reason "$CELL_DIR/capture-b.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-b.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the second replica did not come up"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the second replica did not come up" "$fault"
       return 1
     fi
     CAPTURE_PORT_B="$STARTED_CAPTURE_PORT"
@@ -735,7 +943,16 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 5. the failover of the HA mode, or the crash of the single replica
+  # 5. the fault of the cell
+  # ---------------------------------------------------------------------------
+  # The source and the queue of the cell stop answering for a while: the capture has to reconnect
+  # and to resume from its offset, and the row that crosses the fault has to land.
+  if [ -n "$fault" ]; then
+    fault_phase "$fault" "$ha"
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 6. the failover of the HA mode, or the crash of the single replica
   # ---------------------------------------------------------------------------
   # The HA mode hands the stream over to the other replica: the epoch of the shared offset moves
   # on and the new leader resumes from the shared offset.
@@ -842,9 +1059,9 @@ run_cell() {
 
     if ! start_capture "$CAPTURE_PORT_A" "$SERVER_ID_A" "$CELL_DIR/capture-a-restart.log"; then
       fail "the capture did not come up again" \
-           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$MYSQL_HOST:$MYSQL_PORT")"
+           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up again"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up again" "$fault"
       return 1
     fi
     CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -852,10 +1069,10 @@ run_cell() {
     leader_port="$CAPTURE_PORT_A"
 
     if wait_for_connected "$CAPTURE_PORT_A" 90 "$CELL_DIR/capture-a-restart.log"; then
-      pass "the capture is connected to $MYSQL_HOST:$MYSQL_PORT again"
+      pass "the capture is connected to $CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT again"
     else
       fail "the capture did not connect to MySQL again" \
-           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$MYSQL_HOST:$MYSQL_PORT")"
+           "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
     fi
 
@@ -901,7 +1118,7 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 6. the workload, the second phase
+  # 7. the workload, the second phase
   # ---------------------------------------------------------------------------
   log "the rows of the second phase"
   mysql_root "$DB" -e "
@@ -916,13 +1133,15 @@ run_cell() {
   #
   # The number of the messages is the number of the workload (5 rows + 3 rows + 1 update + 1
   # deletion), not the counter of the capture: the replica that was killed took its count with
-  # it, and the new leader may deliver the messages of the first phase again.
+  # it, and the new leader may deliver the messages of the first phase again. The row that
+  # crossed the fault is one of them.
   local expected=10
+  [ -n "$fault" ] && expected=$(( expected + 1 ))
   wait_for_published_stable >/dev/null || true
   info "the capture published $(published_total) messages (the workload is $expected)"
 
   # ---------------------------------------------------------------------------
-  # 7. the sink
+  # 8. the sink
   # ---------------------------------------------------------------------------
   # The sink starts after the workload: the topic of the cell exists already, so the sink finds
   # it at once (the RocketMQ needs the route of the broker, the Kafka the metadata of the topic).
@@ -981,7 +1200,7 @@ run_cell() {
   if ! start_sink; then
     fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT"
     tail -20 "$CELL_DIR/sink.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the sink did not come up"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the sink did not come up" "$fault"
     return 1
   fi
 
@@ -1009,7 +1228,7 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 8. the evolution of the schema of the source
+  # 9. the evolution of the schema of the source
   # ---------------------------------------------------------------------------
   # The schema of the table of the source changes while the sink is running: the DDL of the source
   # is applied to the destination, and the destination has to follow every step of the evolution
@@ -1018,7 +1237,7 @@ run_cell() {
   ddl_phase "$sink"
 
   # ---------------------------------------------------------------------------
-  # 9. the verification
+  # 10. the verification
   # ---------------------------------------------------------------------------
   log "the rows of the source and of the destination"
   source_rows > "$CELL_DIR/source.tsv"
@@ -1045,7 +1264,7 @@ run_cell() {
       echo "duration=$(( $(date +%s) - started ))"
       echo "failovers=$failover"
       echo "crashes=$crash"
-      echo "inserted=8"
+      echo "inserted=$([ -n "$fault" ] && echo 9 || echo 8)"
       echo "updated=1"
       echo "deleted=1"
       echo "schema_changes=4"
@@ -1074,9 +1293,9 @@ run_cell() {
   fi
 
   # ---------------------------------------------------------------------------
-  # 10. the result
+  # 11. the result
   # ---------------------------------------------------------------------------
-  cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" ""
+  cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "" "$fault"
   return 0
 }
 
@@ -1094,12 +1313,12 @@ wait_for_published() {
 # The result of the cell, in the file the report reads:
 # cell_result <cell> <mq> <ha> <sink> <position> <start> <detail>
 cell_result() {
-  local cell="$1" mq="$2" ha="$3" sink="$4" position="$5" started="$6" detail="$7"
+  local cell="$1" mq="$2" ha="$3" sink="$4" position="$5" started="$6" detail="$7" fault="${8:-}"
   local status="ok" seconds=$(( $(date +%s) - started ))
   [ "$CELL_FAILED" = "1" ] && status="failed"
   [ -n "$detail" ] || detail="${CELL_DETAIL:-}"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$cell" "$mq" "$ha" "$sink" "$position" "$status" "$seconds" "$detail" > "$CELLS_DIR/$cell.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$cell" "$mq" "$ha" "$sink" "$position" "$status" "$seconds" "$detail" "$fault" > "$CELLS_DIR/$cell.tsv"
 }
 
 # ---------------------------------------------------------------------------
@@ -1185,6 +1404,11 @@ preconditions() {
   if [ "$need_gtid" = "1" ]; then
     gtid_prepare || { echo "the source of the cells of the GTID mode is not there" >&2; exit 1; }
   fi
+  if [ "$FAULTS_ANY" = "1" ]; then
+    # The toxiproxy is the tool that injects the faults: without it the faulted cells cannot be
+    # put under a fault at all.
+    toxiproxy_prepare || { echo "the toxiproxy is not there" >&2; exit 1; }
+  fi
   info "the preconditions are met"
 }
 
@@ -1198,7 +1422,25 @@ done < <(run_cells)
 
 [ "${#CELLS[@]}" -gt 0 ] || { echo "there is no cell to run" >&2; exit 1; }
 
+# The fault of every cell of the run: the type rotates over the faulted cells, so that a run
+# that has four of them covers the four types.
+FAULTS=()
+FAULTS_ANY=0
+fault_no=0
+for cell in "${CELLS[@]}"; do
+  if fault_cell_enabled "${#FAULTS[@]}"; then
+    FAULTS+=("$(fault_type_for "$fault_no")")
+    fault_no=$(( fault_no + 1 ))
+    FAULTS_ANY=1
+  else
+    FAULTS+=("")
+  fi
+done
+
 log "the matrix: ${#CELLS[@]} cells (the tier is $MATRIX_TIER, $MATRIX_PARALLEL at a time)"
+if [ "$FAULTS_ANY" = "1" ]; then
+  log "the faults: $fault_no cells are faulted (every $MATRIX_FAULT_EVERY-th one)"
+fi
 preconditions "${CELLS[@]}"
 
 rm -rf "$CELLS_DIR"
@@ -1209,9 +1451,10 @@ idx=0
 running=0
 for cell in "${CELLS[@]}"; do
   IFS=/ read -r mq ha sink position <<< "$cell"
-  log "the cell $cell"
+  fault="${FAULTS[$idx]}"
+  log "the cell $cell${fault:+ (the fault is $fault)}"
   (
-    run_cell "$mq" "$ha" "$sink" "$position" "$idx"
+    run_cell "$mq" "$ha" "$sink" "$position" "$idx" "$fault"
   ) > "$CELLS_DIR/$idx.log" 2>&1 &
   idx=$(( idx + 1 ))
   running=$(( running + 1 ))
@@ -1248,6 +1491,7 @@ stop_kafka
 stop_rocketmq
 stop_es
 stop_gtid_server
+stop_toxiproxy
 
 echo
 if [ "$FAILED" = "0" ]; then
