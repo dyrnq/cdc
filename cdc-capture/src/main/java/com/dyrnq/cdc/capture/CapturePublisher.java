@@ -401,6 +401,13 @@ public class CapturePublisher implements Runnable {
     }
 
     /**
+     * @return whether the publisher is still delivering
+     */
+    public boolean isRunning() {
+        return running.get();
+    }
+
+    /**
      * @return the number of records delivered successfully
      */
     public long publishedCount() {

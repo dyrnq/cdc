@@ -14,6 +14,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -325,11 +326,34 @@ public class CaptureService implements LifecycleBean {
             // The offset is read before the term is started: a storage that holds a broken offset
             // must not be written to before the policy of a corrupted offset has been applied
             // (the term of the ZooKeeper storage writes the payload of the offset).
-            long epoch = startTerm(offsetStore, () -> resolveStartPosition(sourceConfig));
+            //
+            // The leadership is verified before the term is started: the resolution of the position
+            // takes a while, and the leadership can be lost in the middle of it. A process that
+            // lost it must not take the term: the epoch it would write there is the fencing token
+            // of the storage, and it would fence the leader that took over in the meantime out.
+            long epoch = startTerm(offsetStore, () -> resolveStartPosition(sourceConfig), this::stillLeader);
+            // The pipeline is started only when the leadership is still held: its start takes a
+            // while too (the producer connects to the broker), and a process that lost the
+            // leadership in the middle of it would publish rows that the new leader publishes as
+            // well.
+            if (!stillLeader()) {
+                LOG.warning("The leadership was lost while the capture was taking over: the capture stays in standby");
+                this.leader = false;
+                rollbackPipeline();
+                election.release();
+                return;
+            }
             this.leader = true;
             startPipeline(sourceConfig);
             LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
                     + startOffsetDesc);
+        } catch (LeadershipLostException e) {
+            // The leadership was lost while the position was resolved: the term of the shared
+            // storage was not taken, so the leader that took over keeps its fencing token.
+            LOG.info("The leadership was lost while the capture was taking over: the capture stays in standby");
+            this.leader = false;
+            rollbackPipeline();
+            election.release();
         } catch (PurgedBinlogException e) {
             // The start position is not on the source any more: the window is lost, and every
             // replica of the group fails the same way (they share the offset). The capture
@@ -341,8 +365,21 @@ public class CaptureService implements LifecycleBean {
         } catch (Exception e) {
             LOG.log(Level.SEVERE, "Failed to take over the capture: " + e.getMessage(), e);
             this.leader = false;
+            // The steps of the pipeline that came up are undone: a takeover that fails must not
+            // leave a producer, a publisher thread or a source behind.
+            rollbackPipeline();
             election.release();
         }
+    }
+
+    /**
+     * @return whether this process still holds the leadership and is still running
+     */
+    private boolean stillLeader() {
+        if (!running.get()) {
+            return false;
+        }
+        return election.verify();
     }
 
     /**
@@ -351,14 +388,51 @@ public class CaptureService implements LifecycleBean {
      */
     private void becomeStandby() {
         this.leader = false;
-        stopPipeline(false);
-        clearQueue();
+        rollbackPipeline();
         election.release();
         LOG.info("Back to standby");
     }
 
     /**
-     * Creates the offset storage and starts the capture pipeline (binlog thread + publisher).
+     * Undoes the steps of the pipeline that came up.
+     *
+     * <p>It is called when the capture goes back to standby and when a takeover fails: the source
+     * is stopped, the publisher is stopped without draining the queue (the batches of the term
+     * are dropped, the next leader replays them from the shared offset) and the producer is
+     * closed.
+     */
+    private void rollbackPipeline() {
+        MySqlBinlogSource s = this.source;
+        CapturePublisher p = this.publisher;
+        MqProducer prod = this.producer;
+        BlockingQueue<RecordBatch> q = this.queue;
+        this.source = null;
+        this.publisher = null;
+        this.producer = null;
+        rollbackPipelineParts(s, p, prod, q);
+    }
+
+    /**
+     * Undoes the steps of the pipeline that came up and empties the queue of the term.
+     *
+     * @param source    the source of the binlog, {@code null} when it was not started
+     * @param publisher the publisher, {@code null} when it was not started
+     * @param producer  the producer of the queue, {@code null} when it was not created
+     * @param queue     the queue of the batches of the term, {@code null} when there is none
+     */
+    static void rollbackPipelineParts(
+            MySqlBinlogSource source,
+            CapturePublisher publisher,
+            MqProducer producer,
+            BlockingQueue<RecordBatch> queue) {
+        stopPipelineParts(source, publisher, producer, false);
+        if (queue != null) {
+            queue.clear();
+        }
+    }
+
+    /**
+     * Starts the capture pipeline (binlog thread + publisher).
      *
      * @param sourceConfig the source configuration
      */
@@ -366,6 +440,33 @@ public class CaptureService implements LifecycleBean {
         if (!running.get()) {
             return;
         }
+        try {
+            startPipelineSteps(sourceConfig);
+        } catch (RuntimeException e) {
+            // A step of the start failed: the steps that came up are undone. A takeover that
+            // fails must not leave a producer, a publisher thread or a source behind: the next
+            // takeover starts a pipeline of its own, and the leftovers would publish the rows of
+            // a term that does not exist.
+            rollbackPipeline();
+            throw e;
+        }
+        LOG.info("capture started: " + sourceConfig.getHost() + ":" + sourceConfig.getPort()
+                + " serverId=" + sourceConfig.getServerId()
+                + " mq=" + config.mq.type + " env=" + env
+                + " offsetStore=" + (offsetStore == null ? "none" : offsetStore.type())
+                + " start offset=" + startOffsetDesc
+                + " queueSize=" + config.queueSize
+                + " keyStrategy=" + sourceConfig.getKeyStrategy()
+                + " filter=" + describeFilter(sourceConfig));
+    }
+
+    /**
+     * Starts the parts of the pipeline: the producer of the queue, the publisher and the source of
+     * the binlog.
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void startPipelineSteps(MySqlSourceConfig sourceConfig) {
         try {
             this.producer = MqFactory.createProducer(config.mq.type, config.toMqContext(mqOptions()));
         } catch (RuntimeException e) {
@@ -420,15 +521,6 @@ public class CaptureService implements LifecycleBean {
                     }
                 });
         this.source.start();
-
-        LOG.info("capture started: " + sourceConfig.getHost() + ":" + sourceConfig.getPort()
-                + " serverId=" + sourceConfig.getServerId()
-                + " mq=" + config.mq.type + " env=" + env
-                + " offsetStore=" + (offsetStore == null ? "none" : offsetStore.type())
-                + " start offset=" + startOffsetDesc
-                + " queueSize=" + config.queueSize
-                + " keyStrategy=" + sourceConfig.getKeyStrategy()
-                + " filter=" + describeFilter(sourceConfig));
     }
 
     /**
@@ -467,21 +559,34 @@ public class CaptureService implements LifecycleBean {
      */
     private void stopPipeline(boolean drain) {
         MySqlBinlogSource s = this.source;
-        if (s != null) {
-            this.source = null;
-            s.stop();
-        }
         CapturePublisher p = this.publisher;
-        if (p != null) {
-            this.publisher = null;
-            p.stop(DRAIN_TIMEOUT_MS, drain);
-        }
         MqProducer prod = this.producer;
-        if (prod != null) {
-            this.producer = null;
+        this.source = null;
+        this.publisher = null;
+        this.producer = null;
+        stopPipelineParts(s, p, prod, drain);
+    }
+
+    /**
+     * Stops the parts of the pipeline.
+     *
+     * @param source    the source of the binlog, {@code null} when it was not started
+     * @param publisher the publisher, {@code null} when it was not started
+     * @param producer  the producer of the queue, {@code null} when it was not created
+     * @param drain     whether the batches that are still queued have to be delivered
+     */
+    static void stopPipelineParts(
+            MySqlBinlogSource source, CapturePublisher publisher, MqProducer producer, boolean drain) {
+        if (source != null) {
+            source.stop();
+        }
+        if (publisher != null) {
+            publisher.stop(DRAIN_TIMEOUT_MS, drain);
+        }
+        if (producer != null) {
             try {
-                prod.flush();
-                prod.close();
+                producer.flush();
+                producer.close();
             } catch (Exception e) {
                 LOG.log(Level.WARNING, "Failed to close the MQ producer", e);
             }
@@ -1112,8 +1217,49 @@ public class CaptureService implements LifecycleBean {
      * @return the epoch of the term
      */
     static long startTerm(OffsetStore store, Runnable startPosition) {
+        return startTerm(store, startPosition, null);
+    }
+
+    /**
+     * Resolves the start position and starts the term of the leadership, if the leadership is still
+     * held when the position is resolved.
+     *
+     * <p>The resolution of the position takes a while: the storage is read and the source is
+     * queried. The leadership can be lost in the middle of it (the session of ZooKeeper expires,
+     * the lock of MySQL is taken over). A process that lost it must <b>not</b> take the term of the
+     * shared storage: the epoch it would write there is the fencing token of the storage, and the
+     * leader that took over in the meantime would be fenced out by it.
+     *
+     * <p>The check is therefore made between the two steps, and not before the resolution: the
+     * leadership can be lost while the position is resolved, and the check has to see that.
+     *
+     * @param store         the storage
+     * @param startPosition resolves the start position (it reads the storage)
+     * @param stillLeader   whether the leadership is still held; {@code null} when it is not checked
+     *                       (the mode without an election)
+     * @return the epoch of the term
+     * @throws LeadershipLostException when the leadership was lost before the term started
+     */
+    static long startTerm(OffsetStore store, Runnable startPosition, BooleanSupplier stillLeader) {
         startPosition.run();
+        if (stillLeader != null && !stillLeader.getAsBoolean()) {
+            throw new LeadershipLostException();
+        }
         return store.beginTerm();
+    }
+
+    /**
+     * Thrown when the leadership is lost while the capture is taking over: the capture must not
+     * take the term of the shared storage and must not start the pipeline of a term it does not
+     * own any more.
+     */
+    static class LeadershipLostException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        LeadershipLostException() {
+            super("The leadership was lost while the capture was taking over");
+        }
     }
 
     /**
@@ -1526,13 +1672,6 @@ public class CaptureService implements LifecycleBean {
      */
     public CaptureConfig config() {
         return config;
-    }
-
-    private void clearQueue() {
-        BlockingQueue<RecordBatch> q = this.queue;
-        if (q != null) {
-            q.clear();
-        }
     }
 
     private static void sleepQuietly(long millis) {

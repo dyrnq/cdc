@@ -870,6 +870,13 @@ the new leader — the write is rejected and the publisher stops delivering imme
 late write of the old leader could move the offset backwards and the new leader would replay a part
 of the stream.
 
+The term is taken **only when the leadership is still held**. The resolution of the start position
+takes a while (the source is queried, the storage is read), and the leadership can be lost in the
+middle of it. A process that lost it does not take the term: the epoch it would write is the
+fencing token of the storage, and it would fence the leader that took over in the meantime out. The
+leadership is checked once more before the pipeline is started, so a process that lost it in the
+meantime does not publish rows that the new leader publishes as well.
+
 ### The ZooKeeper alternative
 
 `offset-store=zookeeper` and `ha.elector=zookeeper` move both the election and the shared offset
@@ -1105,6 +1112,9 @@ The role of a replica is visible in `/status`:
   new leader replays them from the shared offset. Without that, the new term would deliver the
   batches of the previous one and move its own offset backwards (the write would be rejected by the
   fencing of the epoch anyway);
+- **a takeover that fails leaves nothing behind**: the producer, the publisher and the source that
+  came up are stopped, and the queue of the term is dropped — the next takeover starts a pipeline
+  of its own;
 - **the sink is not involved**: the failover happens on the capture side, the MQ is the only state
   that is shared.
 
