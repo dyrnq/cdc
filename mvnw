@@ -182,8 +182,13 @@ if ! command -v unzip >/dev/null; then
 fi
 
 # verbose opt
-__MVNW_QUIET_WGET=--quiet __MVNW_QUIET_CURL=--silent __MVNW_QUIET_UNZIP=-q __MVNW_QUIET_TAR=''
-[ "${MVNW_VERBOSE-}" != true ] || __MVNW_QUIET_WGET='' __MVNW_QUIET_CURL='' __MVNW_QUIET_UNZIP='' __MVNW_QUIET_TAR=v
+# The download is quiet, but it is not silent: the errors of wget and of curl are the reason of a
+# failure that has to be read in the log of the CI. The limits of the download are always there:
+# an address that does not answer must not hold the build for hours.
+__MVNW_WGET_QUIET="--no-verbose" __MVNW_WGET_LIMITS="--timeout=30"
+__MVNW_CURL_QUIET="--silent --show-error" __MVNW_CURL_LIMITS="--connect-timeout 20 --max-time 900"
+__MVNW_QUIET_UNZIP=-q __MVNW_QUIET_TAR=''
+[ "${MVNW_VERBOSE-}" != true ] || __MVNW_WGET_QUIET='' __MVNW_CURL_QUIET='' __MVNW_QUIET_UNZIP='' __MVNW_QUIET_TAR=v
 
 # normalize http auth
 case "${MVNW_PASSWORD:+has-password}" in
@@ -191,32 +196,41 @@ case "${MVNW_PASSWORD:+has-password}" in
 has-password) [ -n "${MVNW_USERNAME-}" ] || MVNW_USERNAME='' MVNW_PASSWORD='' ;;
 esac
 
-# The download of the distribution is retried: the mirror that serves it does not answer every
-# time, and a failed download fails the build of every job that needs it.
-download_distribution() {
-  attempt=1
-  while [ "$attempt" -le 3 ]; do
-    if "$@"; then
-      return 0
-    fi
-    attempt=$(( attempt + 1 ))
-    [ "$attempt" -le 3 ] || break
-    verbose "the download of the distribution failed, trying again ($attempt of 3)"
-    sleep 5
-  done
-  return 1
-}
+# The addresses the distribution of maven is downloaded from, in the order they are tried. The
+# first one is the address of the properties file (maven central for the runners of the CI, the
+# mirror of the local runs); the others are the addresses of apache itself, so that a runner
+# whose download is refused by the first one (a network that blocks it, a mirror that is busy)
+# still gets maven instead of a build that dies for a download.
+distributionUrls="$distributionUrl"
+mavenVersion="${distributionUrl%/*}"
+mavenVersion="${mavenVersion##*/}"
+case "$distributionUrlName" in
+apache-maven-*-bin.*)
+  distributionUrls="$distributionUrls
+https://archive.apache.org/dist/maven/maven-3/$mavenVersion/binaries/$distributionUrlName
+https://maven-central.storage-download.googleapis.com/maven2/org/apache/maven/apache-maven/$mavenVersion/$distributionUrlName"
+  ;;
+esac
 
-if [ -z "${MVNW_USERNAME-}" ] && command -v wget >/dev/null; then
-  verbose "Found wget ... using wget"
-  download_distribution wget ${__MVNW_QUIET_WGET:+"$__MVNW_QUIET_WGET"} "$distributionUrl" -O "$TMP_DOWNLOAD_DIR/$distributionUrlName" || die "wget: Failed to fetch $distributionUrl"
-elif [ -z "${MVNW_USERNAME-}" ] && command -v curl >/dev/null; then
-  verbose "Found curl ... using curl"
-  download_distribution curl ${__MVNW_QUIET_CURL:+"$__MVNW_QUIET_CURL"} -f -L -o "$TMP_DOWNLOAD_DIR/$distributionUrlName" "$distributionUrl" || die "curl: Failed to fetch $distributionUrl"
-elif set_java_home; then
-  verbose "Falling back to use Java to download"
-  javaSource="$TMP_DOWNLOAD_DIR/Downloader.java"
-  targetZip="$TMP_DOWNLOAD_DIR/$distributionUrlName"
+if [ -n "${distributionSha256Sum-}" ] && [ "$MVN_CMD" = mvnd.sh ]; then
+  echo "Checksum validation is not supported for maven-mvnd." >&2
+  echo "Please disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties." >&2
+  exit 1
+fi
+
+# The download of the distribution from one address.
+fetch_distribution() {
+  fetch_url="$1"
+  if [ -z "${MVNW_USERNAME-}" ] && command -v wget >/dev/null; then
+    verbose "Found wget ... using wget"
+    wget $__MVNW_WGET_QUIET $__MVNW_WGET_LIMITS "$fetch_url" -O "$TMP_DOWNLOAD_DIR/$distributionUrlName"
+  elif [ -z "${MVNW_USERNAME-}" ] && command -v curl >/dev/null; then
+    verbose "Found curl ... using curl"
+    curl $__MVNW_CURL_QUIET $__MVNW_CURL_LIMITS -f -L -o "$TMP_DOWNLOAD_DIR/$distributionUrlName" "$fetch_url"
+  elif set_java_home; then
+    verbose "Falling back to use Java to download"
+    javaSource="$TMP_DOWNLOAD_DIR/Downloader.java"
+    targetZip="$TMP_DOWNLOAD_DIR/$distributionUrlName"
   cat >"$javaSource" <<-END
 	public class Downloader extends java.net.Authenticator
 	{
@@ -231,38 +245,60 @@ elif set_java_home; then
 	  }
 	}
 	END
-  # For Cygwin/MinGW, switch paths to Windows format before running javac and java
-  verbose " - Compiling Downloader.java ..."
-  "$(native_path "$JAVACCMD")" "$(native_path "$javaSource")" || die "Failed to compile Downloader.java"
-  verbose " - Running Downloader.java ..."
-  "$(native_path "$JAVACMD")" -cp "$(native_path "$TMP_DOWNLOAD_DIR")" Downloader "$distributionUrl" "$(native_path "$targetZip")"
-fi
+    # For Cygwin/MinGW, switch paths to Windows format before running javac and java
+    verbose " - Compiling Downloader.java ..."
+    "$(native_path "$JAVACCMD")" "$(native_path "$javaSource")" || return 1
+    verbose " - Running Downloader.java ..."
+    "$(native_path "$JAVACMD")" -cp "$(native_path "$TMP_DOWNLOAD_DIR")" Downloader "$fetch_url" "$(native_path "$targetZip")"
+  else
+    return 1
+  fi
+}
 
-# If specified, validate the SHA-256 sum of the Maven distribution zip file
-if [ -n "${distributionSha256Sum-}" ]; then
-  distributionSha256Result=false
-  if [ "$MVN_CMD" = mvnd.sh ]; then
-    echo "Checksum validation is not supported for maven-mvnd." >&2
-    echo "Please disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties." >&2
-    exit 1
-  elif command -v sha256sum >/dev/null; then
+# The checksum of the file that was downloaded: it tells whether the file is the distribution of
+# maven and not the answer of a mirror that is having a bad day.
+check_distribution() {
+  if [ -z "${distributionSha256Sum-}" ]; then
+    return 0
+  fi
+  if command -v sha256sum >/dev/null; then
     if echo "$distributionSha256Sum  $TMP_DOWNLOAD_DIR/$distributionUrlName" | sha256sum -c - >/dev/null 2>&1; then
-      distributionSha256Result=true
+      return 0
     fi
   elif command -v shasum >/dev/null; then
-    if echo "$distributionSha256Sum  $TMP_DOWNLOAD_DIR/$distributionUrlName" | shasum -a 256 -c >/dev/null 2>&1; then
-      distributionSha256Result=true
+    if echo "$distributionSha256Sum  $TMP_DOWNLOAD_DIR/$distributionUrlName" | shasum -a 256 -c - >/dev/null 2>&1; then
+      return 0
     fi
   else
     echo "Checksum validation was requested but neither 'sha256sum' or 'shasum' are available." >&2
     echo "Please install either command, or disable validation by removing 'distributionSha256Sum' from your maven-wrapper.properties." >&2
-    exit 1
+    return 1
   fi
-  if [ $distributionSha256Result = false ]; then
-    echo "Error: Failed to validate Maven distribution SHA-256, your Maven distribution might be compromised." >&2
-    echo "If you updated your Maven version, you need to update the specified distributionSha256Sum property." >&2
-    exit 1
-  fi
+  echo "the file that was downloaded is not the distribution of maven: the checksum is not the one of it" >&2
+  return 1
+}
+
+# The download of the distribution: every address is tried twice. The reason of a failure is
+# printed: a download that fails without a reason is a build that dies for nothing.
+download_distribution() {
+  for url in $distributionUrls; do
+    attempt=1
+    while [ "$attempt" -le 2 ]; do
+      verbose "downloading the distribution of maven from $url"
+      if fetch_distribution "$url" && check_distribution; then
+        return 0
+      fi
+      attempt=$(( attempt + 1 ))
+      [ "$attempt" -le 2 ] || break
+      verbose "the download of the distribution failed, trying again ($attempt of 2)"
+      sleep 5
+    done
+  done
+  return 1
+}
+
+if ! download_distribution; then
+  die "the distribution of maven could not be downloaded (the addresses that were tried: $(printf '%s' "$distributionUrls" | tr '\n' ' '))"
 fi
 
 # unzip and move
