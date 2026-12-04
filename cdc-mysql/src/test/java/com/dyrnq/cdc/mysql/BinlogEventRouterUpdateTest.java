@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mysql;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.Serializable;
@@ -27,6 +28,11 @@ import com.github.shyiko.mysql.binlog.event.XidEventData;
  * with an upsert: the sink would write the new row next to the old one, and the row of the old
  * identity would stay in the destination for ever. The capture therefore publishes the image
  * before the change as well, so that the sink can remove the row the update replaces.
+ *
+ * <p>The image <b>after</b> the change, on the other hand, has to carry every column: the source
+ * that does not send the whole row ({@code binlog_row_image=MINIMAL}) does not send the columns
+ * that did not change, and their value is not known - the landing would write them as NULL and
+ * overwrite the values of the destination. Such an update is not published at all.
  */
 class BinlogEventRouterUpdateTest {
 
@@ -137,6 +143,20 @@ class BinlogEventRouterUpdateTest {
      * @return the record
      */
     private static CdcRecord update(TableSchema schema, Serializable[] before, Serializable[] after) {
+        List<CdcRecord> records = route(schema, before, after);
+        assertEquals(1, records.size(), "the update must be published");
+        return records.get(0);
+    }
+
+    /**
+     * Routes an update and returns the records it published.
+     *
+     * @param schema the schema of the table
+     * @param before the image before the change
+     * @param after  the image after the change
+     * @return the records
+     */
+    private static List<CdcRecord> route(TableSchema schema, Serializable[] before, Serializable[] after) {
         TableMapRegistry tableMaps = new TableMapRegistry();
         tableMaps.raw().put(TABLE_ID, tableMap());
         BinlogEventRouter router = new BinlogEventRouter(new MySqlSourceConfig(), tableMaps, new FixedCache(schema));
@@ -146,8 +166,7 @@ class BinlogEventRouterUpdateTest {
         // the transaction is committed by the XID event: the records of a transaction are
         // published as a whole
         records.addAll(router.route(xid()));
-        assertEquals(1, records.size(), "the update must be published");
-        return records.get(0);
+        return records;
     }
 
     @Test
@@ -193,12 +212,12 @@ class BinlogEventRouterUpdateTest {
     @Test
     @DisplayName("a partial image still carries the primary key of the row before the change")
     void aPartialImageCarriesThePrimaryKey() {
-        // the source sends a partial image (binlog_row_image=MINIMAL): the columns that did not
-        // change are not there, but the primary key always is
+        // the image before the change is partial (the source sends a partial image): the columns
+        // that did not change are not there, but the primary key always is
         CdcRecord record = update(
                 schema(List.of("id")),
                 new Serializable[] {1L, AbsentValue.INSTANCE, AbsentValue.INSTANCE},
-                new Serializable[] {1L, "A002", AbsentValue.INSTANCE});
+                new Serializable[] {1L, "A002", new BigDecimal("10.0000")});
 
         assertEquals("1", record.getBeforeKey(), "the primary key of the old row is known");
         assertEquals(1, record.getBefore().size(), "only the columns of the image are published");
@@ -213,11 +232,53 @@ class BinlogEventRouterUpdateTest {
         // carry the columns that did not change, so the identity of the old row is unknown
         CdcRecord record =
                 update(schema(List.of()), new Serializable[] {1L, "A001", AbsentValue.INSTANCE}, new Serializable[] {
-                    1L, "A002", AbsentValue.INSTANCE
+                    1L, "A002", new BigDecimal("10.0000")
                 });
 
         assertNull(record.getBeforeKey(), "the identity of the old row cannot be computed");
         assertEquals(2, record.getBefore().size(), "only the columns of the image are published");
         assertEquals("A001", record.getBefore().get("order_no"));
+    }
+
+    @Test
+    @DisplayName("an update whose image does not carry every column is not published")
+    void anUpdateWithoutTheWholeImageIsNotPublished() {
+        // the source does not send the whole row (binlog_row_image=MINIMAL): the columns that did
+        // not change are not in the image, and their value is not known. The row must not be
+        // published: the landing would overwrite the columns that are not in the image with NULL.
+        UndecodableRowException failure = assertThrows(
+                UndecodableRowException.class,
+                () -> route(
+                        schema(List.of("id")),
+                        new Serializable[] {1L, "A001", new BigDecimal("10.0000")},
+                        new Serializable[] {1L, "A002", AbsentValue.INSTANCE}));
+
+        assertTrue(
+                failure.reason().contains("amount"),
+                "the reason has to name the column that is not in the image: " + failure.reason());
+        assertTrue(
+                failure.reason().contains("binlog_row_image"),
+                "the reason has to tell the operator what to change: " + failure.reason());
+    }
+
+    @Test
+    @DisplayName("the transaction of an update without the whole image is not published")
+    void theTransactionOfAnUpdateWithoutTheWholeImageIsNotPublished() {
+        // the rows of the transaction are dropped as a whole: the position does not move past them
+        // and the transaction is read again when the source sends the whole row
+        TableMapRegistry tableMaps = new TableMapRegistry();
+        tableMaps.raw().put(TABLE_ID, tableMap());
+        BinlogEventRouter router =
+                new BinlogEventRouter(new MySqlSourceConfig(), tableMaps, new FixedCache(schema(List.of("id"))));
+
+        assertThrows(
+                UndecodableRowException.class,
+                () -> router.route(updateRows(
+                        new Serializable[] {1L, "A001", new BigDecimal("10.0000")},
+                        new Serializable[] {1L, "A002", AbsentValue.INSTANCE})));
+
+        List<CdcRecord> records = new ArrayList<>();
+        records.addAll(router.route(xid()));
+        assertTrue(records.isEmpty(), "the transaction must not be published: " + records.size() + " records");
     }
 }

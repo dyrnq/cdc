@@ -136,6 +136,10 @@ CREATE TABLE demo.t_order(
   status VARCHAR(16) NOT NULL DEFAULT 'new',
   PRIMARY KEY(id), UNIQUE KEY uk_order_no(order_no)) ENGINE=InnoDB;
 
+-- the source has to send the whole row (the default of MySQL is MINIMAL, and then the columns
+-- that did not change are not in the image of a row: the landing would write them as NULL)
+SET GLOBAL binlog_row_image='FULL';
+
 -- capture account: it must be able to read the binlog and read the table schema
 CREATE USER IF NOT EXISTS 'cdc'@'%' IDENTIFIED BY 'cdc123';
 GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc'@'%';
@@ -157,6 +161,13 @@ FLUSH PRIVILEGES;
 > the source still knows come from the JDBC, so the SELECT privilege is needed either way; a
 > column that the source dropped after the position has no type in the JDBC any more, and the
 > binlog carries its own.
+
+> **The source has to send the whole row**: with `binlog_row_image=FULL` every column of a row is
+> in the image of the row. With `MINIMAL` (the default of MySQL) the columns that did not change
+> are not there, and their value is **not known** — it is not NULL: the landing would write them
+> as NULL and destroy the values of the destination. The capture does not publish such a row and
+> does not start with such a source (see
+> [The row image of the source](#the-row-image-of-the-source)).
 
 ### 2. Start capture
 
@@ -377,6 +388,11 @@ image before the change the landing removes the row of the old identity and writ
 **A column that is not in `before` is not a column whose value is NULL**: it is a column whose
 value is not known (the source sent a partial image, `binlog_row_image=MINIMAL`). The same holds
 for `before_key`: it is absent when the identity of the row before the change cannot be computed.
+
+The image **after** the change, on the other hand, always carries every column of the row: a row
+that does not carry the whole image of the row is **not published at all** (the landing would write
+the columns that are not in the image as NULL and overwrite the values of the destination — see
+[The row image of the source](#the-row-image-of-the-source)).
 
 The other changes (an INSERT, a DELETE, a DDL) carry no `before` and no `before_key`.
 
@@ -2269,6 +2285,32 @@ they are not published either, until the source sends the metadata.
 >                 (binlog_row_metadata=FULL is needed to rebuild the schema of a position)
 > ```
 
+#### The row image of the source
+
+The source has to send the **whole row**: with `binlog_row_image=MINIMAL` (the default of MySQL) the
+row of an UPDATE only carries the columns that changed, and the value of a column that is not in
+the image of a row is **not known** — it is not NULL.
+
+The landing writes the row as it is (an upsert of the whole row), so the columns that are not in
+the image would be written as NULL: the values of the destination would be destroyed, and nothing
+in the pipeline would say so. The capture therefore **does not publish such a row**: it blocks on
+it (the offset does not move past it, the transaction is read again) and it says so in its log:
+
+```
+SEVERE: the rows of demo.t_order cannot be decoded, the capture is blocked and the connection is cut:
+        the source does not send the whole row (binlog_row_image is not FULL): the column(s) amount, qty
+        are not in the image of the row, their value is not known (the source has to run with binlog_row_image=FULL)
+```
+
+The capture also **does not start** with a source that does not send the whole row: the mode is
+read from the source when the capture starts, and the process goes away with a clear message
+instead of publishing rows that destroy the values of the destination.
+
+> The setting is a global variable of MySQL and it applies to the sessions that are connected as
+> well: `SET GLOBAL binlog_row_image='FULL'` is enough, and it needs no restart. It does not
+> survive one, though: use `SET PERSIST binlog_row_image='FULL'` (or the `my.cnf` of the server)
+> when the source is restarted — otherwise the capture does not start any more.
+
 ### The logs
 
 Both applications log with `java.util.logging` (the default level is `INFO`). The lines an
@@ -2285,7 +2327,7 @@ operator needs:
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
-| `the rows of … cannot be decoded, the capture is blocked and the connection is cut: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or the schema of the table cannot be read). The row is **not lost** — the offset does not move past it, the transaction is read again — and the counters `schema.mismatch` / `schema.blocked` of `/status` count it |
+| `the rows of … cannot be decoded, the capture is blocked and the connection is cut: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, the source does not send the whole row, or the schema of the table cannot be read). The row is **not lost** — the offset does not move past it, the transaction is read again — and the counters `schema.mismatch` / `schema.blocked` of `/status` count it |
 | `an event of the binlog cannot be read, the capture is blocked and the connection is cut: …`   | an event that the connector could not deserialize: the capture cuts the connection and reads the transaction again from its beginning, so **no row is lost**. The most common cause is a start position in the middle of a transaction: the TABLE_MAP of the table is missing then |
 | `the schema of the position is rebuilt: … columnCount=…` | the capture resumed at a position that lies before a DDL and rebuilt the schema of that position out of the binlog: the rows of that window are published instead of being dropped |
 | `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
@@ -2324,13 +2366,20 @@ log of the `log` landing, which the end-to-end test parses.
    of the **first** start: the set of the offset storage is merged into it on every start, so a
    restart continues where the capture stopped (see
    [Offset resumption](#offset-resumption)).
-3. With **`binlog_row_image=MINIMAL`**, the row of an UPDATE only contains "the changed columns +
-   the primary key columns", not the whole row (the Debezium connector behaves the same way).
-   `FULL` is recommended for the target database. The image **before** the change is partial as
-   well, so the identity of the row before it cannot always be computed: for a table **without a
-   primary key** the key is the whole row, and a partial image does not carry the columns that did
-   not change — such an update is appended (the landing logs a warning), the old row stays. A
-   table **with** a primary key is not affected: the primary key is always in the image.
+3. The source has to send the **whole row**: with **`binlog_row_image=MINIMAL`** (the default of
+   MySQL) the row of an UPDATE only contains "the changed columns + the primary key columns", not
+   the whole row (the Debezium connector behaves the same way), and the value of a column that is
+   not in the image of a row is **not known** — it is not NULL. The landing writes the row as it
+   is (an upsert of the whole row), so the columns that are not in the image would be written as
+   NULL and the values of the destination would be destroyed. The capture therefore does not
+   publish such a row (it blocks on it, the offset does not move past it) and it does not start
+   with such a source: `FULL` is **required** for the source (see
+   [The row image of the source](#the-row-image-of-the-source)). The image **before** the change
+   is partial as well, so the identity of the row before it cannot always be computed: for a table
+   **without a primary key** the key is the whole row, and a partial image does not carry the
+   columns that did not change — such an update is appended (the landing logs a warning), the old
+   row stays. A table **with** a primary key is not affected: the primary key is always in the
+   image.
    With **`binlog_row_metadata=MINIMAL`** (the default) the binlog carries no column names at all:
    the capture cannot rebuild the schema of a position that lies before a DDL, so it blocks on the
    rows of that window until the source sends the names (see

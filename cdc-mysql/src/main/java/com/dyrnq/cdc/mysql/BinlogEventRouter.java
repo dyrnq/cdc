@@ -44,11 +44,23 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *         source that does not answer is not a mismatch: the rows cannot be decoded at all, so
  *         they are not consumed either (the capture cuts the connection and reads them again, see
  *         {@link SchemaUnavailableException}).</li>
+ *     <li><b>row image guard</b>: when the source does not send the whole row
+ *         ({@code binlog_row_image=MINIMAL}), the columns that did not change are not in the image
+ *         of the row, and their value is not known. Such a row is <b>not published</b>: the sink
+ *         would write the columns that are not in the image as NULL and overwrite the values of
+ *         the destination. The row is not consumed either (the capture cuts the connection and
+ *         reads the transaction again, see {@link UndecodableRowException}).</li>
  * </ul>
  */
 public class BinlogEventRouter {
 
     private static final Logger LOG = Logger.getLogger(BinlogEventRouter.class.getName());
+
+    /**
+     * The number of the columns that are named in the log when a row does not carry the whole
+     * image of the row.
+     */
+    private static final int MAX_DESCRIBED_COLUMNS = 8;
 
     private final MySqlSourceConfig config;
 
@@ -406,6 +418,20 @@ public class BinlogEventRouter {
         // cuts the connection and reads the transaction again.
         TableSchema schema = resolveSchema(db, table, tableMap);
 
+        // The source does not send the whole row: the columns that did not change are not in the
+        // image of the row, and their value is not NULL - it is simply not known. Publishing the
+        // row would overwrite the columns that are not in the image with NULL in the destination,
+        // so the row must not be consumed: the capture is blocked on it (the same path as a row
+        // that cannot be decoded) and reads it again when the source sends the whole row.
+        List<String> absent = rowDecoder.absentColumns(schema, row);
+        if (!absent.isEmpty()) {
+            throw new UndecodableRowException(
+                    db + "." + table,
+                    "the source does not send the whole row (binlog_row_image is not FULL): the column(s) "
+                            + describeColumns(absent) + " are not in the image of the row, their value is not known"
+                            + " (the source has to run with binlog_row_image=FULL)");
+        }
+
         Map<String, Object> values = rowDecoder.decode(schema, tableMap, row);
         CdcRecord record = new CdcRecord(db, table, op);
         record.setRow(values);
@@ -635,6 +661,30 @@ public class BinlogEventRouter {
 
     private static String nullSafe(String s) {
         return s == null ? "" : s;
+    }
+
+    /**
+     * The names of the columns, in a form that fits in a line of the log.
+     *
+     * <p>A table can have a hundred columns, and the log has to say which ones are missing
+     * without being unreadable: the first ones are named, the rest is counted.
+     *
+     * @param columns the names of the columns
+     * @return the names, separated with a comma
+     */
+    private static String describeColumns(List<String> columns) {
+        int shown = Math.min(columns.size(), MAX_DESCRIBED_COLUMNS);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(columns.get(i));
+        }
+        if (columns.size() > shown) {
+            sb.append(" and ").append(columns.size() - shown).append(" more");
+        }
+        return sb.toString();
     }
 
     /**

@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.mysql;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,30 @@ public class RowDecoder {
             values.put(column.getName(), ValueConverter.convert(column, raw, meta));
         }
         return values;
+    }
+
+    /**
+     * The columns that are <b>not</b> in the image of the row.
+     *
+     * <p>A column that is not in the image of a row is not a column whose value is NULL: its value
+     * is simply not known. The source does not send it when it does not send the whole row
+     * ({@code binlog_row_image=MINIMAL}), and the value of such a column cannot be published: the
+     * sink would write it as NULL and overwrite the value of the destination.
+     *
+     * @param schema the table schema
+     * @param row    the row array aligned by column index
+     * @return the names of the columns that are not in the image, in the order of the table
+     */
+    public List<String> absentColumns(TableSchema schema, Serializable[] row) {
+        List<String> absent = new ArrayList<>();
+        List<ColumnMeta> columns = schema.getColumns();
+        int length = row == null ? 0 : row.length;
+        for (int i = 0; i < columns.size(); i++) {
+            if (i >= length || row[i] == AbsentValue.INSTANCE) {
+                absent.add(columns.get(i).getName());
+            }
+        }
+        return absent;
     }
 
     /**

@@ -548,6 +548,14 @@ restart_source() {
       else
         info "the row metadata of the source is $(row_metadata_mode unknown) again"
       fi
+      # The whole row is a setting of the server as well: a source that comes back goes back to
+      # the default (MINIMAL) otherwise, and the capture would not start any more.
+      if ! enable_row_image; then
+        fail "the source does not send the whole row after the restart" \
+             "the server did not accept binlog_row_image=FULL"
+      else
+        info "the row image of the source is $(row_image_mode unknown) again"
+      fi
       return 0
     fi
     sleep 2
@@ -607,6 +615,13 @@ if ! enable_row_metadata; then
        "the server did not accept binlog_row_metadata=FULL"
 fi
 info "the row metadata of the source is $(row_metadata_mode unknown)"
+# The source has to send the whole row: the columns that did not change are not in the image of a
+# row otherwise, and the landing would overwrite them with NULL.
+if ! enable_row_image; then
+  fail "the source does not send the whole row" \
+       "the server did not accept binlog_row_image=FULL"
+fi
+info "the row image of the source is $(row_image_mode unknown)"
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS demo;
 -- The table is dropped first: a run that was interrupted in the middle of the schema changes
@@ -801,6 +816,9 @@ mysql_root -N -B -e "
   # the mode of the row metadata of the source: the capture needs the column names of a position
   # to rebuild the schema of a position that lies before a DDL
   echo "row_metadata=$(row_metadata_mode)"
+  # the mode of the row image of the source: the capture needs the whole row, the columns that did
+  # not change are not in the image of a row otherwise
+  echo "row_image=$(row_image_mode)"
   if [ -s "$WORK/latencies.txt" ]; then
     python3 - "$WORK/latencies.txt" <<'PY'
 import sys

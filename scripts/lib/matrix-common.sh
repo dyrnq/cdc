@@ -193,6 +193,9 @@ prepare_source() {
   # was not reading). Without them the capture blocks on the rows of that window: they are not
   # lost, but they are not published either.
   enable_row_metadata || echo "the source did not accept binlog_row_metadata=FULL" >&2
+  # The source has to send the whole row as well: the columns that did not change are not in the
+  # image of a row otherwise, and the landing would overwrite them with NULL.
+  enable_row_image || echo "the source did not accept binlog_row_image=FULL" >&2
   mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;
 DROP TABLE IF EXISTS $DB.$TABLE;

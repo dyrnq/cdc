@@ -204,6 +204,8 @@ public class CaptureService implements LifecycleBean {
         this.env = Env.parse(config.mq.env);
         this.sourceId = sourceConfig.getHost() + ":" + sourceConfig.getPort();
         this.lockName = resolveLockName();
+        // The source has to send the whole row: the capture does not start otherwise
+        checkRowImage(sourceConfig);
         this.running.set(true);
 
         this.schemaCache = new TableSchemaCache(
@@ -952,6 +954,72 @@ public class CaptureService implements LifecycleBean {
      */
     static String sourceJdbcUrl(MySqlSourceConfig sourceConfig) {
         return JdbcUrls.withTimeouts(sourceConfig.jdbcUrl());
+    }
+
+    /**
+     * Checks that the source sends the whole row.
+     *
+     * <p>The source that does not send the whole row ({@code binlog_row_image=MINIMAL}) does not
+     * send the columns that did not change: the value of a column that is not in the image of a
+     * row is not known, and the landing writes the row as it is - the columns that are not in the
+     * image would be overwritten with NULL. The capture does not start in that case: it would
+     * publish rows that destroy the values of the destination.
+     *
+     * <p>The mode that cannot be read (a source that does not answer, a server that does not know
+     * the variable) does not stop the capture: the rows are protected anyway, the capture blocks
+     * on a row that does not carry the whole image of the row.
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void checkRowImage(MySqlSourceConfig sourceConfig) {
+        String problem = rowImageProblem(readRowImageMode(sourceConfig));
+        if (problem == null) {
+            return;
+        }
+        throw new IllegalStateException(problem + ": the columns that did not change are not in the image of the"
+                + " rows, and the landing would overwrite them with NULL. The source has to run with"
+                + " binlog_row_image=FULL (SET GLOBAL binlog_row_image='FULL' is enough, and it needs no restart)");
+    }
+
+    /**
+     * The reason why the source does not send the whole row, {@code null} when it does.
+     *
+     * @param mode the mode of the row image of the source (FULL, MINIMAL or NOBLOB), {@code null}
+     *              when it is not known
+     * @return the reason, {@code null} when the source sends the whole row (and when the mode is
+     *     not known: the check cannot be done then)
+     */
+    static String rowImageProblem(String mode) {
+        if (mode == null || mode.isBlank()) {
+            // the mode is not known: the check cannot be done
+            return null;
+        }
+        String value = mode.trim();
+        if ("FULL".equalsIgnoreCase(value)) {
+            return null;
+        }
+        return "the source does not send the whole row (binlog_row_image=" + value + ")";
+    }
+
+    /**
+     * The mode of the row image of the source.
+     *
+     * @param sourceConfig the source configuration
+     * @return the mode (FULL, MINIMAL or NOBLOB), {@code null} when it cannot be read
+     */
+    private String readRowImageMode(MySqlSourceConfig sourceConfig) {
+        try (Connection conn = DriverManager.getConnection(
+                        sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
+                Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery("SELECT @@global.binlog_row_image")) {
+            return rs.next() ? rs.getString(1) : null;
+        } catch (SQLException e) {
+            // The source does not answer, or it does not know the variable (a server before 5.6):
+            // the check cannot be done. The rows are protected anyway: the capture blocks on a row
+            // that does not carry the whole image of the row.
+            LOG.log(Level.WARNING, "The row image of the source cannot be read: " + e.getMessage());
+            return null;
+        }
     }
 
     /**

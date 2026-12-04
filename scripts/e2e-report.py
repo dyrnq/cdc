@@ -336,6 +336,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
     schema_changes = number(stats.get("schema_changes"))
     ddl_seen = len(ddl_statements)
     row_metadata = stats.get("row_metadata", "")
+    row_image = stats.get("row_image", "")
 
     if missing:
         problems.append("%d row(s) of the source are missing in the sink" % len(missing))
@@ -351,6 +352,10 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         problems.append(
             "the source does not send the column names of the position (binlog_row_metadata=%s):"
             " the capture cannot rebuild the schema of a position that lies before a DDL" % row_metadata)
+    if row_image and row_image != "FULL":
+        problems.append(
+            "the source does not send the whole row (binlog_row_image=%s):"
+            " the landing would overwrite the columns that did not change with NULL" % row_image)
     if sink_failures:
         problems.append("the sink reported %d processing failure(s)" % sink_failures)
     if failovers < 1 and failover_required(args):
@@ -432,6 +437,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 ["the schema mismatches", schema_mismatch],
                 ["the rows the capture was blocked on", schema_blocked],
                 ["the row metadata of the source", row_metadata or "?"],
+                ["the row image of the source", row_image or "?"],
                 ["the publish failures", number(capture.get("publishFailures"))],
             ],
         )

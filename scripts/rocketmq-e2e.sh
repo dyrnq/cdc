@@ -329,6 +329,12 @@ if ! enable_row_metadata; then
   fail "the source does not send the row metadata" \
        "the server did not accept binlog_row_metadata=FULL"
 fi
+# The source has to send the whole row: the columns that did not change are not in the image of a
+# row otherwise, and the landing would overwrite them with NULL.
+if ! enable_row_image; then
+  fail "the source does not send the whole row" \
+       "the server did not accept binlog_row_image=FULL"
+fi
 mysql_root <<SQL
 CREATE DATABASE IF NOT EXISTS $DB;
 CREATE TABLE IF NOT EXISTS $DB.$TABLE (

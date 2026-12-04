@@ -79,6 +79,33 @@ class RowDecoderTest {
     }
 
     @Test
+    @DisplayName("the columns that are not in the image of the row are named")
+    void namesTheColumnsThatAreNotInTheImage() {
+        Serializable[] row = {1001L, AbsentValue.INSTANCE, new BigDecimal("1.0000"), AbsentValue.INSTANCE};
+
+        assertEquals(
+                Arrays.asList("order_no", "qty"),
+                new RowDecoder().absentColumns(schema(), row),
+                "the columns that are not in the image are the ones whose value is not known");
+    }
+
+    @Test
+    @DisplayName("a row that carries the whole image has no column that is missing")
+    void aWholeRowHasNoMissingColumn() {
+        Serializable[] row = {1001L, "A001", new BigDecimal("1.0000"), 3};
+
+        assertTrue(new RowDecoder().absentColumns(schema(), row).isEmpty());
+    }
+
+    @Test
+    @DisplayName("a row that is shorter than the table does not carry the columns that are missing")
+    void aShortRowDoesNotCarryTheColumns() {
+        Serializable[] row = {1001L, "A001"};
+
+        assertEquals(Arrays.asList("amount", "qty"), new RowDecoder().absentColumns(schema(), row));
+    }
+
+    @Test
     @DisplayName("the NULL columns are rendered as null, the key is kept")
     void nullColumnsBecomeNull() {
         Serializable[] row = {1001L, null, new BigDecimal("1.0000"), null};

@@ -11,6 +11,11 @@ server:
 cdc:
   capture:
     mysql:
+      # The source has to send the whole row (binlog_row_image=FULL): the columns that did not
+      # change are not in the image of a row otherwise, and their value is not known - the
+      # landing would write them as NULL. The capture does not start with such a source.
+      # The source should send the column names of its positions (binlog_row_metadata=FULL) too:
+      # the capture rebuilds the schema of a position that lies before a DDL out of them.
       host: 127.0.0.1
       port: 3306
       username: cdc
