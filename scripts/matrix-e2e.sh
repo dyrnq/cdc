@@ -283,6 +283,38 @@ handled_count() {
   echo "$count"
 }
 
+# Whether the sink of the cell is still running: sink_alive
+#
+# The sink binds its port before it creates its landing: a sink that dies in between (the
+# destination is not reachable) leaves the port open for a moment. The liveness of the process
+# is what tells the two apart.
+sink_alive() {
+  [ -n "$SINK_PID" ] || return 1
+  kill -0 "$SINK_PID" 2>/dev/null
+}
+
+# Whether the landing of the sink is up: landing_ready <port>
+#
+# The sink waits for its landing and consumes nothing while the destination cannot be reached,
+# so a sink whose landing is not up never drains anything.
+landing_ready() {
+  [ "$(json_get "localhost:$1/status" landingReady)" = "True" ]
+}
+
+# Waits until the landing of the sink is up: wait_for_landing_ready <port> <timeout>
+#
+# The sink that comes up without a landing is a sink that consumes nothing: the cell says that
+# the sink did not come up instead of waiting for a drain that cannot happen.
+wait_for_landing_ready() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    landing_ready "$1" && return 0
+    sink_alive || return 1
+    sleep 1
+  done
+  return 1
+}
+
 # Waits until the capture is connected to MySQL: wait_for_connected <port> <timeout> [log]
 #
 # A capture that cannot bind its port is gone: waiting for it to connect would wait for nothing.
@@ -365,9 +397,18 @@ wait_for_published_stable() {
 
 # Waits until the sink consumed everything and its counter does not move anymore:
 # wait_for_drain <port> <expected> <timeout>
+#
+# A sink that dies does not consume anything: waiting for it would wait for nothing, and the
+# error of the drain ("the sink handled 0 messages") would hide the reason of the death. The
+# death is told apart (SINK_DEAD), so that the cell says what really happened.
 wait_for_drain() {
   local deadline=$(( $(date +%s) + $3 )) last=-1 stable=0 count
+  SINK_DEAD=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
+    if ! sink_alive; then
+      SINK_DEAD=1
+      return 1
+    fi
     count=$(handled_count "$1")
     if [ "$count" = "$last" ] && [ "$count" -ge "$2" ]; then
       stable=$(( stable + 1 ))
@@ -718,6 +759,9 @@ run_cell() {
   CAPTURE_PID_A=""
   CAPTURE_PID_B=""
   SINK_PID=""
+  # The sink died while it was consuming: the drain stops at once and the cell says that the
+  # sink died instead of saying that it handled nothing.
+  SINK_DEAD=0
   TAKEOVER_LATENCY=0
 
   # The address of the source that the capture talks to. It is the source of the machine, unless
@@ -1203,6 +1247,10 @@ run_cell() {
   # A sink that cannot bind its port does not come up: the application stops when its server
   # does not come up. The port is asked of the kernel again and the sink is started again, and
   # the log of the attempt that failed is kept.
+  #
+  # The port alone does not mean that the sink works: the sink binds its port before it creates
+  # its landing, so a sink that dies in between (the destination is not reachable) leaves the
+  # port open for a moment. The process has to be alive and the landing has to be up.
   start_sink() {
     local attempt
     for attempt in 1 2 3; do
@@ -1223,15 +1271,30 @@ run_cell() {
       disown 2>/dev/null || true
 
       local deadline=$(( $(date +%s) + 60 ))
+      local ready=0
       while [ "$(date +%s)" -lt "$deadline" ]; do
-        port_open 127.0.0.1 "$SINK_PORT" && return 0
+        if port_open 127.0.0.1 "$SINK_PORT"; then
+          # The sink binds its port before it creates its landing: a sink that dies in
+          # between leaves the port open for a moment. The liveness of the process is
+          # what tells the two apart.
+          if ! sink_alive; then
+            info "the sink died right after it bound the port $SINK_PORT"
+            break
+          fi
+          # The landing has to be up before the sink lands anything: a sink whose
+          # destination cannot be reached waits for it and consumes nothing.
+          if wait_for_landing_ready "$SINK_PORT" 60; then
+            ready=1
+          else
+            info "the landing of the sink did not come up: $(json_get "localhost:$SINK_PORT/status" landingError)"
+          fi
+          break
+        fi
         # The sink that did not bind its port is gone: there is no point in waiting for it.
         grep -q "Failed to bind" "$CELL_DIR/sink.log" 2>/dev/null && break
         sleep 1
       done
-      # The sink is up but its control plane does not answer: it is left alone, the drain that
-      # follows says what is wrong.
-      port_open 127.0.0.1 "$SINK_PORT" && return 0
+      [ "$ready" = "1" ] && return 0
 
       kill -9 "$SINK_PID" 2>/dev/null || true
       SINK_PID=""
@@ -1247,7 +1310,7 @@ run_cell() {
   }
 
   if ! start_sink; then
-    fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT"
+    fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT: $(tail -5 "$CELL_DIR/sink.log" 2>/dev/null | tr '\n' ' ')"
     tail -20 "$CELL_DIR/sink.log" >&2 || true
     cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the sink did not come up" "$fault"
     return 1
@@ -1256,8 +1319,15 @@ run_cell() {
   if wait_for_drain "$SINK_PORT" "$expected" 240; then
     pass "the sink consumed everything ($(handled_count "$SINK_PORT") messages)"
   else
-    fail "the sink did not consume everything" \
-         "the sink handled $(handled_count "$SINK_PORT") messages of the $expected of the workload"
+    if [ "$SINK_DEAD" = "1" ]; then
+      # The sink died: the reason is in its log, and it is the reason of the failure of the
+      # cell (not the number of the messages it handled).
+      fail "the sink died" \
+           "the sink died while it was consuming: $(tail -5 "$CELL_DIR/sink.log" 2>/dev/null | tr '\n' ' ')"
+    else
+      fail "the sink did not consume everything" \
+           "the sink handled $(handled_count "$SINK_PORT") messages of the $expected of the workload"
+    fi
     # The state of the machine is kept: the port of the sink and the processes that hold it.
     ss -ltnp > "$CELL_DIR/listeners.txt" 2>&1 || true
   fi

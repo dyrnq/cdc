@@ -130,6 +130,9 @@ PG_SINK_PORT=${PG_SINK_PORT:-8096}
 # The second sink of the MySQL landing: it is a member of the same consumer group, so the two of
 # them share the work (the horizontal concurrency of the sink).
 SINK2_PORT=${SINK2_PORT:-8097}
+# The log of the sink that died while the test was waiting for it: it holds the reason of the
+# death, which is the reason of the failure of the test.
+SINK_DEAD_LOG="$WORK/sink-mysql.log"
 
 # The database of the source
 DB=${DB:-demo}
@@ -366,6 +369,16 @@ handled_count() {
   echo "$count"
 }
 
+# Whether a process is still running: sink_alive <pid>
+#
+# The sink binds its port before it creates its landing: a sink that dies in between (the
+# destination is not reachable) leaves the port open for a moment. The liveness of the process
+# is what tells the two apart.
+sink_alive() {
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null
+}
+
 # The counter of a sink, empty when the sink is not reachable any more: sink_counter <port> <name>
 sink_counter() {
   json_get "localhost:$1/status" "counters.$2"
@@ -588,6 +601,10 @@ if isinstance(data, dict):
 }
 
 # Waits until the two sinks handled at least <want> messages: wait_for_handled <want> <timeout>
+#
+# A sink that dies does not handle anything: waiting for it would wait for nothing, and the
+# error of the wait would hide the reason of the death. The code 2 says that a sink died, and
+# SINK_DEAD_LOG holds the log of the one that died.
 wait_for_handled() {
   local want="$1" timeout="$2"
   local deadline=$(( $(date +%s) + timeout ))
@@ -595,6 +612,14 @@ wait_for_handled() {
     if [ "$(group_handled)" -ge "$want" ] \
        && [ "$(handled_count "$PG_SINK_PORT")" -ge "$want" ]; then
       return 0
+    fi
+    if ! sink_alive "$SINK_PID"; then
+      SINK_DEAD_LOG="$WORK/sink-mysql.log"
+      return 2
+    fi
+    if ! sink_alive "$PG_SINK_PID"; then
+      SINK_DEAD_LOG="$WORK/sink-postgresql.log"
+      return 2
     fi
     sleep 1
   done
@@ -984,8 +1009,16 @@ if wait_for_handled "$EXPECTED" 180; then
   pass "the two sinks handled the $EXPECTED messages" \
        "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $EXPECTED"
 else
-  fail "the sink of MySQL handled $(handled_count "$SINK_PORT") and the sink of PostgreSQL handled $(handled_count "$PG_SINK_PORT") of the $EXPECTED messages" \
-       "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $EXPECTED"
+  rc=$?
+  if [ "$rc" = "2" ]; then
+    # the sink died: the reason is in its log, and it is the reason of the failure of the
+    # test (not the number of the messages it handled)
+    fail "a sink died" \
+         "the sink died before it handled the messages: $(tail -5 "$SINK_DEAD_LOG" 2>/dev/null | tr '\n' ' ')"
+  else
+    fail "the sink of MySQL handled $(handled_count "$SINK_PORT") and the sink of PostgreSQL handled $(handled_count "$PG_SINK_PORT") of the $EXPECTED messages" \
+         "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $EXPECTED"
+  fi
   tail -30 "$WORK/sink-mysql.log" >&2
   tail -30 "$WORK/sink-postgresql.log" >&2
   exit 1
@@ -1037,8 +1070,14 @@ if wait_for_handled $(( EXPECTED + 2 )) 120; then
   pass "the sinks handled the messages around the message that cannot be decoded" \
        "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $(( EXPECTED + 2 ))"
 else
-  fail "the sinks did not handle the messages around the message that cannot be decoded" \
-       "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $(( EXPECTED + 2 )): the partition is blocked by the message that cannot be decoded"
+  rc=$?
+  if [ "$rc" = "2" ]; then
+    fail "a sink died" \
+         "the sink died before it handled the messages: $(tail -5 "$SINK_DEAD_LOG" 2>/dev/null | tr '\n' ' ')"
+  else
+    fail "the sinks did not handle the messages around the message that cannot be decoded" \
+         "MySQL: $(handled_count "$SINK_PORT"), PostgreSQL: $(handled_count "$PG_SINK_PORT") of $(( EXPECTED + 2 )): the partition is blocked by the message that cannot be decoded"
+  fi
 fi
 
 # the message that cannot be decoded is counted
@@ -1485,8 +1524,14 @@ if wait_for_handled "$PUBLISHED_TOTAL" 60; then
          "$PG_TOTAL messages instead of $PUBLISHED_TOTAL"
   fi
 else
-  fail "the group and the sink of PostgreSQL did not handle the $PUBLISHED_TOTAL messages of the capture" \
-       "the group handled $(group_handled), PostgreSQL: $(handled_count "$PG_SINK_PORT")"
+  rc=$?
+  if [ "$rc" = "2" ]; then
+    fail "a sink died" \
+         "the sink died before it handled the messages: $(tail -5 "$SINK_DEAD_LOG" 2>/dev/null | tr '\n' ' ')"
+  else
+    fail "the group and the sink of PostgreSQL did not handle the $PUBLISHED_TOTAL messages of the capture" \
+         "the group handled $(group_handled), PostgreSQL: $(handled_count "$PG_SINK_PORT")"
+  fi
 fi
 
 # the update landed as an upsert: the row is overwritten, it is not duplicated
