@@ -95,4 +95,24 @@ class EsSinkOptionsTest {
     void anEmptyPattern() {
         assertThrows(IllegalArgumentException.class, () -> EsSinkOptions.from(options("index-pattern", " ")));
     }
+
+    @Test
+    @DisplayName("a decimal is a number of Elasticsearch by default")
+    void theDecimals() {
+        EsSinkOptions options = EsSinkOptions.from(options());
+        assertEquals(EsDecimal.SCALED_FLOAT, options.decimalHandling());
+    }
+
+    @Test
+    @DisplayName("the way a decimal is carried can be changed")
+    void theWayADecimalIsCarried() {
+        EsSinkOptions options = EsSinkOptions.from(options("decimal-handling", "string"));
+        assertEquals(EsDecimal.STRING, options.decimalHandling());
+    }
+
+    @Test
+    @DisplayName("a way of carrying a decimal that does not exist is refused")
+    void anUnknownWayOfCarryingADecimal() {
+        assertThrows(IllegalArgumentException.class, () -> EsSinkOptions.from(options("decimal-handling", "money")));
+    }
 }

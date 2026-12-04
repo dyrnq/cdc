@@ -24,6 +24,9 @@ import com.dyrnq.cdc.spi.SpiOptions;
  *       timestamp of the materialization) is written to the document</td></tr>
  *   <tr><td>{@code auto-create}</td><td>true</td><td>whether an index that does not exist is
  *       created (with the mapping of the schema)</td></tr>
+ *   <tr><td>{@code decimal-handling}</td><td>{@code scaled-float}</td><td>how a decimal of the
+ *       source is carried: {@code scaled-float} (a number of Elasticsearch) or {@code string}
+ *       (the text of its digits)</td></tr>
  *   <tr><td>{@code bulk-size}</td><td>500</td><td>the number of actions of one bulk request</td></tr>
  *   <tr><td>{@code timeout-ms}</td><td>30000</td><td>the timeout of a request</td></tr>
  *   <tr><td>{@code connect-timeout-ms}</td><td>10000</td><td>the timeout of the connection</td></tr>
@@ -55,6 +58,8 @@ public final class EsSinkOptions {
 
     private final boolean autoCreate;
 
+    private final EsDecimal decimalHandling;
+
     private final boolean ssl;
 
     private final boolean trustCert;
@@ -75,6 +80,7 @@ public final class EsSinkOptions {
             boolean includeMeta,
             boolean includeFts,
             boolean autoCreate,
+            EsDecimal decimalHandling,
             boolean ssl,
             boolean trustCert,
             String caCert,
@@ -88,6 +94,7 @@ public final class EsSinkOptions {
         this.includeMeta = includeMeta;
         this.includeFts = includeFts;
         this.autoCreate = autoCreate;
+        this.decimalHandling = decimalHandling;
         this.ssl = ssl;
         this.trustCert = trustCert;
         this.caCert = caCert;
@@ -121,6 +128,7 @@ public final class EsSinkOptions {
                 options.getBoolean("include-meta", true),
                 options.getBoolean("include-f-ts", false),
                 options.getBoolean("auto-create", true),
+                EsDecimal.of(options.get("decimal-handling", EsDecimal.SCALED_FLOAT.option())),
                 options.getBoolean("ssl", false),
                 options.getBoolean("trust-cert", false),
                 options.get("ca-cert", "").trim(),
@@ -262,6 +270,15 @@ public final class EsSinkOptions {
     }
 
     /**
+     * How a decimal of the source is carried by the index.
+     *
+     * @return the choice
+     */
+    public EsDecimal decimalHandling() {
+        return decimalHandling;
+    }
+
+    /**
      * @return whether the certificate of the server is trusted
      */
     public boolean trustCert() {
@@ -301,6 +318,7 @@ public final class EsSinkOptions {
      */
     public String describe() {
         return "hosts=" + String.join(",", hosts) + " indexPattern=" + indexPattern + " includeMeta=" + includeMeta
-                + " autoCreate=" + autoCreate + " bulkSize=" + bulkSize;
+                + " autoCreate=" + autoCreate + " decimalHandling=" + decimalHandling.option() + " bulkSize="
+                + bulkSize;
     }
 }

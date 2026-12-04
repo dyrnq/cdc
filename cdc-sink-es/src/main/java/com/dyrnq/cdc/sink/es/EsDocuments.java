@@ -1,5 +1,7 @@
 package com.dyrnq.cdc.sink.es;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -31,12 +33,22 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * of the document is then the digest of the content of the row. The identity of a row is its
  * content, so a row that changes its content changes its identifier, and the document of the
  * old content is removed before the new one is written (see {@link #oldIdOf(SinkRecord)}).
+ *
+ * <p><b>The numbers are not rounded</b>: a big integer and a decimal are written as they are,
+ * with every digit of them (the tree of the JSON is built with the exact decimals, see
+ * {@link JsonNodeFactory#withExactBigDecimals(boolean)}). What the cluster keeps of them is
+ * decided by the type of the field, and the landing refuses a value that the type cannot carry
+ * (see {@link EsField}).
  */
 public final class EsDocuments {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
+    /**
+     * The nodes of the documents: the decimals are written exactly, they are never turned into
+     * a floating point number on the way.
+     */
+    private static final JsonNodeFactory NODES = JsonNodeFactory.withExactBigDecimals(true);
 
     private EsDocuments() {}
 
@@ -163,6 +175,22 @@ public final class EsDocuments {
      * @return the document
      */
     public static ObjectNode document(SinkRecord record, boolean includeMeta, boolean includeFts) {
+        return document(record, includeMeta, includeFts, EsMapping.fields(record.schema(), EsDecimal.SCALED_FLOAT));
+    }
+
+    /**
+     * The document of a change.
+     *
+     * @param record     the change
+     * @param includeMeta whether the metadata of the change is added to the document
+     * @param includeFts  whether the column of the timestamp of the materialization is written to
+     *                    the document
+     * @param fields      the fields of the index, by the name of the column: they say how the
+     *                    value is carried (a number, a text)
+     * @return the document
+     */
+    public static ObjectNode document(
+            SinkRecord record, boolean includeMeta, boolean includeFts, Map<String, EsField> fields) {
         ObjectNode document = NODES.objectNode();
         TableSchemaInfo schema = record.schema();
         for (Map.Entry<String, Object> entry : record.row().entrySet()) {
@@ -170,7 +198,8 @@ public final class EsDocuments {
                 continue;
             }
             ColumnSchema column = schema == null ? null : schema.column(entry.getKey());
-            document.set(entry.getKey(), value(column, entry.getValue()));
+            EsField field = fields == null ? null : fields.get(entry.getKey());
+            document.set(entry.getKey(), value(column, entry.getValue(), field));
         }
         if (includeMeta) {
             ObjectNode meta = document.putObject(EsSinkOptions.META_FIELD);
@@ -191,13 +220,32 @@ public final class EsDocuments {
      * string (the {@code binary} of Elasticsearch is a base64 text as well), a JSON document is
      * a base64 string that holds a JSON text, a time is a text of the wall clock.
      *
+     * <p>The field of the index decides how the value is written: a field that carries a text
+     * gets the text of the value, so that not a digit is lost.
+     *
      * @param column the schema of the column of the source, {@code null} when it is not known
      * @param value  the value of the row
      * @return the value of the document
      */
     public static JsonNode value(ColumnSchema column, Object value) {
+        return value(column, value, null);
+    }
+
+    /**
+     * The value of a column, as it is written in the document.
+     *
+     * @param column the schema of the column of the source, {@code null} when it is not known
+     * @param value  the value of the row
+     * @param field  the field of the index, {@code null} when it is not known
+     * @return the value of the document
+     */
+    public static JsonNode value(ColumnSchema column, Object value, EsField field) {
         if (value == null) {
             return NODES.nullNode();
+        }
+        if (field != null && field.isText()) {
+            // the field carries a text: the digits of the value are written as they are
+            return NODES.textNode(textOf(value, column));
         }
         if (column == null) {
             return text(value);
@@ -212,8 +260,14 @@ public final class EsDocuments {
                 return json(value);
             case ColumnSchema.TIME:
                 return NODES.numberNode(millisOfMidnight(String.valueOf(value)));
-            case ColumnSchema.DECIMAL:
-                return NODES.numberNode(decimal(value));
+            case ColumnSchema.DECIMAL: {
+                BigDecimal decimal = decimal(value);
+                if (decimal == null) {
+                    // the value is not a number: the landing refuses it before it is written
+                    return NODES.textNode(String.valueOf(value));
+                }
+                return NODES.numberNode(decimal);
+            }
             case ColumnSchema.DATE:
             case ColumnSchema.DATETIME:
                 return NODES.textNode(String.valueOf(value));
@@ -223,17 +277,40 @@ public final class EsDocuments {
     }
 
     /**
+     * The text of a value, for a field that carries a text.
+     *
+     * @param value  the value
+     * @param column the schema of the column, {@code null} when it is not known
+     * @return the text
+     */
+    private static String textOf(Object value, ColumnSchema column) {
+        if (column != null && ColumnSchema.DECIMAL.equals(column.type())) {
+            BigDecimal decimal = decimal(value);
+            if (decimal != null) {
+                // the digits of the decimal, without the exponent notation
+                return decimal.toPlainString();
+            }
+        }
+        return String.valueOf(value);
+    }
+
+    /**
      * A value that is neither a binary nor a JSON document.
+     *
+     * <p>The numbers are written as they are: a big integer and a decimal keep every digit of
+     * them, they are never turned into a {@code long} or a {@code double} on the way.
      *
      * @param value the value
      * @return the value of the document
      */
     private static JsonNode text(Object value) {
-        if (value instanceof Byte
-                || value instanceof Short
-                || value instanceof Integer
-                || value instanceof Long
-                || value instanceof java.math.BigInteger) {
+        if (value instanceof BigInteger integer) {
+            return NODES.numberNode(integer);
+        }
+        if (value instanceof BigDecimal decimal) {
+            return NODES.numberNode(decimal);
+        }
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
             return NODES.numberNode(((Number) value).longValue());
         }
         if (value instanceof Number number) {
@@ -268,19 +345,28 @@ public final class EsDocuments {
     }
 
     /**
-     * A decimal: the capture renders it as an exact decimal text.
+     * A decimal: the capture renders it as an exact decimal.
      *
      * @param value the value
-     * @return the value of the document
+     * @return the decimal, {@code null} when the value is not a number
      */
-    private static double decimal(Object value) {
+    private static BigDecimal decimal(Object value) {
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        if (value instanceof BigInteger integer) {
+            return new BigDecimal(integer);
+        }
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            return BigDecimal.valueOf(((Number) value).longValue());
+        }
         if (value instanceof Number number) {
-            return number.doubleValue();
+            return BigDecimal.valueOf(number.doubleValue());
         }
         try {
-            return Double.parseDouble(String.valueOf(value));
+            return new BigDecimal(String.valueOf(value).trim());
         } catch (NumberFormatException e) {
-            return 0d;
+            return null;
         }
     }
 
@@ -327,6 +413,27 @@ public final class EsDocuments {
      */
     public static void append(
             StringBuilder sb, String index, SinkRecord record, boolean includeMeta, boolean includeFts) {
+        append(sb, index, record, includeMeta, includeFts, EsMapping.fields(record.schema(), EsDecimal.SCALED_FLOAT));
+    }
+
+    /**
+     * Appends one change to the body of a bulk request.
+     *
+     * @param sb          the buffer
+     * @param index       the name of the index
+     * @param record      the change
+     * @param includeMeta whether the metadata of the change is added to the document
+     * @param includeFts  whether the column of the timestamp of the materialization is written to
+     *                    the document
+     * @param fields      the fields of the index, by the name of the column
+     */
+    public static void append(
+            StringBuilder sb,
+            String index,
+            SinkRecord record,
+            boolean includeMeta,
+            boolean includeFts,
+            Map<String, EsField> fields) {
         String id = idOf(record);
         if (record.op() == OpType.DELETE) {
             appendDelete(sb, index, id);
@@ -342,7 +449,7 @@ public final class EsDocuments {
         indexAction.put("_index", index);
         indexAction.put("_id", id);
         sb.append(action.toString()).append('\n');
-        sb.append(document(record, includeMeta, includeFts).toString()).append('\n');
+        sb.append(document(record, includeMeta, includeFts, fields).toString()).append('\n');
     }
 
     /**

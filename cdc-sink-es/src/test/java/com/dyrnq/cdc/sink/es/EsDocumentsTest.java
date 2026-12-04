@@ -153,6 +153,54 @@ class EsDocumentsTest {
     }
 
     @Test
+    @DisplayName("a big integer keeps every digit of it")
+    void aBigInteger() throws Exception {
+        // the biggest unsigned 64 bit integer: it does not fit in a signed one
+        TableSchemaInfo schema = new TableSchemaInfo(
+                List.of(new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, true)), List.of());
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("id", new java.math.BigInteger("18446744073709551615"));
+        SinkRecord record = new SinkRecord(
+                "flink.demo.t_order", "1", OpType.INSERT, "demo", "t_order", "", 1700000000000L, values, schema);
+
+        JsonNode document = EsDocuments.document(record, false, false);
+
+        assertEquals("18446744073709551615", document.path("id").asText());
+        assertTrue(document.path("id").isBigInteger(), "the value is not a number any more");
+        assertEquals(
+                new java.math.BigInteger("18446744073709551615"),
+                document.path("id").bigIntegerValue());
+    }
+
+    @Test
+    @DisplayName("a decimal keeps every digit of it")
+    void aBigDecimal() throws Exception {
+        Map<String, Object> values = new LinkedHashMap<>(row());
+        values.put("amount", new java.math.BigDecimal("12345678901234567890.1234"));
+
+        JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", values), false, false);
+
+        assertEquals("12345678901234567890.1234", document.path("amount").asText());
+        assertEquals(
+                0,
+                document.path("amount").decimalValue().compareTo(new java.math.BigDecimal("12345678901234567890.1234")),
+                "the digits of the decimal were lost");
+    }
+
+    @Test
+    @DisplayName("a decimal that is carried by a text field is written as its digits")
+    void aDecimalAsText() throws Exception {
+        Map<String, Object> values = new LinkedHashMap<>(row());
+        values.put("amount", new java.math.BigDecimal("12345678901234567890.1234"));
+        Map<String, EsField> fields = Map.of("amount", EsField.text());
+
+        JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", values), false, false, fields);
+
+        assertEquals("12345678901234567890.1234", document.path("amount").asText());
+        assertTrue(document.path("amount").isTextual(), "the value is not a text");
+    }
+
+    @Test
     @DisplayName("the column of the timestamp of the materialization is left out")
     void theTimestampOfTheMaterialization() {
         JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", row()), false, false);

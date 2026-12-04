@@ -124,14 +124,36 @@ public final class EsClient implements AutoCloseable {
     public boolean exists(String index) throws IOException {
         Request request = new Request("HEAD", "/" + index);
         try {
-            client.performRequest(request);
-            return true;
+            Response response = client.performRequest(request);
+            // The client does not raise an error for a HEAD request that the cluster answers with
+            // a 404: the status of the answer is the only thing that tells the truth here.
+            return response.getStatusLine().getStatusCode() != 404;
         } catch (ResponseException e) {
             if (e.getResponse().getStatusLine().getStatusCode() == 404) {
                 return false;
             }
             throw e;
         }
+    }
+
+    /**
+     * The mapping of an index.
+     *
+     * <p>The mapping of an index that exists is not modified, so it is the truth about what the
+     * cluster does with the values: the landing checks them against it.
+     *
+     * @param index the name of the index
+     * @return the mapping, as the cluster answers it
+     * @throws IOException when the cluster cannot be reached
+     */
+    public JsonNode mapping(String index) throws IOException {
+        Request request = new Request("GET", "/" + index + "/_mapping");
+        Response response = client.performRequest(request);
+        String answer = body(response);
+        if (answer.isEmpty()) {
+            return mapper.createObjectNode();
+        }
+        return mapper.readTree(answer);
     }
 
     /**

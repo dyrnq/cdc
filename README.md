@@ -1508,9 +1508,26 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
 - a batch is one **bulk request** (the NDJSON of the bulk API); a delete is a `delete` action
   without a document. A bulk that reports an error fails the batch, which is retried.
 
-The values keep their type: a number stays a number, a decimal becomes a `double`, a date becomes a
-`date`, a binary value stays the base64 string of the message, and a JSON document is decoded into
-the real document.
+The values keep their type: a number stays a number, a date becomes a `date`, a binary value
+stays the base64 string of the message, and a JSON document is decoded into the real document.
+
+**The values are not rounded.** The type of a field of Elasticsearch says how many digits of a
+value the cluster keeps, so the mapping is the contract of the values:
+
+| The source                       | The field of the index                                                    |
+| -------------------------------- | ------------------------------------------------------------------------- |
+| an integer                       | `long`                                                                    |
+| a big integer that is not signed | `unsigned_long` (the biggest unsigned 64 bit integer fits in it)          |
+| a decimal                        | `scaled_float`, with the scale of the column (`decimal-handling=string` writes the digits of the decimal in a `keyword` instead) |
+| a float / a double               | `float` / `double`                                                        |
+
+A value that the field of the index cannot carry is **refused**: the cluster would round it, and a
+rounded value is a value nobody can trust any more. The refusal is a failure that the sink does
+not retry, so the policy of the landing decides what happens to the change: it waits for an
+operator (`cdc.sink.landing-policy=block`, the default), or the change goes to the dead letter
+(`cdc.sink.landing-policy=skip`). An index that exists already keeps the mapping it has: that
+mapping is the truth about what the cluster does with the values, so the values are checked
+against it.
 
 ### The options of an implementation
 
@@ -1720,6 +1737,7 @@ The options of the **Elasticsearch landing** (`cdc-sink-es`):
 | `include-f-ts`       | `false`                 | whether the column `f_ts` is written to the document                                 |
 | `auto-create`        | `true`                  | whether an index that does not exist is created (with the mapping)                   |
 | `bulk-size`          | `500`                   | the number of actions of one bulk request                                            |
+| `decimal-handling`   | `scaled-float`          | how a decimal of the source is carried: `scaled-float` (a number of the scale of the column) or `string` (its digits, in a `keyword`) |
 | `timeout-ms`         | `30000`                 | the timeout of a request                                                             |
 | `connect-timeout-ms` | `10000`                 | the timeout of the connection                                                        |
 | `ssl`                | `false`                 | whether the hosts without a scheme speak HTTPS                                       |
@@ -2524,7 +2542,10 @@ log of the `log` landing, which the end-to-end test parses.
 19. **The mapping of an index of Elasticsearch is not modified**: the mapping is sent with the
     creation of the index, and an index that exists is left alone (the same rule as the JDBC
     landing, which only adds the columns that are missing). A column that changes its type in the
-    source therefore does not change its type in the index.
+    source therefore does not change its type in the index. The mapping that an index has is the
+    contract of the values: a value that the field cannot carry (a decimal whose scaled value does
+    not fit in the number of the cluster, a number that does not fit in a `long`) is refused
+    instead of being written with a loss.
 20. **A message that cannot be decoded is skipped by default**: the sink does not block the
     partition on it (it would retry it for ever), it logs it, counts it and writes it to the dead
     letter (`./data/dead-letter` by default). The change of that message is therefore **lost**

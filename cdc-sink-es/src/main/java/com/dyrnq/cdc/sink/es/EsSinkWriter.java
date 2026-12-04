@@ -1,13 +1,17 @@
 package com.dyrnq.cdc.sink.es;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
+import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.dyrnq.cdc.spi.sink.SinkWriter;
@@ -26,6 +30,12 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  *
  * <p>The DDL of the source is <b>not</b> applied: an index has no table to alter. It is logged,
  * and the mapping of the index comes from the schema of the source instead.
+ *
+ * <p><b>The values are not rounded</b>: a big integer and a decimal are written with every digit
+ * of them, and the type of the field of the index says how many of those digits the cluster
+ * keeps. A value that the field cannot carry is <b>refused</b> (a
+ * {@link NonRetryableException}), never written with a loss: the sink then applies its landing
+ * policy (it waits for an operator, or it writes the change to the dead letter).
  */
 public final class EsSinkWriter implements SinkWriter {
 
@@ -39,6 +49,12 @@ public final class EsSinkWriter implements SinkWriter {
      * The indices that were created (or that were found) by this writer.
      */
     private final Set<String> indices = new HashSet<>();
+
+    /**
+     * The fields of the indices, by the name of the index: how the columns of the source are
+     * carried by it.
+     */
+    private final Map<String, Map<String, EsField>> fields = new HashMap<>();
 
     /**
      * The last table whose update could not be traced back to the document it replaces.
@@ -108,37 +124,91 @@ public final class EsSinkWriter implements SinkWriter {
      * @throws Exception when the changes cannot be landed
      */
     private void land(String index, List<SinkRecord> records) throws Exception {
-        ensureIndex(index, records.get(0));
+        Map<String, EsField> fields = fieldsOf(index, records.get(0));
         int size = options.bulkSize();
         for (int i = 0; i < records.size(); i += size) {
             List<SinkRecord> chunk = records.subList(i, Math.min(records.size(), i + size));
             StringBuilder body = new StringBuilder(chunk.size() * 256);
             for (SinkRecord record : chunk) {
-                EsDocuments.append(body, index, record, options.includeMeta(), options.includeFts());
+                check(record, fields);
+                EsDocuments.append(body, index, record, options.includeMeta(), options.includeFts(), fields);
             }
             client.bulk(body.toString());
         }
     }
 
     /**
-     * Creates the index of a table when it does not exist yet.
+     * The fields of an index: how the columns of the source are carried by it.
+     *
+     * <p>An index that exists already keeps the mapping it has, so that mapping is the truth
+     * about what the cluster does with the values: the values are checked against it. An index
+     * that is created by this landing gets the mapping of the schema of the source.
      *
      * @param index  the name of the index
      * @param record the first change of the table (it carries the schema)
-     * @throws Exception when the index cannot be created
+     * @return the fields, by the name of the column
+     * @throws Exception when the index cannot be read or created
      */
-    private void ensureIndex(String index, SinkRecord record) throws Exception {
-        if (!options.autoCreate() || indices.contains(index)) {
-            return;
+    private Map<String, EsField> fieldsOf(String index, SinkRecord record) throws Exception {
+        Map<String, EsField> known = fields.get(index);
+        if (known != null) {
+            return known;
         }
+        Map<String, EsField> found;
         if (client.exists(index)) {
-            indices.add(index);
+            found = EsMapping.fieldsOf(client.mapping(index));
+            // The columns that the mapping does not have: the cluster maps them by itself, and it
+            // maps a decimal to a floating point number.
+            TableSchemaInfo schema = record.schema();
+            if (schema != null) {
+                for (ColumnSchema column : schema.columns()) {
+                    found.putIfAbsent(column.name(), EsMapping.dynamicField(column));
+                }
+            }
+            LOG.info("The index " + index + " exists: its mapping is used as it is");
+        } else {
+            if (!options.autoCreate()) {
+                throw new java.io.IOException(
+                        "The index " + index + " does not exist and the option 'auto-create' is off");
+            }
+            String mapping = EsMapping.of(record.schema(), options.includeMeta(), options.decimalHandling());
+            LOG.info("The index " + index + " does not exist, it is created: " + mapping);
+            client.create(index, mapping);
+            found = EsMapping.fields(record.schema(), options.decimalHandling());
+        }
+        indices.add(index);
+        fields.put(index, found);
+        return found;
+    }
+
+    /**
+     * Checks that the values of a change are carried by the index without a loss.
+     *
+     * <p>A value that the type of the field cannot carry is refused: the cluster would round
+     * it, and a rounded value is a value nobody can trust any more.
+     *
+     * @param record the change
+     * @param fields the fields of the index
+     * @throws NonRetryableException when a value of the change cannot be carried
+     */
+    private void check(SinkRecord record, Map<String, EsField> fields) {
+        TableSchemaInfo schema = record.schema();
+        if (schema == null) {
             return;
         }
-        String mapping = EsMapping.of(record.schema(), options.includeMeta());
-        LOG.info("The index " + index + " does not exist, it is created: " + mapping);
-        client.create(index, mapping);
-        indices.add(index);
+        for (Map.Entry<String, Object> entry : record.row().entrySet()) {
+            EsField field = fields.get(entry.getKey());
+            if (field == null) {
+                continue;
+            }
+            String failure = field.failure(entry.getValue());
+            if (failure != null) {
+                throw new NonRetryableException(
+                        record,
+                        "The column '" + entry.getKey() + "' of " + record.database() + "." + record.table()
+                                + " cannot be carried by the field '" + field.type() + "' of the index: " + failure);
+            }
+        }
     }
 
     /**
