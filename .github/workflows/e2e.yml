@@ -23,6 +23,13 @@ on:
         required: false
         default: "600"
 
+env:
+  # The maven wrapper downloads the distribution of maven before every build. The mirror that
+  # serves it (the one of the local runs) is not reachable from the runners of the CI: the
+  # download fails from time to time and the job dies before the build even starts. The runners
+  # download it from the canonical address of maven central instead.
+  MVNW_REPOURL: https://repo.maven.apache.org/maven2
+
 jobs:
   build:
     name: the build and the unit tests
