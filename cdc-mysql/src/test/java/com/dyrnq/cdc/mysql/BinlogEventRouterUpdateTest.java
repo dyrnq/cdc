@@ -177,8 +177,8 @@ class BinlogEventRouterUpdateTest {
                 new Serializable[] {1L, "A001", new BigDecimal("10.0000")},
                 new Serializable[] {2L, "A001", new BigDecimal("10.0000")});
 
-        assertEquals("2", record.getKey(), "the key of the message is the key of the row after the change");
-        assertEquals("1", record.getBeforeKey(), "the key before the change is the key of the old row");
+        assertEquals("v2:i1:2", record.getKey(), "the key of the message is the key of the row after the change");
+        assertEquals("v2:i1:1", record.getBeforeKey(), "the key before the change is the key of the old row");
         assertEquals(1L, ((Number) record.getBefore().get("id")).longValue());
         assertEquals("A001", record.getBefore().get("order_no"));
         assertEquals(new BigDecimal("10.0000"), record.getBefore().get("amount"));
@@ -193,8 +193,8 @@ class BinlogEventRouterUpdateTest {
                 new Serializable[] {1L, "A001", new BigDecimal("10.0000")},
                 new Serializable[] {1L, "A002", new BigDecimal("10.0000")});
 
-        assertEquals("1|A001", record.getBeforeKey(), "the key before the change is the old primary key");
-        assertEquals("1|A002", record.getKey(), "the key of the message is the new primary key");
+        assertEquals("v2:i1:1s4:A001", record.getBeforeKey(), "the key before the change is the old primary key");
+        assertEquals("v2:i1:1s4:A002", record.getKey(), "the key of the message is the new primary key");
     }
 
     @Test
@@ -205,8 +205,8 @@ class BinlogEventRouterUpdateTest {
                 new Serializable[] {1L, "A001", new BigDecimal("10.0000")},
                 new Serializable[] {1L, "A002", new BigDecimal("10.0000")});
 
-        assertEquals("1|A001|10.0000", record.getBeforeKey(), "the key before the change is the old row");
-        assertEquals("1|A002|10.0000", record.getKey(), "the key of the message is the new row");
+        assertEquals("v2:i1:1s4:A001d7:10.0000", record.getBeforeKey(), "the key before the change is the old row");
+        assertEquals("v2:i1:1s4:A002d7:10.0000", record.getKey(), "the key of the message is the new row");
     }
 
     @Test
@@ -219,7 +219,7 @@ class BinlogEventRouterUpdateTest {
                 new Serializable[] {1L, AbsentValue.INSTANCE, AbsentValue.INSTANCE},
                 new Serializable[] {1L, "A002", new BigDecimal("10.0000")});
 
-        assertEquals("1", record.getBeforeKey(), "the primary key of the old row is known");
+        assertEquals("v2:i1:1", record.getBeforeKey(), "the primary key of the old row is known");
         assertEquals(1, record.getBefore().size(), "only the columns of the image are published");
         assertTrue(record.getBefore().containsKey("id"));
         assertFalse(record.getBefore().containsKey("order_no"), "a column that is not in the image is not null");

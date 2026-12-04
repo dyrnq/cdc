@@ -12,6 +12,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.model.CdcRecord;
+import com.dyrnq.cdc.model.KeyEncoder;
 import com.dyrnq.cdc.model.OpType;
 import com.github.shyiko.mysql.binlog.event.DeleteRowsEventData;
 import com.github.shyiko.mysql.binlog.event.Event;
@@ -50,6 +51,10 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  *         would write the columns that are not in the image as NULL and overwrite the values of
  *         the destination. The row is not consumed either (the capture cuts the connection and
  *         reads the transaction again, see {@link UndecodableRowException}).</li>
+ *     <li><b>the key of the message</b>: the identity of the row. It is encoded by
+ *         {@link KeyEncoder}, so that two different rows never have the same key (a plain join
+ *         of the values of a composite key cannot do that: a value that holds the separator
+ *         makes the keys of two rows identical).</li>
  * </ul>
  */
 public class BinlogEventRouter {
@@ -587,6 +592,10 @@ public class BinlogEventRouter {
     /**
      * Builds the message key.
      *
+     * <p>The key is the identity of the row: it is encoded by {@link KeyEncoder}, so that two
+     * different rows never have the same key (a value that holds the separator of a plain join
+     * would make the keys of two rows identical).
+     *
      * @param schema the table schema
      * @param values the column values
      * @return the message key
@@ -596,17 +605,17 @@ public class BinlogEventRouter {
             case NONE:
                 return null;
             case ALL:
-                return joinValues(values.values());
+                return KeyEncoder.encode(values.values());
             case PK:
             default:
                 if (schema.getPrimaryKeys().isEmpty()) {
-                    return joinValues(values.values());
+                    return KeyEncoder.encode(values.values());
                 }
                 List<Object> parts = new ArrayList<>();
                 for (String pk : schema.getPrimaryKeys()) {
                     parts.add(values.get(pk));
                 }
-                return joinValues(parts);
+                return KeyEncoder.encode(parts);
         }
     }
 
@@ -629,12 +638,12 @@ public class BinlogEventRouter {
                 return null;
             case ALL:
                 // the key is the whole row: it can only be computed out of a complete image
-                return complete ? joinValues(before.values()) : null;
+                return complete ? KeyEncoder.encode(before.values()) : null;
             case PK:
             default:
                 if (schema.getPrimaryKeys().isEmpty()) {
                     // the key is the whole row: it can only be computed out of a complete image
-                    return complete ? joinValues(before.values()) : null;
+                    return complete ? KeyEncoder.encode(before.values()) : null;
                 }
                 List<Object> parts = new ArrayList<>();
                 for (String pk : schema.getPrimaryKeys()) {
@@ -644,19 +653,8 @@ public class BinlogEventRouter {
                     }
                     parts.add(before.get(pk));
                 }
-                return joinValues(parts);
+                return KeyEncoder.encode(parts);
         }
-    }
-
-    private static String joinValues(java.util.Collection<Object> values) {
-        StringBuilder sb = new StringBuilder();
-        for (Object value : values) {
-            if (sb.length() > 0) {
-                sb.append('|');
-            }
-            sb.append(value == null ? "" : String.valueOf(value));
-        }
-        return sb.toString();
     }
 
     private static String nullSafe(String s) {

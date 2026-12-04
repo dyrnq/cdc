@@ -130,8 +130,8 @@ public class WritePlanner {
     }
 
     /**
-     * The length of the technical key column: the key of a message is the values of the primary
-     * key joined with {@code |}, so it has to be a text that can be indexed.
+     * The length of the technical key column: the key of a message is the encoded values of the
+     * primary key, so it has to be a text that can be indexed.
      */
     public static final int KEY_LENGTH = 512;
 }

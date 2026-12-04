@@ -14,7 +14,8 @@ public class MqMessage {
     private String topic;
 
     /**
-     * Message key (primary key column values joined with {@code |}); may be {@code null}.
+     * Message key (the encoded values of the primary key, the identity of the row); may be
+     * {@code null}.
      */
     private String key;
 

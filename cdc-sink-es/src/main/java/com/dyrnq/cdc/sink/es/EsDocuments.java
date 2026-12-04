@@ -23,10 +23,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * decimal. The <b>schema</b> of the source (the header {@code cdc.schema}) says how the value
  * has to be read, so that the document holds the value itself and not its text.
  *
- * <p>The identifier of a document is the key of the message: the values of the primary key
- * joined with {@code |}. It is the identifier of the row, so writing the same message twice
- * lands on the same document (the landing is idempotent, as the at-least-once semantics of the
- * sink require).
+ * <p>The identifier of a document is the key of the message: the encoded values of the primary
+ * key. It is the identifier of the row, so writing the same message twice lands on the same
+ * document (the landing is idempotent, as the at-least-once semantics of the sink require).
  *
  * <p>A capture that builds no keys ({@code key-strategy=NONE}) publishes no key: the identifier
  * of the document is then the digest of the content of the row. The identity of a row is its

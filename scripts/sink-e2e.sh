@@ -547,6 +547,30 @@ redis_xreadgroup() {
     --key "$key" --group "$group" --consumer "$consumer" --count "$count" 2>/dev/null || true
 }
 
+# The key of a message: the identity of a row.
+#
+# The values of the key are encoded with their type and their length (the "v2" encoding), so that
+# two different rows never have the same key: a value that holds the separator of a plain join
+# does not make the keys of two rows identical any more.
+#
+# cdc_key <value> [<value> ...]
+#
+# The key comes out. The values are the texts of the columns of the row, in the order of the
+# columns. The value NULL is the SQL NULL of a column.
+cdc_key() {
+  local key="v2:" value length
+  for value in "$@"; do
+    if [ "$value" = "NULL" ]; then
+      key="${key}n0:"
+    else
+      # the length is the number of the bytes of the value
+      length=$(LC_ALL=C; export LC_ALL; printf '%s' "${#value}")
+      key="${key}s${length}:${value}"
+    fi
+  done
+  printf '%s' "$key"
+}
+
 # Inserts <count> rows of the source and waits until the capture published them:
 # publish_rows <count> <tag>
 #
@@ -1642,32 +1666,36 @@ PG_NOPK=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\";")
 # the update of a row of that table replaced it: the identity of the row is the whole row, so the
 # row of the old identity is gone and the row of the new one took its place (the count does not
 # change)
-MYSQL_NOPK_OLD=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='tag-2|payload-2';")
-PG_NOPK_OLD=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='tag-2|payload-2';")
-MYSQL_NOPK_NEW=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='tag-2|payload-2-updated';")
-PG_NOPK_NEW=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='tag-2|payload-2-updated';")
+NOPK_OLD_KEY=$(cdc_key "tag-2" "payload-2")
+NOPK_NEW_KEY=$(cdc_key "tag-2" "payload-2-updated")
+MYSQL_NOPK_OLD=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='$NOPK_OLD_KEY';")
+PG_NOPK_OLD=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='$NOPK_OLD_KEY';")
+MYSQL_NOPK_NEW=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='$NOPK_NEW_KEY';")
+PG_NOPK_NEW=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='$NOPK_NEW_KEY';")
 [ "$MYSQL_NOPK_OLD" = "0" ] && pass "the row of the old identity is gone from MySQL" \
-                              "the row of the technical key tag-2|payload-2 is not there" \
+                              "the row of the technical key $NOPK_OLD_KEY is not there" \
                               || fail "the row of the old identity is still in MySQL" \
-                                     "$MYSQL_NOPK_OLD rows still hold the technical key tag-2|payload-2"
+                                     "$MYSQL_NOPK_OLD rows still hold the technical key $NOPK_OLD_KEY"
 [ "$PG_NOPK_OLD" = "0" ] && pass "the row of the old identity is gone from PostgreSQL" \
-                           "the row of the technical key tag-2|payload-2 is not there" \
+                           "the row of the technical key $NOPK_OLD_KEY is not there" \
                            || fail "the row of the old identity is still in PostgreSQL" \
-                                  "$PG_NOPK_OLD rows still hold the technical key tag-2|payload-2"
+                                  "$PG_NOPK_OLD rows still hold the technical key $NOPK_OLD_KEY"
 [ "$MYSQL_NOPK_NEW" = "1" ] && pass "the row of the new identity is in MySQL" \
-                              "the row of the technical key tag-2|payload-2-updated is there" \
+                              "the row of the technical key $NOPK_NEW_KEY is there" \
                               || fail "the row of the new identity is not in MySQL" \
-                                     "$MYSQL_NOPK_NEW rows hold the technical key tag-2|payload-2-updated"
+                                     "$MYSQL_NOPK_NEW rows hold the technical key $NOPK_NEW_KEY"
 [ "$PG_NOPK_NEW" = "1" ] && pass "the row of the new identity is in PostgreSQL" \
-                           "the row of the technical key tag-2|payload-2-updated is there" \
+                           "the row of the technical key $NOPK_NEW_KEY is there" \
                            || fail "the row of the new identity is not in PostgreSQL" \
-                                  "$PG_NOPK_NEW rows hold the technical key tag-2|payload-2-updated"
+                                  "$PG_NOPK_NEW rows hold the technical key $NOPK_NEW_KEY"
 
-# the technical key column holds the key of the message: the values of the row joined with a bar
+# the technical key column holds the key of the message: the values of the row, encoded with their
+# type and their length
 MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHERE tag='tag-1';")
-[ "$MYSQL_TECH" = "tag-1|payload-1" ] && pass "the technical key column holds the key of the message" \
-                                        "$MYSQL_TECH" \
-                                        || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
+[ "$MYSQL_TECH" = "$(cdc_key "tag-1" "payload-1")" ] \
+  && pass "the technical key column holds the key of the message" \
+         "$MYSQL_TECH" \
+  || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
 # 10. the positions

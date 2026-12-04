@@ -13,8 +13,8 @@ import com.dyrnq.cdc.model.TableSchemaInfo;
  *
  * <ul>
  *     <li>{@code topic} — the topic the change was published to ({@code flink.<db>.<table>});</li>
- *     <li>{@code key} — the key of the message, i.e. the values of the primary key joined with
- *         {@code |}; it is {@code null} when the source has no primary key;</li>
+ *     <li>{@code key} — the key of the message, i.e. the encoded values of the primary key (the
+ *         identity of the row); it is {@code null} when the source has no primary key;</li>
  *     <li>{@code op} — the type of the change (insert / update / delete / DDL);</li>
  *     <li>{@code database} / {@code table} — the names of the source database and table;</li>
  *     <li>{@code ddl} — the raw statement of a DDL, empty for the other changes;</li>

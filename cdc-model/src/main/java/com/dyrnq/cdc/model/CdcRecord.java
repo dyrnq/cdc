@@ -34,7 +34,8 @@ public class CdcRecord {
     private Map<String, Object> row = new LinkedHashMap<>();
 
     /**
-     * Message key (primary key column values joined with {@code |}); may be {@code null}.
+     * Message key (the encoded values of the primary key, the identity of the row); may be
+     * {@code null}.
      */
     private String key;
 

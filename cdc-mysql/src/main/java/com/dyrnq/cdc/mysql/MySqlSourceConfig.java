@@ -13,12 +13,12 @@ public class MySqlSourceConfig {
      */
     public enum KeyStrategy {
         /**
-         * Primary key column values joined with {@code |}; falls back to all columns
-         * when the table has no primary key.
+         * The values of the primary key (the identity of the row); falls back to all
+         * columns when the table has no primary key.
          */
         PK,
         /**
-         * All column values joined with {@code |}.
+         * The values of every column of the row.
          */
         ALL,
         /**

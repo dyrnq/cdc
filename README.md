@@ -217,7 +217,7 @@ DELETE FROM demo.t_order WHERE order_no='A001';
 The sink log prints:
 
 ```bash
-[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=1 ts=1796098345000
+[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=v2:i1:1 ts=1796098345000
   row={"id":1,"order_no":"A001","amount":12345.6789,"qty":3,
        "born_at":"2024-01-15T13:45:30.123000Z","pay_date":"2024-01-15",
        "biz_time":"13:45:30.123000Z","payload":"3q2+7w==","note":"hello",
@@ -240,7 +240,7 @@ XRANGE flink.demo.t_order - +
    2) 1) "body"
       2) "{\"op\":0,\"row\":{\"id\":1,\"order_no\":\"A001\",...}}"
       3) "key"
-      4) "1"
+      4) "v2:i1:1"
       5) "cdc.db"
       6) "demo"
       7) "cdc.table"
@@ -372,13 +372,14 @@ An UPDATE publishes the image **after** the change (`row`), and the image **befo
 
 ```bash
 {"op":2,"row":{"id":2,"name":"second","f_ts":1700000000000},
- "before":{"id":1,"name":"first"},"before_key":"1"}
+ "before":{"id":1,"name":"first"},"before_key":"v2:i1:1"}
 ```
 
 - `before` is the image of the row before the change, in the same rendering rules as `row` (it
   carries no `f_ts`: it is the state of a row, not a row of its own);
-- `before_key` is the key of that image (the same rule as the key of the message: the primary key
-  joined with `|`, or the whole row when the table has no primary key).
+- `before_key` is the key of that image (the same rule as the key of the message: the values of
+  the primary key, or of the whole row when the table has no primary key — see
+  [the key](#key)).
 
 They answer the one question the after image cannot: **which row does this update replace?** A row
 whose identity changed (its primary key changed) cannot be landed with an upsert alone — the
@@ -398,9 +399,32 @@ The other changes (an INSERT, a DELETE, a DDL) carry no `before` and no `before_
 
 ### Key
 
-= the primary key column values joined with `|` (`"1001|2024-01-15"`). When the table has no
-primary key it can degrade to all columns or null
+= the identity of the row: the values of the primary key of the row (or the whole row when the
+table has no primary key), encoded so that **two different rows never have the same key**
 (`--cdc.capture.mysql.key-strategy=PK|ALL|NONE`).
+
+The encoding of this version (`v2`) writes every value with its type and its length:
+
+```text
+key  := "v2:" part*
+part := type length ":" text
+```
+
+`type` is one letter (`n` = NULL, `s` = text, `i` = an integer, `d` = an exact decimal,
+`f` = a floating point number, `b` = a boolean), `length` is the number of the bytes of `text`
+and `text` is the value itself. The key of the row `id=1001, order_date=2024-01-15` of a table
+whose primary key is made of those two columns is `v2:i4:1001s10:2024-01-15`.
+
+**Why not a plain join of the values**: a join with a separator (`1001|2024-01-15`) cannot tell the
+row `("x|y", "z")` from the row `("x", "y|z")` — the two rows would have the same key, and the
+landing would write one of them over the other (the Elasticsearch landing gives both rows the same
+id of document). A NULL and an empty text are the same thing in such a join as well. The length
+prefix takes the ambiguity away: the reader knows where the next value starts.
+
+The key is **bounded**: the id of a document of Elasticsearch is at most 512 bytes, and the
+technical key column of a JDBC table is a `VARCHAR(512)`. A key that does not fit takes the place
+of the digest of its encoding (`v2:h64:<sha-256>`), which is unambiguous as well.
+
 The key decides the partition assignment: **rows with the same primary key always land in the same
 partition**, so a single-row change never gets reordered.
 
@@ -412,6 +436,21 @@ A capture that builds **no key** (`--cdc.capture.mysql.key-strategy=NONE`) publi
 to find the row that a change replaces in the image before the change. The
 [Elasticsearch landing](#the-elasticsearch-landing-cdc-sink-es-type-es) does it with the content of
 the row.
+
+#### The migration of the keys
+
+The keys of the versions before `v2` were the values of the primary key joined with a `|`. They
+were ambiguous, and the format changed: **the identity of a row in the destination changed**.
+
+- A **JDBC table with a primary key** is not affected: the conflict target of the upsert is the
+  primary key, not the key of the message.
+- A **JDBC table without a primary key** is affected: the identity of the row is the technical
+  column `__cdc_key`, which holds the key of the message. The rows that were landed before the
+  upgrade keep the old key: the destination has to be landed again (out of a snapshot of the
+  source).
+- An **Elasticsearch index** is affected: the id of the document is the key of the message. The
+  documents of the rows that were landed before the upgrade keep the old id: they have to be
+  landed again as well.
 
 ### Headers
 
@@ -1302,8 +1341,8 @@ only after that call returned without an error, so:
   `SinkRecord.ddl()`): an implementation that keeps the schema of the destination in sync applies
   it, one that only stores rows ignores it.
 
-A change (`SinkRecord`) carries the topic, the key (the values of the primary key joined with
-`|`), the type of the change, the names of the source database and table, the statement of a DDL,
+A change (`SinkRecord`) carries the topic, the key (the encoded values of the primary key, see
+[the key](#key)), the type of the change, the names of the source database and table, the statement of a DDL,
 the timestamp of the binlog event, the row itself and **the schema of the table** (the `cdc.schema`
 header, `null` when the message comes from a capture that does not publish it).
 **The database and the table come from the headers** (`cdc.db` / `cdc.table`), not from the topic:
@@ -1318,14 +1357,14 @@ column whose value is not known, not a column whose value is NULL.
 The built-in landing is `log`: it writes every change to the log and nothing else.
 
 ```text
-[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=42 ts=1700000000000 row={"id":42,"order_no":"A001"}
+[SINK] topic=flink.demo.t_order op=insert db=demo table=t_order key=v2:i1:42 ts=1700000000000 row={"id":42,"order_no":"A001"}
 ```
 
 An update that changed the identity of its row carries the key of the row it replaces
 (`before_key`):
 
 ```text
-[SINK] topic=flink.demo.t_order op=update_after db=demo table=t_order key=43 ts=1700000000001 before_key=42 row={"id":43,"order_no":"A002"}
+[SINK] topic=flink.demo.t_order op=update_after db=demo table=t_order key=v2:i1:43 ts=1700000000001 before_key=v2:i1:42 row={"id":43,"order_no":"A002"}
 ```
 
 The row is only written when the option `log-payload` is on (it is on by default): it is the
@@ -1371,8 +1410,8 @@ destination.
 The **conflict target** is the primary key of the source, or the columns of the option
 `key-columns` when it is set. **A table of the source without a primary key** has no conflict
 target, so the landing writes the key of the message into a **technical column `__cdc_key`** and
-puts a unique constraint on it (the key of a table without a primary key is the values of the row
-joined with `|`, see [the key](#key)).
+puts a unique constraint on it (the key of a table without a primary key is the encoded values of
+the row, see [the key](#key)).
 
 **An update whose row changed its identity** (its primary key changed) is landed in two steps: the
 row of the old identity is deleted, then the new row is written. Without the delete the row of the
@@ -2447,7 +2486,7 @@ log of the `log` landing, which the end-to-end test parses.
     directory next to the jar of the sink (the same rule as the backends of the HA mode and the
     implementations of the message queue).
 15. **A table of the source without a primary key has no conflict target**: the key of such a
-    message is the values of the row joined with `|`, so the landing writes it into the technical
+    message is the encoded values of the row (see [the key](#key)), so the landing writes it into the technical
     column `__cdc_key`. The consequence is that the identity of such a row is the whole row: an
     update that changes any column changes the identity, so the landing deletes the row of the old
     identity and writes the new one. A table that has a primary key is the supported case — with

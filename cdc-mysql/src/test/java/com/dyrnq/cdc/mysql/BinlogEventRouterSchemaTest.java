@@ -337,7 +337,7 @@ class BinlogEventRouterSchemaTest {
         assertEquals("A001", record.getRow().get("order_no"));
         assertEquals(new BigDecimal("12.3456"), record.getRow().get("amount"));
         assertEquals(1L, ((Number) record.getRow().get("id")).longValue());
-        assertEquals("1", record.getKey(), "the primary key comes from the binlog");
+        assertEquals("v2:i1:1", record.getKey(), "the primary key comes from the binlog");
         assertEquals(0, run.router.schemaMismatch(), "the schema guard must not drop the row");
         assertEquals(0, run.router.blockedRows(), "no row may be blocked");
     }
@@ -368,7 +368,7 @@ class BinlogEventRouterSchemaTest {
         assertEquals("s1", record.getRow().get("scratch"), "the column of the position is there");
         assertEquals("A001", record.getRow().get("order_no"), "the columns are not shifted");
         assertEquals(new BigDecimal("12.3456"), record.getRow().get("amount"));
-        assertEquals("1", record.getKey(), "the primary key comes from the binlog");
+        assertEquals("v2:i1:1", record.getKey(), "the primary key comes from the binlog");
         assertEquals(0, run.router.schemaMismatch(), "the schema guard must not drop the row");
         assertEquals(0, run.router.blockedRows(), "no row may be blocked");
     }

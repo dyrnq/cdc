@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink.es;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,7 @@ import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.KeyEncoder;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.TableSchemaInfo;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
@@ -107,6 +109,31 @@ class EsDocumentsTest {
         String second = EsDocuments.idOf(record(OpType.INSERT, "", row()));
         assertEquals(first, second);
         assertEquals(40, first.length());
+    }
+
+    @Test
+    @DisplayName("two rows of a composite key do not share the identifier of their document")
+    void twoRowsDoNotShareTheIdentifier() throws Exception {
+        // the two rows of a composite key that a plain join of the values cannot tell apart
+        String first = KeyEncoder.encode(List.of("x|y", "z"));
+        String second = KeyEncoder.encode(List.of("x", "y|z"));
+
+        assertNotEquals(first, second, "two different rows must never have the same key");
+        assertNotEquals(
+                EsDocuments.idOf(record(OpType.INSERT, first, row())),
+                EsDocuments.idOf(record(OpType.INSERT, second, row())),
+                "two different rows must never share the identifier of their document");
+
+        // the bulk request carries the two identifiers
+        StringBuilder sb = new StringBuilder();
+        EsDocuments.append(sb, "demo.t_order", record(OpType.INSERT, first, row()), true, false);
+        EsDocuments.append(sb, "demo.t_order", record(OpType.INSERT, second, row()), true, false);
+        String[] lines = sb.toString().split("\n");
+        assertEquals(4, lines.length);
+        assertNotEquals(
+                MAPPER.readTree(lines[0]).path("index").path("_id").asText(),
+                MAPPER.readTree(lines[2]).path("index").path("_id").asText(),
+                "the two documents must not have the same identifier");
     }
 
     @Test

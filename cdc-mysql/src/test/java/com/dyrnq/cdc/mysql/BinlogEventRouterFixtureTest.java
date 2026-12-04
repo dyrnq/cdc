@@ -143,7 +143,7 @@ class BinlogEventRouterFixtureTest {
         assertEquals("new", insert.getRow().get("status"));
 
         // The primary key makes the message key
-        assertEquals("1", insert.getKey());
+        assertEquals("v2:i1:1", insert.getKey());
 
         // The event timestamp must be in milliseconds (the connector's EventHeaderV4Deserializer
         // has already multiplied it by 1000; multiplying it once more in the router would turn
@@ -170,8 +170,8 @@ class BinlogEventRouterFixtureTest {
         // The image before the change: it tells the sink which row the update replaces
         assertEquals(new java.math.BigDecimal("12345.6789"), update.getBefore().get("amount"));
         assertEquals("new", update.getBefore().get("status"));
-        assertEquals("1", update.getBeforeKey(), "the key before the change is the key of the old row");
-        assertEquals("1", update.getKey(), "the key of the message is the key of the row after the change");
+        assertEquals("v2:i1:1", update.getBeforeKey(), "the key before the change is the key of the old row");
+        assertEquals("v2:i1:1", update.getKey(), "the key of the message is the key of the row after the change");
     }
 
     @Test
