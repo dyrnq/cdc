@@ -25,7 +25,15 @@ public interface OffsetStore extends Closeable {
     /**
      * Reads the offset.
      *
-     * @return the offset, or {@code null} when there is none (or it is not usable)
+     * <p>An empty storage and a broken one are not the same: an empty storage is the first start
+     * of a capture (no offset has been written yet), a broken one is a failure that an operator
+     * has to look at. The storage therefore throws {@link OffsetStoreCorruptedException} when it
+     * holds a record that cannot be used, instead of answering "there is no offset": the capture
+     * would start at the current position of the source and skip every increment that was written
+     * in the meantime.
+     *
+     * @return the offset, or {@code null} when the storage holds none yet
+     * @throws OffsetStoreCorruptedException when the storage holds a record that cannot be used
      */
     BinlogOffset load();
 

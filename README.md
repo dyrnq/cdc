@@ -2142,6 +2142,14 @@ the one the previous leader had reached). So a shared storage that cannot be rea
 fast — the capture refuses to start, and in the HA mode the takeover fails and the replica stays a
 standby (it tries again).
 
+A shared storage that holds a record that cannot be **used** fails the same way: a row without a
+binlog file, a position that is not a number, a payload that cannot be parsed. Such a record is
+**not** read as "no offset yet" — the capture would start at the current position of the source
+and skip every increment of the window without a trace. The capture refuses to start instead, and
+an operator repairs the storage (copy the offset of a healthy replica over it, or delete it: the
+capture then starts at the current position of the source). The broken record is never overwritten
+by the capture itself: it is the evidence of what happened.
+
 The write of the offset fails loudly as well: the storage throws (like the shared ones do), the
 publisher retries the batch, and the offset does not move past a batch that is not on the disk.
 

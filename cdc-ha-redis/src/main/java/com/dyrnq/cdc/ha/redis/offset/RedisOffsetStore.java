@@ -2,10 +2,12 @@ package com.dyrnq.cdc.ha.redis.offset;
 
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 
@@ -43,6 +45,13 @@ import redis.clients.jedis.JedisPool;
  * <p>Because the epoch is only bumped by an atomic increment, it grows monotonically and two
  * candidates that try to take over at the same time cannot both win: the loser writes an offset
  * with a stale epoch and is fenced on its first write.
+ *
+ * <p><b>A record that cannot be used is not an empty hash</b>: a hash that holds nothing (or only
+ * the epoch of the term) means "no offset yet". A hash that holds a record that cannot be used (a
+ * position that is not a number, a file without a position) is a broken offset: the storage
+ * throws {@link OffsetStoreCorruptedException} and the capture fails fast. Answering "there is no
+ * offset" would make the capture start at the current position of the source and skip the
+ * increments of the window.
  */
 public class RedisOffsetStore implements OffsetStore {
 
@@ -109,10 +118,16 @@ public class RedisOffsetStore implements OffsetStore {
     /**
      * Reads the offset of this source.
      *
+     * <p>A hash that holds nothing (or only the epoch of the term) is the first start of this
+     * source: there is no offset yet. A hash that holds a record that <b>cannot be used</b> is
+     * not the same: the capture has to know that the offset was lost (it fails fast), instead of
+     * starting at the current position of the source and skipping the increments of the window.
+     *
      * @return the offset, or {@code null} when there is none yet
      * @throws IllegalStateException when the storage cannot be read: a failed read must not be
      *         mistaken for "there is no offset", otherwise the capture would restart from the
      *         current position of the server and silently skip the increment in between
+     * @throws OffsetStoreCorruptedException when the hash holds a record that cannot be used
      */
     @Override
     public BinlogOffset load() {
@@ -123,16 +138,27 @@ public class RedisOffsetStore implements OffsetStore {
             throw new IllegalStateException("Failed to read the offset from " + key + ": " + e.getMessage(), e);
         }
         if (stored == null || stored.isEmpty()) {
+            // nothing was written yet
             return null;
         }
         String file = stored.get(FIELD_FILE);
-        long position = parseLong(stored.get(FIELD_POSITION));
-        if (file == null || file.isBlank() || position <= 0) {
+        String positionText = stored.get(FIELD_POSITION);
+        if (file == null && positionText == null) {
+            // only the epoch of the term: the offset has not been written yet
             return null;
+        }
+        if (file == null || file.isBlank()) {
+            throw new OffsetStoreCorruptedException("the offset of " + sourceId + " in " + key
+                    + " cannot be used: the record does not hold a binlog file");
+        }
+        long position = parsePosition(positionText);
+        if (position <= 0) {
+            throw new OffsetStoreCorruptedException("the offset of " + sourceId + " in " + key
+                    + " cannot be used: the position of the file " + file + " is " + position);
         }
         BinlogOffset offset = new BinlogOffset(file, position);
         offset.setGtid(stored.getOrDefault(FIELD_GTID, ""));
-        offset.setEventTs(parseLong(stored.get(FIELD_EVENT_TS)));
+        offset.setEventTs(parseEventTs(stored.get(FIELD_EVENT_TS)));
         return offset;
     }
 
@@ -241,16 +267,45 @@ public class RedisOffsetStore implements OffsetStore {
     }
 
     /**
-     * @param value the value of a field
-     * @return the number, 0 when the field is missing or broken
+     * The position of the offset.
+     *
+     * <p>A position that is not a number is not a position: folding it into {@code 0} would make
+     * the storage answer "there is no offset" and the capture would start at the current position
+     * of the source, skipping the increments of the window.
+     *
+     * @param value the value of the field
+     * @return the position, 0 when the field is missing
+     * @throws OffsetStoreCorruptedException when the field holds something that is not a number
      */
-    private static long parseLong(String value) {
+    private static long parsePosition(String value) {
         if (value == null || value.isBlank()) {
             return 0L;
         }
         try {
             return Long.parseLong(value.trim());
         } catch (NumberFormatException e) {
+            throw new OffsetStoreCorruptedException(
+                    "the offset record holds a position that is not a number: " + value, e);
+        }
+    }
+
+    /**
+     * The timestamp of the last event.
+     *
+     * <p>It does not decide where the capture goes on: a value that cannot be read is only a
+     * warning, the offset itself is still usable.
+     *
+     * @param value the value of the field
+     * @return the timestamp, 0 when the field is missing or cannot be read
+     */
+    private static long parseEventTs(String value) {
+        if (value == null || value.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            LOG.log(Level.WARNING, "the offset record holds a timestamp that is not a number: " + value);
             return 0L;
         }
     }

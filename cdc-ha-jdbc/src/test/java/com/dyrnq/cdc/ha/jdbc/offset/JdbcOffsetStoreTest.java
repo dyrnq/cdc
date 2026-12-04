@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
@@ -18,6 +19,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import com.dyrnq.cdc.ha.jdbc.TestDatabases;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 
 /**
  * Tests of {@link JdbcOffsetStore}, the shared offset storage of a JDBC database.
@@ -245,5 +247,83 @@ class JdbcOffsetStoreTest {
         // a read failure must not be mistaken for "there is no offset yet"
         assertThrows(IllegalStateException.class, store::load);
         store.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the empty record of a term is not a broken offset")
+    void theEmptyRecordOfATermIsNotABrokenOffset(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        store.beginTerm();
+
+        assertNull(store.load(), "the term has not written an offset yet: there is no offset, nothing is broken");
+        store.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a record with a position that is not one is not an empty offset")
+    void aRecordWithABrokenPositionIsNotAnEmptyOffset(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        store.beginTerm();
+        breakTheRecord(database, "binlog_position = -1");
+
+        OffsetStoreCorruptedException e = assertThrows(OffsetStoreCorruptedException.class, store::load);
+
+        assertTrue(e.getMessage().contains("cannot be used"), e.getMessage());
+        store.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a record without a file is not an empty offset")
+    void aRecordWithoutAFileIsNotAnEmptyOffset(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        store.beginTerm();
+        breakTheRecord(database, "binlog_file = '', binlog_position = 4711");
+
+        assertThrows(OffsetStoreCorruptedException.class, store::load);
+        store.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the broken record is kept until the capture writes a new offset")
+    void theBrokenRecordIsKeptUntilTheFirstWrite(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        store.beginTerm();
+        breakTheRecord(database, "binlog_position = -1");
+
+        // the capture cannot read the offset any more: it has to know that the offset was lost
+        assertThrows(OffsetStoreCorruptedException.class, store::load);
+
+        // the capture starts from another position and writes it: the record is usable again
+        store.save(new BinlogOffset("mysql-bin.000004", 100));
+        BinlogOffset loaded = store.load();
+        assertNotNull(loaded);
+        assertEquals(100L, loaded.getPosition());
+        store.close();
+    }
+
+    /**
+     * Breaks the record of the source in the table of the offset.
+     *
+     * @param database the database
+     * @param values   the values of the broken record
+     */
+    private static void breakTheRecord(TestDatabases.Database database, String values) {
+        String qualified = "mysql".equals(database.name())
+                ? "`" + database.schema() + "`.`" + database.table() + "`"
+                : "\"" + database.schema() + "\".\"" + database.table() + "\"";
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement()) {
+            st.executeUpdate("UPDATE " + qualified + " SET " + values + " WHERE source_id = '" + TEST_SOURCE + "'");
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to break the record of the offset: " + e.getMessage(), e);
+        }
     }
 }

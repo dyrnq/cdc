@@ -15,6 +15,7 @@ import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -52,6 +53,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * <p>Because the epoch is only bumped by a successful compare-and-set, it grows monotonically and
  * two candidates that try to take over at the same time cannot both win: the loser writes an
  * offset with a stale epoch and is fenced on its first write.
+ *
+ * <p><b>A payload that cannot be read is not an empty node</b>: the payload of a term that has not
+ * written an offset yet is empty, and it means "no offset yet". A payload that cannot be parsed
+ * (or that holds an offset that cannot be used) is a broken offset: the storage throws
+ * {@link OffsetStoreCorruptedException} and the capture fails fast. Answering "there is no offset"
+ * would make the capture start at the current position of the source and skip the increments of
+ * the window.
+ *
+ * <p>The broken payload is <b>never overwritten</b>: a term cannot be started on top of it. The
+ * bytes that cannot be read are the evidence of the breakage, and an operator has to repair the
+ * node (or delete it) before the capture goes on.
  */
 public class ZkOffsetStore implements OffsetStore {
 
@@ -90,10 +102,16 @@ public class ZkOffsetStore implements OffsetStore {
     /**
      * Reads the offset of this source.
      *
+     * <p>A node that does not exist (or that holds nothing) is the first start of this source:
+     * there is no offset yet. A node that holds a payload that <b>cannot be used</b> is not the
+     * same: the capture has to know that the offset was lost (it fails fast), instead of starting
+     * at the current position of the source and skipping the increments of the window.
+     *
      * @return the offset, or {@code null} when there is none yet
      * @throws IllegalStateException when the storage cannot be read: a failed read must not be
      *         mistaken for "there is no offset", otherwise the capture would restart from the
      *         current position of the server and silently skip the increment in between
+     * @throws OffsetStoreCorruptedException when the node holds a payload that cannot be used
      */
     @Override
     public BinlogOffset load() {
@@ -105,9 +123,23 @@ public class ZkOffsetStore implements OffsetStore {
         } catch (Exception e) {
             throw new IllegalStateException("Failed to read the offset from " + offsetPath + ": " + e.getMessage(), e);
         }
-        ZkOffset stored = read(data);
-        if (stored == null || stored.file == null || stored.file.isBlank() || stored.position <= 0) {
+        if (data == null || data.length == 0) {
+            // the node is there but it holds nothing: there is no offset yet
             return null;
+        }
+        ZkOffset stored = read(data);
+        if (stored.isEmpty()) {
+            // the payload of a term that has not written an offset yet: there is no offset,
+            // and nothing was lost
+            return null;
+        }
+        if (stored.file == null || stored.file.isBlank()) {
+            throw new OffsetStoreCorruptedException(
+                    "the offset payload of " + offsetPath + " cannot be used: it does not hold a binlog file");
+        }
+        if (stored.position <= 0) {
+            throw new OffsetStoreCorruptedException("the offset payload of " + offsetPath + " cannot be used:"
+                    + " the position of the file " + stored.file + " is " + stored.position);
         }
         BinlogOffset offset = new BinlogOffset(stored.file, stored.position);
         offset.setGtid(stored.gtid == null ? "" : stored.gtid);
@@ -188,6 +220,9 @@ public class ZkOffsetStore implements OffsetStore {
             // The offset itself is kept: only the epoch is bumped. The new leader has to resume
             // from the position of the previous one, so clearing the payload here would make it
             // start from the current position of the server and skip the increment in between.
+            // A payload that cannot be read stops the term: it must not be overwritten here (the
+            // bytes of a broken payload are the evidence of the breakage, and the capture has to
+            // decide what happens - the policy of a corrupted offset).
             ZkOffset stored = read(data);
             long next = (stored == null ? 0L : stored.epoch) + 1;
             ZkOffset payload = new ZkOffset(
@@ -288,7 +323,9 @@ public class ZkOffsetStore implements OffsetStore {
 
     /**
      * @param data the payload of the znode
-     * @return the payload, or {@code null} when it is empty or broken
+     * @return the payload, or {@code null} when there is none
+     * @throws OffsetStoreCorruptedException when the payload cannot be read: it is not an empty
+     *         storage, it is a broken one, and it must not be overwritten
      */
     private ZkOffset read(byte[] data) {
         if (data == null || data.length == 0) {
@@ -298,7 +335,8 @@ public class ZkOffsetStore implements OffsetStore {
             return mapper.readValue(data, ZkOffset.class);
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to read the offset payload: " + e.getMessage(), e);
-            return null;
+            throw new OffsetStoreCorruptedException(
+                    "the offset payload of " + offsetPath + " cannot be read: " + e.getMessage(), e);
         }
     }
 

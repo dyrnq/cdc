@@ -2,16 +2,20 @@ package com.dyrnq.cdc.capture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 
 /**
  * The position a capture starts from.
@@ -225,6 +229,86 @@ class StartPositionTest {
 
         assertTrue(e.getMessage().contains("offset-corrupt-policy"), "the operator has to know what to do");
         assertTrue(e.getMessage().contains("the offset file is corrupted"), "the operator has to know what is broken");
+    }
+
+    @Test
+    @DisplayName("a storage that holds a broken offset stops the startup instead of starting at the current position")
+    void aBrokenOffsetStopsTheStartup() {
+        MySqlSourceConfig sourceConfig = config(null);
+        CaptureConfig captureConfig = new CaptureConfig();
+
+        IllegalStateException e = assertThrows(
+                IllegalStateException.class,
+                () -> CaptureService.decideFromStorage(
+                        new RecordingOffsetStore(new ArrayList<>(), true, false),
+                        captureConfig.effectiveOffsetCorruptPolicy(),
+                        sourceConfig,
+                        () -> new BinlogOffset("mysql-bin.000001", 4L)));
+
+        assertTrue(e.getMessage().contains("offset-corrupt-policy"), "the operator has to know what to do");
+        assertNull(sourceConfig.getBinlogFilename(), "the capture did not start at a position of the source");
+    }
+
+    @Test
+    @DisplayName("a shared storage that holds a broken offset stops the startup, whatever the policy is")
+    void aSharedBrokenOffsetStopsTheStartup() {
+        MySqlSourceConfig sourceConfig = config(null);
+
+        IllegalStateException e = assertThrows(
+                IllegalStateException.class,
+                () -> CaptureService.decideFromStorage(
+                        new RecordingOffsetStore(new ArrayList<>(), true, true),
+                        CaptureConfig.OffsetCorruptPolicy.EARLIEST,
+                        sourceConfig,
+                        () -> new BinlogOffset("mysql-bin.000001", 4L)));
+
+        assertTrue(e.getMessage().contains("offset storage of the group is corrupted"), e.getMessage());
+        assertTrue(e.getMessage().contains("Repair the offset storage"), "the operator has to know what to do");
+        assertNull(sourceConfig.getBinlogFilename(), "the capture did not start at a position of the source");
+    }
+
+    @Test
+    @DisplayName("the policy 'earliest' decides the position of a broken offset")
+    void theEarliestPolicyDecidesThePositionOfABrokenOffset() {
+        MySqlSourceConfig sourceConfig = config(null);
+
+        CaptureService.OffsetDecision decision = CaptureService.decideFromStorage(
+                new RecordingOffsetStore(new ArrayList<>(), true, false),
+                CaptureConfig.OffsetCorruptPolicy.EARLIEST,
+                sourceConfig,
+                () -> new BinlogOffset("mysql-bin.000001", 4L));
+
+        assertEquals("mysql-bin.000001", sourceConfig.getBinlogFilename());
+        assertEquals(4L, sourceConfig.getBinlogPosition());
+        assertNotNull(decision.description());
+        assertNull(decision.saved(), "a broken offset cannot be resumed from");
+    }
+
+    @Test
+    @DisplayName("the policy 'latest' goes on at the current position of the source")
+    void theLatestPolicyGoesOnAtTheCurrentPosition() {
+        MySqlSourceConfig sourceConfig = config(null);
+
+        CaptureService.OffsetDecision decision = CaptureService.decideFromStorage(
+                new RecordingOffsetStore(new ArrayList<>(), true, false),
+                CaptureConfig.OffsetCorruptPolicy.LATEST,
+                sourceConfig,
+                () -> new BinlogOffset("mysql-bin.000001", 4L));
+
+        assertNull(decision.saved(), "there is no offset to resume from");
+        assertNull(decision.description(), "the resolution continues: the source is asked for its current position");
+        assertNull(sourceConfig.getBinlogFilename());
+    }
+
+    @Test
+    @DisplayName("the offset is read before the term of the leadership is started")
+    void theOffsetIsReadBeforeTheTermStarts() {
+        List<String> calls = new ArrayList<>();
+        OffsetStore store = new RecordingOffsetStore(calls, false, true);
+
+        CaptureService.startTerm(store, store::load);
+
+        assertEquals(List.of("load", "beginTerm"), calls, "a term would write over a broken offset");
     }
 
     @Test
@@ -479,5 +563,57 @@ class StartPositionTest {
         assertTrue(url.startsWith("jdbc:mysql://"), url);
         assertTrue(url.contains("?connectTimeout="), url);
         assertTrue(url.contains("&socketTimeout="), url);
+    }
+
+    /**
+     * A storage that records what the capture does with it.
+     *
+     * <p>It can also hold an offset that cannot be used: the capture is told about it instead of
+     * reading an empty storage. It can be shared (the offset of a group of replicas) or not (the
+     * offset of a single process).
+     */
+    private static final class RecordingOffsetStore implements OffsetStore {
+
+        private final List<String> calls;
+
+        private final boolean broken;
+
+        private final boolean shared;
+
+        private RecordingOffsetStore(List<String> calls, boolean broken, boolean shared) {
+            this.calls = calls;
+            this.broken = broken;
+            this.shared = shared;
+        }
+
+        @Override
+        public BinlogOffset load() {
+            calls.add("load");
+            if (broken) {
+                throw new OffsetStoreCorruptedException("the offset of the source cannot be used");
+            }
+            return null;
+        }
+
+        @Override
+        public void save(BinlogOffset offset) {
+            calls.add("save");
+        }
+
+        @Override
+        public long beginTerm() {
+            calls.add("beginTerm");
+            return 1L;
+        }
+
+        @Override
+        public String type() {
+            return "test";
+        }
+
+        @Override
+        public boolean shared() {
+            return shared;
+        }
     }
 }

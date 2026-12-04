@@ -217,7 +217,12 @@ public class CaptureService implements LifecycleBean {
             startHaMode(sourceConfig);
         } else {
             this.offsetStore = config.offsetPersist ? createOffsetStore(sourceConfig) : null;
-            resolveStartPosition(sourceConfig);
+            if (this.offsetStore != null) {
+                // There is only one writer, so the term is started right away
+                startTerm(this.offsetStore, () -> resolveStartPosition(sourceConfig));
+            } else {
+                resolveStartPosition(sourceConfig);
+            }
             startPipeline(sourceConfig);
         }
     }
@@ -314,9 +319,11 @@ public class CaptureService implements LifecycleBean {
             return;
         }
         try {
-            long epoch = offsetStore.beginTerm();
             MySqlSourceConfig sourceConfig = config.toSourceConfig();
-            resolveStartPosition(sourceConfig);
+            // The offset is read before the term is started: a storage that holds a broken offset
+            // must not be written to before the policy of a corrupted offset has been applied
+            // (the term of the ZooKeeper storage writes the payload of the offset).
+            long epoch = startTerm(offsetStore, () -> resolveStartPosition(sourceConfig));
             this.leader = true;
             startPipeline(sourceConfig);
             LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
@@ -527,14 +534,14 @@ public class CaptureService implements LifecycleBean {
     /**
      * Creates the offset storage of the single instance mode.
      *
+     * <p>The term is not started here: the start position is resolved first, so that a storage
+     * that holds a broken offset is seen before anything is written to it.
+     *
      * @param sourceConfig the source configuration
      * @return the storage
      */
     private OffsetStore createOffsetStore(MySqlSourceConfig sourceConfig) {
-        OffsetStore store = newOffsetStore(sourceConfig);
-        // there is only one writer, so the term is started right away
-        store.beginTerm();
-        return store;
+        return newOffsetStore(sourceConfig);
     }
 
     /**
@@ -651,25 +658,15 @@ public class CaptureService implements LifecycleBean {
      * @param sourceConfig the source configuration
      */
     private void resolveStartPosition(MySqlSourceConfig sourceConfig) {
-        BinlogOffset saved = null;
-        String corruption = null;
-        try {
-            saved = loadStoredOffset();
-        } catch (OffsetStoreCorruptedException e) {
-            // The storage holds an offset that cannot be used. It is not an empty storage: the
-            // capture does not start at the current position of the source on its own, that would
-            // skip every increment that was written in the meantime. The policy decides.
-            corruption = e.getMessage();
+        OffsetStore store = this.offsetStore;
+        OffsetDecision decision = decideFromStorage(
+                store, effectiveOffsetCorruptPolicy(), sourceConfig, () -> earliestServerOffset(sourceConfig));
+        if (decision.description() != null) {
+            // the policy has decided where the capture starts
+            this.startOffsetDesc = decision.description();
+            return;
         }
-        if (corruption != null) {
-            String description = applyCorruptPolicy(sourceConfig, corruption);
-            if (description != null) {
-                // the policy has decided where the capture starts
-                this.startOffsetDesc = description;
-                return;
-            }
-        }
-        String description = resolveStartPosition(sourceConfig, saved);
+        String description = resolveStartPosition(sourceConfig, decision.saved());
         if (description == null) {
             // nothing is configured and nothing is stored: the capture starts at the current
             // position of the source, which is on the source by definition
@@ -958,14 +955,11 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
-     * Applies the policy of a corrupted offset storage.
+     * The policy of a corrupted offset, with a warning when the configuration does not know it.
      *
-     * @param sourceConfig the source configuration (it is updated with the resolved position)
-     * @param corruption   the reason the storage could not be read
-     * @return the description of the position, {@code null} when the normal resolution continues
-     *         (the {@code latest} policy)
+     * @return the policy
      */
-    private String applyCorruptPolicy(MySqlSourceConfig sourceConfig, String corruption) {
+    private CaptureConfig.OffsetCorruptPolicy effectiveOffsetCorruptPolicy() {
         String configured = config.offsetCorruptPolicy;
         CaptureConfig.OffsetCorruptPolicy policy = config.effectiveOffsetCorruptPolicy();
         if (configured != null
@@ -974,7 +968,84 @@ public class CaptureService implements LifecycleBean {
             LOG.warning("The offset-corrupt-policy is unknown (" + configured + "): the policy '"
                     + policy.name().toLowerCase(Locale.ROOT) + "' is applied");
         }
-        return applyCorruptPolicy(policy, corruption, sourceConfig, () -> earliestServerOffset(sourceConfig));
+        return policy;
+    }
+
+    /**
+     * The decision of the offset storage: where the capture starts from.
+     *
+     * @param saved       the offset of the storage, {@code null} when there is none
+     * @param description the description of the position, {@code null} when the resolution
+     *                    continues (the capture asks the source for its current position)
+     */
+    record OffsetDecision(BinlogOffset saved, String description) {}
+
+    /**
+     * Reads the offset of the storage, or applies the policy of a corrupted offset.
+     *
+     * <p>A storage that holds an offset that cannot be used is <b>not</b> an empty storage: the
+     * capture does not start at the current position of the source on its own, that would skip
+     * every increment that was written in the meantime.
+     *
+     * <p>A <b>shared</b> storage holds the offset of the whole group of replicas: no replica of
+     * the group may decide on its own to replay everything (the oldest binlog file of the source)
+     * or to skip the window (the current position of the source). The capture fails fast and an
+     * operator repairs the storage. The policy of a corrupted offset
+     * ({@code cdc.capture.offset-corrupt-policy}) applies to the file storage, the one of a single
+     * process.
+     *
+     * @param store         the storage ({@code null} when the capture has none)
+     * @param policy        the policy of a corrupted offset
+     * @param sourceConfig  the source configuration (the policy updates it with the position it
+     *                      decides)
+     * @param earliestOffset reads the oldest binlog file of the source
+     * @return the decision
+     * @throws IllegalStateException when the storage holds an offset that cannot be used and the
+     *         capture does not start
+     */
+    static OffsetDecision decideFromStorage(
+            OffsetStore store,
+            CaptureConfig.OffsetCorruptPolicy policy,
+            MySqlSourceConfig sourceConfig,
+            Supplier<BinlogOffset> earliestOffset) {
+        if (store == null) {
+            return new OffsetDecision(null, null);
+        }
+        try {
+            return new OffsetDecision(store.load(), null);
+        } catch (OffsetStoreCorruptedException e) {
+            if (store.shared()) {
+                // The offset of the whole group is broken: no replica of the group may decide to
+                // replay everything or to skip the window. The capture fails fast.
+                throw new IllegalStateException("The offset storage of the group is corrupted ("
+                        + e.getMessage() + "): the capture does not start, the increments that were written in the"
+                        + " meantime would be lost otherwise. Repair the offset storage (copy the offset of a healthy"
+                        + " replica over it) or delete it: the capture then starts at the current position of the"
+                        + " source.");
+            }
+            // The offset of a single process is broken: the policy decides what happens, and the
+            // default one refuses to start.
+            String description = applyCorruptPolicy(policy, e.getMessage(), sourceConfig, earliestOffset);
+            return new OffsetDecision(null, description);
+        }
+    }
+
+    /**
+     * Resolves the start position and starts the term of the leadership.
+     *
+     * <p>The order matters: the offset is read <b>before</b> the term is started. A storage that
+     * holds a broken offset must not be written to before the policy of a corrupted offset has been
+     * applied: the term of the ZooKeeper storage writes the payload of the offset, and that would
+     * replace the broken payload with an empty one - the capture would read an empty storage
+     * afterwards and start at the current position of the source.
+     *
+     * @param store         the storage
+     * @param startPosition resolves the start position (it reads the storage)
+     * @return the epoch of the term
+     */
+    static long startTerm(OffsetStore store, Runnable startPosition) {
+        startPosition.run();
+        return store.beginTerm();
     }
 
     /**
@@ -985,6 +1056,9 @@ public class CaptureService implements LifecycleBean {
      * the source (everything is replayed). {@code latest} starts at the current position of the
      * source - the increments of the window are lost, which is why it has to be chosen
      * explicitly.
+     *
+     * <p>The two policies that go on start the capture from another position: the record that
+     * cannot be read is replaced by the first offset that is written.
      *
      * @param policy         the policy
      * @param corruption     the reason the storage could not be read
@@ -1138,19 +1212,6 @@ public class CaptureService implements LifecycleBean {
             return configured;
         }
         return merged;
-    }
-
-    /**
-     * Reads the offset of the storage.
-     *
-     * @return the offset, {@code null} when there is no storage or no offset in it
-     * @throws OffsetStoreCorruptedException when the storage holds an offset that cannot be read
-     */
-    private BinlogOffset loadStoredOffset() {
-        if (offsetStore == null) {
-            return null;
-        }
-        return offsetStore.load();
     }
 
     /**

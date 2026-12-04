@@ -1,11 +1,13 @@
 package com.dyrnq.cdc.ha.zookeeper.offset;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +25,7 @@ import com.dyrnq.cdc.ha.zookeeper.ZkOptions;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 
 /**
  * Tests of {@link ZkOffsetStore}, the shared offset storage of ZooKeeper.
@@ -202,6 +205,94 @@ class ZkOffsetStoreTest {
         List<ACL> acl = ZkAcls.of(unreachable);
         try (ZkOffsetStore store = new ZkOffsetStore(ZkClients.create(unreachable, acl), TEST_PATH, SOURCE_ID, acl)) {
             assertThrows(IllegalStateException.class, store::load);
+        }
+    }
+
+    @Test
+    @DisplayName("a payload that cannot be read is not an empty offset")
+    void aPayloadThatCannotBeReadIsNotAnEmptyOffset() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+        writeThePayload("this is not a payload".getBytes(StandardCharsets.UTF_8));
+
+        try (ZkOffsetStore store = store()) {
+            OffsetStoreCorruptedException e = assertThrows(OffsetStoreCorruptedException.class, store::load);
+            assertTrue(e.getMessage().contains("cannot be read"), e.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a term does not overwrite a payload that cannot be read")
+    void aTermDoesNotOverwriteABrokenPayload() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+        byte[] broken = "this is not a payload".getBytes(StandardCharsets.UTF_8);
+        writeThePayload(broken);
+
+        try (ZkOffsetStore store = store()) {
+            // the term cannot be started on top of a payload that cannot be read: the bytes of the
+            // payload are the evidence of the breakage
+            assertThrows(OffsetStoreCorruptedException.class, store::beginTerm);
+            assertArrayEquals(broken, readThePayload(), "the broken payload must not be overwritten");
+        }
+    }
+
+    @Test
+    @DisplayName("the payload of a term that has not saved anything is not a broken offset")
+    void thePayloadOfATermIsNotABrokenOffset() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            store.beginTerm();
+
+            assertNull(store.load(), "the term has not written an offset yet: there is no offset, nothing is broken");
+        }
+    }
+
+    @Test
+    @DisplayName("the broken payload is repaired by the deletion of the node")
+    void theBrokenPayloadIsRepairedByTheDeletionOfTheNode() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+        writeThePayload("this is not a payload".getBytes(StandardCharsets.UTF_8));
+
+        try (ZkOffsetStore store = store()) {
+            assertThrows(OffsetStoreCorruptedException.class, store::beginTerm);
+
+            // the operator repairs the node: the capture starts over from the current position of
+            // the source, and the term can be started again
+            admin.delete().forPath(TEST_PATH);
+            store.beginTerm();
+            store.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded);
+            assertEquals(45678L, loaded.getPosition());
+        }
+    }
+
+    /**
+     * Writes a payload into the node of the offset, as if something else had written it.
+     *
+     * @param payload the bytes of the payload
+     */
+    private static void writeThePayload(byte[] payload) {
+        try {
+            try {
+                admin.create().creatingParentsIfNeeded().forPath(TEST_PATH, payload);
+            } catch (org.apache.zookeeper.KeeperException.NodeExistsException e) {
+                admin.setData().forPath(TEST_PATH, payload);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("failed to write the payload of the offset: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * @return the bytes of the payload of the node of the offset
+     */
+    private static byte[] readThePayload() {
+        try {
+            return admin.getData().forPath(TEST_PATH);
+        } catch (Exception e) {
+            throw new IllegalStateException("failed to read the payload of the offset: " + e.getMessage(), e);
         }
     }
 }

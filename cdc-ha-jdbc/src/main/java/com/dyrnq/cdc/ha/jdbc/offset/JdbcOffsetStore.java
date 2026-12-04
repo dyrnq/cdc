@@ -14,6 +14,7 @@ import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 
 /**
  * Shared offset storage: one row per source in a table of a JDBC database.
@@ -49,6 +50,13 @@ import com.dyrnq.cdc.spi.offset.OffsetStore;
  * <p>The table lives in its own schema (the metadata of the capture job does not belong into the
  * schema of the captured data). The connection itself has no default database, so the table is
  * always addressed with its fully qualified name.
+ *
+ * <p><b>A row that cannot be used is not an empty table</b>: the row that the term creates is
+ * empty (no binlog file, no position), and it means "no offset yet". A row that holds something
+ * else that cannot be used (a file without a position, a position that is not a number) is a
+ * broken offset: the storage throws {@link OffsetStoreCorruptedException} and the capture fails
+ * fast. Answering "there is no offset" would make the capture start at the current position of
+ * the source and skip the increments of the window.
  */
 public class JdbcOffsetStore implements OffsetStore {
 
@@ -114,8 +122,14 @@ public class JdbcOffsetStore implements OffsetStore {
     /**
      * Reads the offset of this source.
      *
+     * <p>A missing row is the first start of this source: there is no offset yet. A row that
+     * <b>cannot be used</b> is not the same: the capture has to know that the offset was lost
+     * (it fails fast), instead of starting at the current position of the source and skipping the
+     * increments of the window.
+     *
      * @return the offset, or {@code null} when there is none yet
      * @throws IllegalStateException when the offset cannot be read (a missing row is not a failure)
+     * @throws OffsetStoreCorruptedException when the row holds a record that cannot be used
      */
     @Override
     public BinlogOffset load() {
@@ -130,16 +144,29 @@ public class JdbcOffsetStore implements OffsetStore {
                 ps.setString(1, sourceId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) {
+                        // no row at all: this source has never been captured
                         return null;
                     }
                     String name = rs.getString(1);
                     long position = rs.getLong(2);
-                    if (name == null || name.isBlank() || position <= 0) {
-                        return null;
+                    String gtid = rs.getString(3);
+                    long eventTs = rs.getLong(4);
+                    if (name == null || name.isBlank()) {
+                        if (position == 0 && (gtid == null || gtid.isBlank()) && eventTs <= 0) {
+                            // the row of a term that has not written an offset yet: there is no
+                            // offset, and nothing was lost
+                            return null;
+                        }
+                        throw new OffsetStoreCorruptedException("the offset of " + sourceId + " in " + table
+                                + " cannot be used: the row does not hold a binlog file");
+                    }
+                    if (position <= 0) {
+                        throw new OffsetStoreCorruptedException("the offset of " + sourceId + " in " + table
+                                + " cannot be used: the position of the file " + name + " is " + position);
                     }
                     BinlogOffset offset = new BinlogOffset(name, position);
-                    offset.setGtid(rs.getString(3) == null ? "" : rs.getString(3));
-                    offset.setEventTs(rs.getLong(4));
+                    offset.setGtid(gtid == null ? "" : gtid);
+                    offset.setEventTs(eventTs);
                     return offset;
                 }
             }

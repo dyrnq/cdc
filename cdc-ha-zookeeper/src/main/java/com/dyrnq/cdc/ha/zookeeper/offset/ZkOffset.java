@@ -56,4 +56,17 @@ public final class ZkOffset {
         this.gtid = gtid;
         this.eventTs = eventTs;
     }
+
+    /**
+     * Whether the payload holds an offset.
+     *
+     * <p>The payload of a term that has not written an offset yet is empty: it holds no file, no
+     * position, no GTID and no timestamp. That is not a broken offset, it is the first start of a
+     * capture.
+     *
+     * @return whether the payload is the empty one of a term that has not saved anything yet
+     */
+    public boolean isEmpty() {
+        return (file == null || file.isBlank()) && position == 0 && (gtid == null || gtid.isBlank()) && eventTs <= 0;
+    }
 }

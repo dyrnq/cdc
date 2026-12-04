@@ -22,6 +22,7 @@ import com.dyrnq.cdc.ha.redis.RedisOptions;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
@@ -203,6 +204,72 @@ class RedisOffsetStoreTest {
             store.save(null);
             store.save(new BinlogOffset("", 0L));
             assertNull(store.load());
+        }
+    }
+
+    @Test
+    @DisplayName("a record with a position that is not a number is not an empty offset")
+    void aRecordWithABrokenPositionIsNotAnEmptyOffset() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+        writeTheRecord(Map.of("file", "mysql-bin.000001", "position", "broken"));
+
+        try (RedisOffsetStore store = store()) {
+            OffsetStoreCorruptedException e = assertThrows(OffsetStoreCorruptedException.class, store::load);
+            assertTrue(e.getMessage().contains("not a number"), e.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a record without a position is not an empty offset")
+    void aRecordWithoutAPositionIsNotAnEmptyOffset() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+        writeTheRecord(Map.of("file", "mysql-bin.000001"));
+
+        try (RedisOffsetStore store = store()) {
+            assertThrows(OffsetStoreCorruptedException.class, store::load);
+        }
+    }
+
+    @Test
+    @DisplayName("the record of a term that has not saved anything is not a broken offset")
+    void theRecordOfATermIsNotABrokenOffset() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore store = store()) {
+            store.beginTerm();
+
+            assertNull(store.load(), "the term has not written an offset yet: there is no offset, nothing is broken");
+        }
+    }
+
+    @Test
+    @DisplayName("the broken record is kept until the capture writes a new offset")
+    void theBrokenRecordIsKeptUntilTheFirstWrite() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+        writeTheRecord(Map.of("file", "mysql-bin.000001", "position", "broken"));
+
+        try (RedisOffsetStore store = store()) {
+            // the capture cannot read the offset any more: it has to know that the offset was lost
+            assertThrows(OffsetStoreCorruptedException.class, store::load);
+
+            // the capture starts from another position and writes it: the record is usable again
+            store.beginTerm();
+            store.save(new BinlogOffset("mysql-bin.000004", 100L));
+            BinlogOffset loaded = store.load();
+            assertNotNull(loaded);
+            assertEquals(100L, loaded.getPosition());
+        }
+    }
+
+    /**
+     * Writes a record of the offset into the hash, as if something else had written it.
+     *
+     * @param fields the fields of the record
+     */
+    private static void writeTheRecord(Map<String, String> fields) {
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.hset(prefix + "cdc:offset:" + SOURCE_ID, fields);
         }
     }
 
