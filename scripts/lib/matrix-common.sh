@@ -207,16 +207,88 @@ CREATE TABLE $DB.$TABLE (
 SQL
 }
 
+# Whether the source knows the plugin caching_sha2_password: source_knows_caching_sha2
+#
+# The plugin came with MySQL 8.0. A server before that does not know it at all, and the account
+# of the capture keeps the plugin of the server there (mysql_native_password).
+#
+# The plugin is looked for in the plugins of the server: a plugin that is installed but disabled
+# (mysql_native_password is disabled by default in 8.4) cannot authenticate anybody.
+source_knows_caching_sha2() {
+  mysql_root -N -B -e "SHOW PLUGINS;" 2>/dev/null \
+    | awk -F '\t' '$1 == "caching_sha2_password" && $2 == "ACTIVE" { found = 1 } END { exit(found ? 0 : 1) }'
+}
+
+# The plugin of the account of the capture: capture_account_plugin
+#
+# The plugin is the one of the account in the table of the users of the server (an empty string
+# when the account is not there).
+capture_account_plugin() {
+  mysql_root -N -B -e "SELECT plugin FROM mysql.user WHERE user = '$CDC_USER' AND host = '%';" \
+    2>/dev/null | head -1 | tr -d '\r'
+}
+
 # The account of the capture: it reads the binlog and it writes the shared offset of the HA mode.
 prepare_account() {
   mysql_root <<SQL
 CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
 GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
 SQL
+  # The plugin of the account is named, so that the test does not depend on the default of the
+  # server: caching_sha2_password is the plugin of MySQL 8.0 (and the only one of 9.x), and a
+  # server before 8.0 does not know it (the account keeps the plugin of the server there).
+  #
+  # The password is set again as well: the account may be left over from a run that used another
+  # password, and the CREATE USER of above does not change the account that is already there.
+  if source_knows_caching_sha2; then
+    mysql_root -e "ALTER USER '$CDC_USER'@'%' IDENTIFIED WITH caching_sha2_password BY '$CDC_PASSWORD';"
+  else
+    mysql_root -e "ALTER USER '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';"
+  fi
   # the schema of the shared offset tables of the jdbc backend
   mysql_root -e "CREATE DATABASE IF NOT EXISTS cdc;"
   mysql_root -e "GRANT SELECT, INSERT, UPDATE ON cdc.* TO '$CDC_USER'@'%';" 2>/dev/null || true
   mysql_root -e "FLUSH PRIVILEGES;"
+}
+
+# The authentication of the account of the capture is verified: verify_capture_auth
+#
+# The capture talks to the source with its own protocol stack (the connector of the binlog) and
+# reads the metadata of the tables with a JDBC connection. Neither of them uses TLS in the test,
+# so the account authenticates with caching_sha2_password: the handshake of that plugin needs the
+# public key of the server, and the server has to be able to give it.
+#
+# The two checks are the ones of a source of 8.0 and later: the plugin of the account is
+# caching_sha2_password, and the server generates the keys of the RSA when it has to.
+#
+# A source before 8.0 does not know the plugin: the account keeps the plugin of the server, and
+# there is nothing to verify then.
+verify_capture_auth() {
+  if ! source_knows_caching_sha2; then
+    info "the source does not know caching_sha2_password: the account of the capture keeps the plugin of the server"
+    return 0
+  fi
+
+  local plugin
+  plugin=$(capture_account_plugin)
+  if [ "$plugin" = "caching_sha2_password" ]; then
+    pass "the account of the capture authenticates with caching_sha2_password" \
+         "the plugin of $CDC_USER is $plugin"
+  else
+    fail "the account of the capture does not authenticate with caching_sha2_password" \
+         "the plugin of $CDC_USER is ${plugin:-unknown}"
+  fi
+
+  local rsa
+  rsa=$(mysql_root -N -B -e "SELECT @@global.caching_sha2_password_auto_generate_rsa_keys;" \
+    2>/dev/null | head -1 | tr -d '\r')
+  if [ "$rsa" = "1" ] || [ "$rsa" = "ON" ]; then
+    pass "the source gives its public key to the clients of caching_sha2_password" \
+         "caching_sha2_password_auto_generate_rsa_keys is $rsa"
+  else
+    fail "the source does not give its public key to the clients of caching_sha2_password" \
+         "caching_sha2_password_auto_generate_rsa_keys is ${rsa:-unknown}"
+  fi
 }
 
 # Creates the table of the shared offset of the jdbc backend of the HA mode.

@@ -2517,6 +2517,18 @@ The continuous integration runs the matrix against the 8.0 and the 8.4 (the pair
 pull request, the whole matrix every night) and the key combinations against the 9.7 and the 5.7:
 the two last versions are there to catch the gaps of a version, not to cover the matrix again.
 
+### The authentication of the capture
+
+The capture connects to the source without TLS, so the account of the capture authenticates with
+`caching_sha2_password` (the plugin of MySQL 8.0 and later, and the only one of 9.x): the
+handshake of that plugin exchanges the public key of the server, and the server has to be able to
+give it. The matrix names the plugin of the account explicitly instead of taking the default of
+the server, and every cell checks two things: the plugin of the account is `caching_sha2_password`,
+and the source generates the keys of the RSA
+(`caching_sha2_password_auto_generate_rsa_keys`). A source before 8.0 does not know the plugin:
+the account keeps the plugin of the server (`mysql_native_password`) there, and the cell does not
+check the authentication.
+
 ### The faults of the cells
 
 The cells of a run share the source and the queue, so a fault on the server itself would break the

@@ -787,6 +787,10 @@ run_cell() {
   log "the fixture of the cell $cell"
   prepare_source
   prepare_account
+  # The authentication of the account of the capture is checked before anything else: the capture
+  # connects to the source without TLS, so the account has to authenticate with the plugin of
+  # MySQL 8.0 (caching_sha2_password).
+  verify_capture_auth
   ha_prepare "$ha"
   if [ "$ha" = "jdbc" ]; then
     # The table of the shared offset is created by the test: the account of the capture may not
