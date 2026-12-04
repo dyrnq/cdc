@@ -296,8 +296,16 @@ mkdir -p "$LIB_JDBC" "$LIB_PG" "$LIB_CAPTURE"
 
 # The client of MySQL: the password is in the environment, so that the client does not warn
 # about it on the command line.
+#
+# The client always speaks UTF-8, and it says it with a statement: the option
+# --default-character-set=utf8mb4 is not enough, because the client of MySQL 8.0 asks for the
+# collation of its own utf8mb4 (utf8mb4_0900_ai_ci), and a server of MySQL 5.7 does not know it
+# - the client then stays in latin1, the default of that server, and the text of the rows is
+# written twice encoded. The statement names the charset, so that the server resolves it to the
+# collation it knows.
 mysql_root() {
-  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" "$@"
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" \
+    --init-command="SET NAMES utf8mb4" "$@"
 }
 
 # The client of PostgreSQL: the binary of the host when it is installed, the one of the
@@ -951,9 +959,10 @@ log "inserting the rows of the text of the Asian languages"
 # the text of the third one is latin1: the bytes of those two columns are not valid UTF-8, so a
 # capture that decodes every text as UTF-8 loses them (they land as U+FFFD).
 #
-# The client is told to speak utf8mb4, so that the literals of the statement are the text of the
-# script: the server converts them into the charset of the column that receives them.
-mysql_root --default-character-set=utf8mb4 "$DB" -e "
+# The client is told to speak utf8mb4 (see mysql_root), so that the literals of the statement are
+# the text of the script: the server converts them into the charset of the column that receives
+# them.
+mysql_root "$DB" -e "
   INSERT INTO $CJK_TABLE(lang, txt, gbk_txt, latin_txt) VALUES
     ('zh','中文测试-订单-张三','中文订单','café'),
     ('ja','日本語テスト-注文-田中','日本订单','naïve'),
@@ -1418,13 +1427,13 @@ fi
 # into UTF-8 first: that is what the capture does with it (the text of a gbk column is the
 # Chinese in GBK, and it lands as UTF-8).
 log "comparing the text of the Asian languages with the text of the destinations"
-CJK_SOURCE=$(mysql_root --default-character-set=utf8mb4 -N -B "$DB" -e "
+CJK_SOURCE=$(mysql_root -N -B "$DB" -e "
   SELECT CONCAT_WS('|', id, lang,
          HEX(CONVERT(txt USING utf8mb4)),
          HEX(CONVERT(gbk_txt USING utf8mb4)),
          HEX(CONVERT(latin_txt USING utf8mb4)))
   FROM $CJK_TABLE ORDER BY id;")
-CJK_MYSQL=$(mysql_root --default-character-set=utf8mb4 -N -B "$DEST" -e "
+CJK_MYSQL=$(mysql_root -N -B "$DEST" -e "
   SELECT CONCAT_WS('|', id, lang, HEX(txt), HEX(gbk_txt), HEX(latin_txt))
   FROM $CJK_TABLE ORDER BY id;")
 CJK_PG=$(psql_root -t -A -c "

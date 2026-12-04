@@ -90,9 +90,9 @@ sink_dest_rows() {
       # the log landing has no destination: its rows are in the log of the sink
       ;;
     jdbc)
-      # the client speaks UTF-8 whatever the locale of the host is: the text of a row is compared
-      # byte by byte with the text of the source
-      mysql_root --default-character-set=utf8mb4 -N -B "$DEST" -e "
+      # the client speaks UTF-8 whatever the version of the source is (see mysql_at): the text of
+      # a row is compared byte by byte with the text of the source
+      mysql_root -N -B "$DEST" -e "
         SELECT id, id, order_no, amount, qty, COALESCE(note,'NULL')
         FROM $TABLE ORDER BY id;"
       ;;

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.SQLException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.BinlogOffset;
@@ -123,13 +124,60 @@ class StartPositionTest {
     }
 
     @Test
-    @DisplayName("a stored GTID set switches the mode when the configuration has none")
-    void theStoredGtidSetSwitchesTheMode() {
+    @DisplayName("a stored GTID set does not switch the mode: the mode follows the configuration")
+    void theStoredGtidSetDoesNotSwitchTheMode() {
         MySqlSourceConfig config = config(null);
 
-        CaptureService.resolveStartPosition(config, stored("binlog.000004", 25969, "uuid:1-20"));
+        String description = CaptureService.resolveStartPosition(config, stored("binlog.000004", 25969, "uuid:1-20"));
 
-        assertEquals("uuid:1-20", config.getGtidSet());
+        assertNull(config.getGtidSet(), "the GTID mode would ask the server for the whole history again");
+        assertEquals("binlog.000004:25969 (resume)", description);
+        assertEquals("binlog.000004", config.getBinlogFilename());
+        assertEquals(25969L, config.getBinlogPosition());
+    }
+
+    @Test
+    @DisplayName("the position of the source is read with the statement that it knows")
+    void thePositionIsReadWithTheNewStatement() {
+        BinlogOffset offset = CaptureService.readCurrentOffset(
+                sql -> "SHOW BINARY LOG STATUS".equals(sql) ? new BinlogOffset("binlog.000009", 4711L) : null);
+
+        assertEquals("binlog.000009", offset.getFile());
+        assertEquals(4711L, offset.getPosition());
+    }
+
+    @Test
+    @DisplayName("a source that does not know the new statement is asked the old one")
+    void theOldStatementIsTheFallback() {
+        BinlogOffset offset = CaptureService.readCurrentOffset(sql -> {
+            if ("SHOW BINARY LOG STATUS".equals(sql)) {
+                throw new SQLException("You have an error in your SQL syntax", "42000", 1064);
+            }
+            return new BinlogOffset("binlog.000004", 195L);
+        });
+
+        assertEquals("binlog.000004", offset.getFile());
+        assertEquals(195L, offset.getPosition());
+    }
+
+    @Test
+    @DisplayName("a source that knows neither statement has no position")
+    void aSourceThatKnowsNoStatementHasNoPosition() {
+        BinlogOffset offset = CaptureService.readCurrentOffset(sql -> {
+            throw new SQLException("You have an error in your SQL syntax", "42000", 1064);
+        });
+
+        assertNull(offset, "the capture asks the server for the oldest binlog file instead");
+    }
+
+    @Test
+    @DisplayName("a source that fails for another reason has no position either")
+    void aFailingSourceHasNoPosition() {
+        BinlogOffset offset = CaptureService.readCurrentOffset(sql -> {
+            throw new SQLException("Access denied", "28000", 1045);
+        });
+
+        assertNull(offset);
     }
 
     @Test

@@ -18,11 +18,15 @@
 # and the storage of the shared offset of its HA mode: everything of the cell lives on that
 # server.
 #
+# The image of that server is the image of the source of the run (MATRIX_MYSQL_IMAGE), so that the
+# cells of the GTID mode read the same version of MySQL as the other cells of the run.
+#
 # The file is sourced, it is not a program.
 #
 # The environment (the driver sets it):
 #   GTID_HOST, GTID_PORT     the source of the cells of the GTID mode (default 127.0.0.1:3307)
 #   MYSQL_ROOT_USER, MYSQL_ROOT_PASSWORD   the account of the source
+#   MATRIX_MYSQL_IMAGE       the image of the source of the run (default: mysql:8.0.46)
 
 # The server of the cells of the GTID mode: it is not the source of the other cells.
 GTID_HOST=${GTID_HOST:-127.0.0.1}
@@ -48,13 +52,29 @@ start_gtid_server() {
   local name="${MATRIX_MYSQL_GTID_CONTAINER:-cdc-matrix-mysql-gtid}"
   log "starting the MySQL of the GTID mode (the image $image)"
   docker rm -f "$name" >/dev/null 2>&1 || true
+
+  # The flags of the server: the GTID mode of MySQL, the binary log in the row format with the
+  # whole image of the row, and the metadata of the rows of the binlog.
+  local -a flags=(
+    --gtid-mode=ON
+    --enforce-gtid-consistency=ON
+    --server-id=1
+    --binlog-format=ROW
+    --binlog-row-image=FULL
+    --log-bin=binlog
+  )
+  if source_image_is_legacy "$image"; then
+    # MySQL 5.7 does not know the metadata of the rows of the binlog: the server does not start
+    # with the flag. The capture rebuilds the schema of a table out of the JDBC metadata then.
+    info "the image $image does not know the metadata of the rows of the binlog"
+  else
+    flags+=(--binlog-row-metadata=FULL)
+  fi
+
   docker run -d --name "$name" \
     -p "$GTID_PORT:3306" \
     -e "MYSQL_ROOT_PASSWORD=$MYSQL_ROOT_PASSWORD" \
-    "$image" \
-    --gtid-mode=ON \
-    --enforce-gtid-consistency=ON \
-    --binlog-row-metadata=FULL \
+    "$image" "${flags[@]}" \
     >/dev/null || {
     echo "the MySQL of the GTID mode did not start: the image $image could not be pulled or run" >&2
     return 1

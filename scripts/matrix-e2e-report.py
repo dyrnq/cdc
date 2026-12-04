@@ -118,10 +118,11 @@ def mark(cell):
     return "❌"
 
 
-def build_report(cells):
+def build_report(cells, source=""):
     """Renders the whole report.
 
     :param cells: the results of the cells
+    :param source: the version of the source of the run (the version of MySQL)
     :return: the markdown and the list of the problems
     """
     passed = [c for c in cells.values() if c["status"] == "ok"]
@@ -220,6 +221,7 @@ def build_report(cells):
             "The summary",
             [
                 ["Item", "Value"],
+                ["the version of MySQL", source or "-"],
                 ["the cells", len(cells)],
                 ["the passed cells", len(passed)],
                 ["the failed cells", len(failed)],
@@ -243,10 +245,11 @@ def main():
     parser.add_argument("--cells", required=True, help="the directory of the results of the cells")
     parser.add_argument("--out", default="", help="the report file")
     parser.add_argument("--summary", default="", help="the GitHub job summary file")
+    parser.add_argument("--source", default="", help="the version of the source of the run")
     args = parser.parse_args()
 
     cells = read_cells(args.cells)
-    report, problems = build_report(cells)
+    report, problems = build_report(cells, args.source)
 
     print(report)
     if args.out:

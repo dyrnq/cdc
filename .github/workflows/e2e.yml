@@ -421,21 +421,37 @@ jobs:
           done
 
   matrix:
-    name: the matrix of the combinations (the queue, the HA mode, the landing)
+    name: the matrix of the combinations (the queue, the HA mode, the landing) (MySQL ${{ matrix.label }})
     runs-on: ubuntu-latest
     needs: build
+    strategy:
+      # The version of MySQL is a property of the run and not an axis of the matrix: the same
+      # cells run against every version. One version that fails does not stop the others.
+      fail-fast: false
+      matrix:
+        include:
+          # The 8.0 is the baseline (the version of the local runs), the 8.4 is the LTS that
+          # replaces it, the 9.7 is the LTS that comes next and the 5.7 is the version that is
+          # still in the field. The two first ones run the whole matrix, the two last ones run
+          # the key combinations: they are there to catch the gaps of a version, not to cover the
+          # matrix again.
+          - mysql: "8.0.46"
+            label: "8.0"
+            tier: "pr"
+            nightly: "full"
+          - mysql: "8.4.13"
+            label: "8.4"
+            tier: "pr"
+            nightly: "full"
+          - mysql: "9.7.4"
+            label: "9.7"
+            tier: "smoke"
+            nightly: "smoke"
+          - mysql: "5.7.44"
+            label: "5.7"
+            tier: "smoke"
+            nightly: "smoke"
     services:
-      mysql:
-        image: mysql:8.0.46
-        env:
-          MYSQL_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=20
       postgres:
         image: postgres:16
         env:
@@ -496,11 +512,13 @@ jobs:
         # the pairwise array of the combinations on a pull request, the whole matrix every night.
         # The script starts the brokers that are not there yet (the Kafka and the Elasticsearch)
         # with docker and stops them at the end. The same goes for the toxiproxy, which injects
-        # the faults into the cells.
+        # the faults into the cells, and for the source of the run (the MySQL of the version of
+        # the job).
         id: matrix
         env:
-          MATRIX_TIER: ${{ github.event_name == 'schedule' && 'full' || 'pr' }}
+          MATRIX_TIER: ${{ github.event_name == 'schedule' && matrix.nightly || matrix.tier }}
           MATRIX_PARALLEL: "4"
+          MATRIX_MYSQL_IMAGE: "mysql:${{ matrix.mysql }}"
         run: |
           # the output of the driver is kept: it is the reason of a failure
           set -o pipefail
@@ -530,7 +548,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: matrix-e2e
+          name: matrix-e2e-${{ matrix.label }}
           path: |
             /tmp/cdc-matrix-e2e/report.md
             /tmp/cdc-matrix-e2e/driver.log

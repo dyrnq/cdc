@@ -98,6 +98,20 @@ public class CaptureService implements LifecycleBean {
      */
     private static final String MQ_OPTIONS = "cdc.capture.mq.options";
 
+    /**
+     * The statements that tell the current binlog position of the source.
+     *
+     * <p>MySQL 8.4 removed {@code SHOW MASTER STATUS} and renamed it to {@code SHOW BINARY LOG
+     * STATUS}; MySQL 5.7 and 8.0 only know the old one. Both are asked for, so that the capture
+     * reads the position of the source whatever its version is.
+     */
+    private static final String[] CURRENT_OFFSET_STATEMENTS = {"SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"};
+
+    /**
+     * The error of MySQL when a statement does not exist (the syntax error).
+     */
+    private static final int ERROR_SYNTAX = 1064;
+
     @Inject
     private CaptureConfig config;
 
@@ -745,6 +759,12 @@ public class CaptureService implements LifecycleBean {
      * in the configured set — the whole history since it would be replayed on every restart, and a
      * takeover of the HA mode would ignore the shared offset (and could even move it backwards).
      *
+     * <p>The mode itself follows the <b>configuration</b> and not the stored offset: a source that
+     * has the GTID mode of MySQL turned on (MySQL 9.x has it on by default) writes a set of
+     * transactions into the offset storage even when the capture reads the binlog in the file/pos
+     * mode. Switching the mode because of that set would ask the server for the transactions that
+     * are not in it — the whole history of the source would be replayed on every restart.
+     *
      * @param sourceConfig the source configuration (it is updated with the resolved position)
      * @param saved        the offset of the storage, {@code null} when there is none
      * @return the description of the position for the log, {@code null} when there is no decision
@@ -767,10 +787,6 @@ public class CaptureService implements LifecycleBean {
         if (saved != null && saved.isValid()) {
             sourceConfig.setBinlogFilename(saved.getFile());
             sourceConfig.setBinlogPosition(saved.getPosition());
-            if (saved.getGtid() != null && !saved.getGtid().isBlank()) {
-                // the capture ran in the GTID mode before: the mode follows the stored position
-                sourceConfig.setGtidSet(saved.getGtid());
-            }
             return saved.getFile() + ":" + saved.getPosition() + " (resume)";
         }
         return null;
@@ -819,6 +835,15 @@ public class CaptureService implements LifecycleBean {
     /**
      * Asks the server for the current binlog offset.
      *
+     * <p>The statement that tells it was renamed: MySQL 8.4 removed {@code SHOW MASTER STATUS} and
+     * calls it {@code SHOW BINARY LOG STATUS} since then. The new name is asked for first, and the
+     * old one is the fallback, so that the position is read on every version of MySQL.
+     *
+     * <p>Without the position the capture does not know where the stream starts: the connector
+     * then asks the server for the oldest binlog file it still has, and the whole history of the
+     * source is published again - the rows of the window that the offset storage remembers are
+     * published a second time.
+     *
      * @param sourceConfig the capture configuration
      * @return the current offset, or {@code null} when it cannot be obtained
      */
@@ -826,16 +851,82 @@ public class CaptureService implements LifecycleBean {
         try (Connection conn = DriverManager.getConnection(
                         sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
                 Statement st = conn.createStatement()) {
-            try (ResultSet rs = st.executeQuery("SHOW MASTER STATUS")) {
-                if (rs.next()) {
-                    BinlogOffset offset = new BinlogOffset(rs.getString("File"), rs.getLong("Position"));
+            return readCurrentOffset(sql -> {
+                try (ResultSet rs = st.executeQuery(sql)) {
+                    if (!rs.next()) {
+                        // the statement answers with no row: the source has no binary log
+                        return null;
+                    }
+                    return new BinlogOffset(rs.getString("File"), rs.getLong("Position"));
+                }
+            });
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "Failed to read the current binlog offset of the source: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Reads the current binlog offset of the source.
+     *
+     * <p>The statements are asked for one after the other: the first one that the source knows
+     * gives the position. A source that does not know a statement says so with a syntax error,
+     * and the next one is tried - the position of a source that is not asked the right statement
+     * is not known, and the capture would start at the oldest binlog file of the source instead.
+     *
+     * @param reader reads the position with one statement
+     * @return the current offset, {@code null} when it cannot be obtained
+     */
+    static BinlogOffset readCurrentOffset(OffsetReader reader) {
+        String failure = "the source did not tell its current binlog offset";
+        for (String statement : CURRENT_OFFSET_STATEMENTS) {
+            try {
+                BinlogOffset offset = reader.read(statement);
+                if (offset != null) {
                     return offset;
                 }
+                // the statement answers with no row: the source has no binary log
+                failure = "the source has no binary log";
+            } catch (SQLException e) {
+                if (!isUnknownStatement(e)) {
+                    LOG.log(
+                            Level.WARNING,
+                            "Failed to read the current binlog offset of the source (" + statement + "): "
+                                    + e.getMessage());
+                    return null;
+                }
+                // the source does not know this statement: the next one is the same thing under
+                // another name
+                failure = "the source does not know '" + statement + "'";
             }
-        } catch (SQLException e) {
-            LOG.log(Level.WARNING, "Failed to read the current binlog offset: " + e.getMessage());
         }
+        LOG.log(Level.WARNING, "Failed to read the current binlog offset of the source: " + failure);
         return null;
+    }
+
+    /**
+     * Reads the current binlog offset of a source with one statement.
+     */
+    interface OffsetReader {
+
+        /**
+         * Reads the position.
+         *
+         * @param statement the statement to run
+         * @return the position, {@code null} when the statement answered with no row
+         * @throws SQLException when the statement failed
+         */
+        BinlogOffset read(String statement) throws SQLException;
+    }
+
+    /**
+     * Whether the source does not know the statement it was asked for.
+     *
+     * @param e the error of the statement
+     * @return whether the statement does not exist on that server
+     */
+    private static boolean isUnknownStatement(SQLException e) {
+        return e.getErrorCode() == ERROR_SYNTAX;
     }
 
     /**

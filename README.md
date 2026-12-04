@@ -37,6 +37,9 @@ directory of the capture and of the sink.
 **the landing of the sink is pluggable too**: the built-in one writes the changes to the log, and
 the others (a JDBC database, a PostgreSQL, Elasticsearch, ...) are add-on jars in the `lib/`
 directory of the sink (`--cdc.sink.sink.type=jdbc`, `postgresql` or `es`).
+**the versions of MySQL**: the capture reads the binlog of MySQL 5.7, 8.0, 8.4 and 9.x — the LTS
+versions and the one that is still in the field — and the end-to-end matrix runs against every one
+of them (see [The matrix of the combinations](#the-matrix-of-the-combinations)).
 
 ---
 
@@ -1114,6 +1117,7 @@ faults need docker: the toxiproxy runs in a container (the script starts one whe
 | `ha-cluster` | the cluster of the capture: three replicas, two standbys, the takeover, the split brain and the minority |
 | `sink` | the landings of the sink: the rows of the source land in a MySQL (the generic JDBC landing) and in a PostgreSQL (the specialized landing), the state of the two destinations is compared with the state of the source, and a message that cannot be decoded does not block the partition |
 | `rocketmq` | the RocketMQ implementation of the message queue |
+| `matrix` | the combinations of the queue, the HA mode and the landing, against the versions of MySQL that are supported: the 8.0 and the 8.4 run the whole matrix, the 9.7 and the 5.7 run the key combinations |
 
 The `chaos` job and the `sink` job render a **markdown summary of the run** into the summary of the
 job (the tab "Summary" of the run on GitHub): the verdict, the checks with their detail, the rows
@@ -2480,6 +2484,29 @@ of the axes are in `scripts/lib/matrix-*.sh`).
 The continuous integration runs the pairwise array on every pull request and the whole matrix
 every night.
 
+### The version of MySQL
+
+The version of MySQL is a property of the **run** and not an axis of the matrix: every cell of a
+run reads the same source, so the cells are the same whatever the version is. The image of the
+source is given with `MATRIX_MYSQL_IMAGE`, and the driver starts a MySQL of that image (the source
+of the run is then that one, and the cells of the GTID mode read a MySQL of the same version):
+
+```bash
+MATRIX_MYSQL_IMAGE=mysql:8.4.13 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh   # the source is a MySQL 8.4
+MATRIX_MYSQL_IMAGE=mysql:5.7.44 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh   # the source is a MySQL 5.7
+```
+
+| The version | What it means for the capture |
+| --- | --- |
+| 5.7 | the binary log is off by default (the driver turns it on) and the server does not know the metadata of the rows of the binlog (`binlog_row_metadata`): the capture rebuilds the schema of a table out of the JDBC metadata, and it blocks on the rows of the window of a DDL that ran while it was not reading |
+| 8.0 | the baseline: the statement that tells the current binlog position is `SHOW MASTER STATUS` |
+| 8.4 | the statement was renamed (`SHOW BINARY LOG STATUS`): the capture asks for both names, so that it reads the position of the source whatever its version is |
+| 9.x | the GTID mode of MySQL is on by default: every transaction carries a GTID, even when the capture reads the binlog in the file/pos mode. The mode of the capture follows its configuration and not the set of transactions that the offset storage holds |
+
+The continuous integration runs the matrix against the 8.0 and the 8.4 (the pairwise array on every
+pull request, the whole matrix every night) and the key combinations against the 9.7 and the 5.7:
+the two last versions are there to catch the gaps of a version, not to cover the matrix again.
+
 ### The faults of the cells
 
 The cells of a run share the source and the queue, so a fault on the server itself would break the
@@ -2541,7 +2568,7 @@ cdc/
 ├── scripts/sink-e2e-report.py the summary report of the end-to-end verification of the landings
 ├── scripts/matrix-e2e.sh   the end-to-end verification of the combinations (the queue, the HA mode, the landing)
 ├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
-├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode)
+├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode) and the source of the run (the version of MySQL)
 ├── scripts/lib/toxiproxy.sh the adapter of the toxiproxy (the faults of the source)
 ├── .github/workflows/      the continuous integration (the build, the chaos test, the backends, the matrix)
 └── cdc-capture/Dockerfile, cdc-sink/Dockerfile

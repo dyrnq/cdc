@@ -8,6 +8,11 @@
 #   the HA mode         none | jdbc | zookeeper | redis
 #   the landing         log | jdbc | postgresql | es
 #
+# The version of MySQL is not one of the axes: every cell of a run reads the same source, so the
+# version is a property of the run (the image of the source is given with MATRIX_MYSQL_IMAGE).
+# The cells are the same whatever the version is, and a run of a version proves that they hold on
+# it.
+#
 # Every combination of them is a cell of the matrix, and every cell is verified the same way:
 # the rows of the source land in the destination (row by row, the values byte for byte), and the
 # HA mode hands the stream over to the other replica when the leader dies (the epoch moves on and
@@ -63,6 +68,13 @@
 # The environment:
 #   MYSQL_HOST, MYSQL_PORT         the source MySQL (default 127.0.0.1:3306)
 #   MYSQL_ROOT_USER, MYSQL_ROOT_PASSWORD   the account of the source
+#   MATRIX_MYSQL_IMAGE             the image of the source of the run (default: empty, the source
+#                                  that is already there is used). When it is set, the driver
+#                                  starts a MySQL of that image and the cells of the run read it:
+#                                  the version of MySQL is a property of the whole run, not an
+#                                  axis of the matrix (the number of the cells would explode).
+#   MATRIX_MYSQL_MANAGE            auto (start a source when an image is given), 1 (always start
+#                                  one), 0 (never start one)
 #   CDC_USER, CDC_PASSWORD         the account of the capture
 #   PG_HOST, PG_PORT               the destination PostgreSQL (default 127.0.0.1:5432)
 #   PG_USER, PG_PASSWORD, PG_DATABASE      the account of the destination
@@ -90,6 +102,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=scripts/lib/matrix-common.sh
 . "$ROOT/scripts/lib/matrix-common.sh"
+# shellcheck source=scripts/lib/matrix-source.sh
+. "$ROOT/scripts/lib/matrix-source.sh"
 # shellcheck source=scripts/lib/matrix-mq.sh
 . "$ROOT/scripts/lib/matrix-mq.sh"
 # shellcheck source=scripts/lib/matrix-ha.sh
@@ -1156,7 +1170,7 @@ run_cell() {
   # rows of the destination are compared byte by byte, so the text has to land as it was written
   # (the Chinese, the Japanese, the Korean and an emoji that is outside the Basic Multilingual
   # Plane).
-  mysql_root --default-character-set=utf8mb4 "$DB" -e "
+  mysql_root "$DB" -e "
     INSERT INTO $TABLE(order_no, amount, qty, note) VALUES
       ('MX-6',6.0000,6,'n6'),
       ('MX-7',7.0000,7,'n7'),
@@ -1387,7 +1401,11 @@ preconditions() {
   command -v curl >/dev/null || { echo "curl is missing" >&2; exit 1; }
   command -v python3 >/dev/null || { echo "python3 is missing" >&2; exit 1; }
   command -v mysql >/dev/null || { echo "the mysql client is missing" >&2; exit 1; }
+  # The source of the run: the one that is there, or the one of the image that the run asks for
+  # (the version of MySQL is a property of the whole run).
+  source_prepare || { echo "the source of the run is not there" >&2; exit 1; }
   mysql_root -e "SELECT 1" >/dev/null || { echo "MySQL is not reachable on $MYSQL_HOST:$MYSQL_PORT" >&2; exit 1; }
+  info "the source of the run is the MySQL $(source_version) on $MYSQL_HOST:$MYSQL_PORT"
 
   # The jars of the add-ons that the cells need.
   local jar
@@ -1507,6 +1525,7 @@ log "the report"
 REPORT_ARGS=(
   --cells "$CELLS_DIR"
   --out "$WORK/report.md"
+  --source "$(source_version)"
 )
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   REPORT_ARGS+=(--summary "$GITHUB_STEP_SUMMARY")
@@ -1527,6 +1546,7 @@ stop_rocketmq
 stop_es
 stop_gtid_server
 stop_toxiproxy
+stop_source_server
 
 echo
 if [ "$FAILED" = "0" ]; then

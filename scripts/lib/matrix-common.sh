@@ -151,10 +151,18 @@ mysql_root() {
 #
 # The source of the cells of the GTID mode is a server of its own: the driver talks to it before
 # the cell replaces the source of the cell.
+#
+# The client always speaks UTF-8, and it says it with a statement: the option
+# --default-character-set=utf8mb4 is not enough, because the client of MySQL 8.0 asks for the
+# collation of its own utf8mb4 (utf8mb4_0900_ai_ci), and the server of MySQL 5.7 does not know
+# it - the client then stays in latin1, the default of that server, and the text of the rows is
+# written twice encoded. The statement names the charset, so that the server resolves it to the
+# collation it knows.
 mysql_at() {
   local host="$1" port="$2"
   shift 2
-  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$host" -P"$port" -u"$MYSQL_ROOT_USER" "$@"
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h"$host" -P"$port" -u"$MYSQL_ROOT_USER" \
+    --init-command="SET NAMES utf8mb4" "$@"
 }
 
 # The client of PostgreSQL: the binary of the host when it is installed, the one of the container
@@ -239,9 +247,9 @@ SQL
 
 # The rows of the table of the source, in the format of the report.
 source_rows() {
-  # the client speaks UTF-8 whatever the locale of the host is: the text of a row is compared
-  # byte by byte with the text of the destination
-  mysql_root --default-character-set=utf8mb4 -N -B "$DB" -e "
+  # the client speaks UTF-8 whatever the version of the source is (see mysql_at): the text of a
+  # row is compared byte by byte with the text of the destination
+  mysql_root -N -B "$DB" -e "
     SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
     FROM $TABLE ORDER BY id;"
 }
