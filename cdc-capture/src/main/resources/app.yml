@@ -38,6 +38,22 @@ cdc:
       # configurable: a landing needs it to build the table of its destination and to know the
       # conflict target of its upsert.
       jdbc-params: useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8
+      # How long the source may be silent before the capture cuts the binlog connection and
+      # reconnects (milliseconds). The heartbeat of the source is the proof that the connection is
+      # alive (it comes every heartbeat-interval, even when nobody writes to the database), so a
+      # source that stays silent for that long has a broken connection. The capture asks the
+      # source over JDBC before it cuts it, so that the log tells a broken connection from a
+      # source that is gone. 0 switches the check off.
+      # silence-timeout: 60000
+      # The keepalive of the binlog connector is off on purpose: the connector reconnects with the
+      # same server-id (the source then closes the connection of the capture) and it reads the
+      # stream again from the position it started at. The capture watches the connection itself
+      # (see silence-timeout).
+      # keep-alive: false
+      # How often the source sends its heartbeat (milliseconds). It is the proof that the binlog
+      # connection is alive; 0 switches it off, and the capture cannot tell a quiet source from a
+      # broken connection then.
+      # heartbeat-interval: 10000
     mq:
       # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
       # other implementation of the Java SPI.

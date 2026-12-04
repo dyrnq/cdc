@@ -313,6 +313,30 @@ class StartPositionTest {
     }
 
     @Test
+    @DisplayName("a file that the source still has is not purged")
+    void aFileThatTheSourceStillHasIsNotPurged() {
+        List<CaptureService.BinlogFile> files = List.of(
+                new CaptureService.BinlogFile("binlog.000003", 1000L),
+                new CaptureService.BinlogFile("binlog.000004", 2000L));
+
+        // The source refuses a file with the same error (1236) when it closes the connection of
+        // a replica because another replica with the same server_id has connected: the capture
+        // asks the source, and the source says that the file is still there.
+        assertNull(CaptureService.purgedPosition(files, "binlog.000003"), "the file is still on the source");
+        assertNull(CaptureService.purgedPosition(files, "binlog.000004"), "the file is still on the source");
+    }
+
+    @Test
+    @DisplayName("a file that the source does not have any more is purged")
+    void aFileThatTheSourceDoesNotHaveIsPurged() {
+        List<CaptureService.BinlogFile> files = List.of(new CaptureService.BinlogFile("binlog.000004", 2000L));
+
+        String reason = CaptureService.purgedPosition(files, "binlog.000003");
+
+        assertTrue(reason != null && reason.contains("purged"), "the operator has to know that the file is gone");
+    }
+
+    @Test
     @DisplayName("a purged binlog stops the capture by default")
     void aPurgedBinlogStopsTheCapture() {
         MySqlSourceConfig config = config(null);
@@ -418,5 +442,42 @@ class StartPositionTest {
         assertEquals(CaptureConfig.PurgedBinlogPolicy.FAIL, CaptureConfig.PurgedBinlogPolicy.parse(null));
         assertEquals(CaptureConfig.PurgedBinlogPolicy.EARLIEST, CaptureConfig.PurgedBinlogPolicy.parse("earliest"));
         assertEquals(CaptureConfig.PurgedBinlogPolicy.LATEST, CaptureConfig.PurgedBinlogPolicy.parse("Latest"));
+    }
+
+    @Test
+    @DisplayName("the connection that checks the start position is bounded")
+    void theCheckOfTheStartPositionIsBounded() {
+        MySqlSourceConfig config = config(null);
+
+        String url = CaptureService.sourceJdbcUrl(config);
+
+        assertTrue(url.contains("connectTimeout="), url);
+        assertTrue(url.contains("socketTimeout="), url);
+    }
+
+    @Test
+    @DisplayName("the timeout of the configuration is not overridden")
+    void theTimeoutOfTheConfigurationIsKept() {
+        MySqlSourceConfig config = config(null);
+        config.setJdbcParams("useSSL=false&connectTimeout=1234");
+
+        String url = CaptureService.sourceJdbcUrl(config);
+
+        assertTrue(url.contains("connectTimeout=1234"), url);
+        assertFalse(url.contains("connectTimeout=5000"), url);
+        assertTrue(url.contains("socketTimeout="), url);
+    }
+
+    @Test
+    @DisplayName("the check of the start position works without any parameter")
+    void theCheckOfTheStartPositionWorksWithoutParameters() {
+        MySqlSourceConfig config = config(null);
+        config.setJdbcParams("");
+
+        String url = CaptureService.sourceJdbcUrl(config);
+
+        assertTrue(url.startsWith("jdbc:mysql://"), url);
+        assertTrue(url.contains("?connectTimeout="), url);
+        assertTrue(url.contains("&socketTimeout="), url);
     }
 }

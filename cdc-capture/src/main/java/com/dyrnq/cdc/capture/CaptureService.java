@@ -31,6 +31,7 @@ import com.dyrnq.cdc.mysql.MySqlBinlogSource;
 import com.dyrnq.cdc.mysql.MySqlSourceConfig;
 import com.dyrnq.cdc.mysql.TableSchema;
 import com.dyrnq.cdc.mysql.TableSchemaCache;
+import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
 import com.dyrnq.cdc.spi.ha.LeaderElectorContext;
@@ -205,8 +206,8 @@ public class CaptureService implements LifecycleBean {
         this.lockName = resolveLockName();
         this.running.set(true);
 
-        this.schemaCache =
-                new TableSchemaCache(sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+        this.schemaCache = new TableSchemaCache(
+                sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
 
         if (config.ha.haEnabled()) {
             if (config.ha.enabled == null) {
@@ -261,7 +262,9 @@ public class CaptureService implements LifecycleBean {
                     + " executes to it, so the failover resumes at the shared offset");
         }
         Thread t = new Thread(this::haLoop, "cdc-ha");
-        t.setDaemon(false);
+        // A daemon thread: a capture that cannot be stopped must not keep the process alive (and
+        // its port bound) after the application has stopped.
+        t.setDaemon(true);
         this.haThread = t;
         t.start();
         LOG.info("capture started in HA mode: lock=" + lockName + " source=" + sourceId + " offsetStore="
@@ -400,6 +403,11 @@ public class CaptureService implements LifecycleBean {
                                         + " source) before the capture goes on.",
                                 cause);
                         Solon.stop(1);
+                    }
+
+                    @Override
+                    public boolean confirmPurgedBinlog(Throwable cause, String file) {
+                        return CaptureService.this.confirmPurgedBinlog(file);
                     }
                 });
         this.source.start();
@@ -753,6 +761,10 @@ public class CaptureService implements LifecycleBean {
      * @return the reason, {@code null} when the source still has the position
      */
     static String missingPosition(List<BinlogFile> files, String file, long position) {
+        String reason = purgedPosition(files, file);
+        if (reason != null) {
+            return reason;
+        }
         BinlogFile found = null;
         for (BinlogFile candidate : files) {
             if (candidate.name().equals(file)) {
@@ -760,15 +772,69 @@ public class CaptureService implements LifecycleBean {
                 break;
             }
         }
-        if (found == null) {
-            return "the binlog file '" + file + "' is not on the source any more (the oldest file it still has is '"
-                    + files.get(0).name() + "'), it has been purged";
-        }
         if (position > found.size()) {
             return "the position " + position + " of the binlog file '" + file + "' is past the end of the file ("
                     + found.size() + " bytes), the file is not the one the position was taken from";
         }
         return null;
+    }
+
+    /**
+     * The reason why the binlog file of the position is not on the source any more.
+     *
+     * @param files the binlog files of the source
+     * @param file  the file of the position
+     * @return the reason, {@code null} when the source still has the file
+     */
+    static String purgedPosition(List<BinlogFile> files, String file) {
+        for (BinlogFile candidate : files) {
+            if (candidate.name().equals(file)) {
+                return null;
+            }
+        }
+        return "the binlog file '" + file + "' is not on the source any more (the oldest file it still has is '"
+                + files.get(0).name() + "'), it has been purged";
+    }
+
+    /**
+     * Asks the source whether the binlog file of the position is still there.
+     *
+     * <p>The source refuses a binlog file that it does not have any more, and it says so with the
+     * error 1236 - which is also what it says when it closes a connection because another
+     * replica with the same server_id has connected. The two are told apart by the binlog files
+     * of the source: a file that is not in the list any more has been purged, a file that is in
+     * it has not.
+     *
+     * <p>When the files cannot be read (the source does not answer), the capture does not stop:
+     * a capture that stops on a suspicion loses the stream, and the source may very well be
+     * having a bad day.
+     *
+     * @param file the binlog file the capture asked for
+     * @return {@code true} when the file is really not on the source any more
+     */
+    private boolean confirmPurgedBinlog(String file) {
+        String name = file;
+        if (name == null || name.isBlank()) {
+            MySqlBinlogSource s = this.source;
+            name = s == null ? null : s.router().binlogFile();
+        }
+        if (name == null || name.isBlank()) {
+            // the GTID mode: the position is a set of transactions and not a file
+            return false;
+        }
+        List<BinlogFile> files = serverBinlogFiles(config.toSourceConfig());
+        if (files == null || files.isEmpty()) {
+            // the files cannot be read: the capture cannot tell, and it goes on
+            return false;
+        }
+        String reason = purgedPosition(files, name);
+        if (reason == null) {
+            LOG.info("the binlog file '" + name + "' is still on the source: the connection was refused for"
+                    + " another reason, the capture reconnects");
+            return false;
+        }
+        LOG.warning("the binlog file of the position is not on the source any more (" + reason + ")");
+        return true;
     }
 
     /**
@@ -860,7 +926,7 @@ public class CaptureService implements LifecycleBean {
      */
     private List<BinlogFile> serverBinlogFiles(MySqlSourceConfig sourceConfig) {
         try (Connection conn = DriverManager.getConnection(
-                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                        sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
                 Statement st = conn.createStatement()) {
             List<BinlogFile> files = new ArrayList<>();
             try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
@@ -873,6 +939,22 @@ public class CaptureService implements LifecycleBean {
             LOG.log(Level.WARNING, "Failed to read the binlog files of the source: " + e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * The URL of the connection to the source.
+     *
+     * <p>The timeouts of the driver are added when the configuration does not have them. The
+     * driver waits for the answer of the server for ever when they are not set (both are 0 by
+     * default), and every connection of the capture runs on the path of the takeover of the HA
+     * mode: a source that does not answer (a fault of the network, a restart of the server) must
+     * not hold the leadership hostage.
+     *
+     * @param sourceConfig the source configuration
+     * @return the URL of the connection
+     */
+    static String sourceJdbcUrl(MySqlSourceConfig sourceConfig) {
+        return JdbcUrls.withTimeouts(sourceConfig.jdbcUrl());
     }
 
     /**
@@ -966,7 +1048,7 @@ public class CaptureService implements LifecycleBean {
      */
     private BinlogOffset earliestServerOffset(MySqlSourceConfig sourceConfig) {
         try (Connection conn = DriverManager.getConnection(
-                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                        sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
                 Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
                 if (rs.next()) {
@@ -1088,7 +1170,7 @@ public class CaptureService implements LifecycleBean {
      */
     private BinlogOffset currentServerOffset(MySqlSourceConfig sourceConfig) {
         try (Connection conn = DriverManager.getConnection(
-                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                        sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
                 Statement st = conn.createStatement()) {
             return readCurrentOffset(sql -> {
                 try (ResultSet rs = st.executeQuery(sql)) {

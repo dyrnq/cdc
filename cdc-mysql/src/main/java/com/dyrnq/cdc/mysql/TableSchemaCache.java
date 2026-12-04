@@ -7,6 +7,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -122,6 +123,31 @@ public class TableSchemaCache implements Closeable {
             connection = conn;
         }
         return conn;
+    }
+
+    /**
+     * Checks that the source still answers.
+     *
+     * <p>The capture uses it when the binlog stream is silent: the heartbeat of the source is
+     * the proof that the connection is alive, so a silent stream means that the connection is
+     * broken. The ping then tells whether the source itself is still there (the whole database
+     * is gone) or only the binlog connection is broken.
+     *
+     * <p>The check opens its own connection and closes it: the metadata connection is shared
+     * with the binlog thread, and a JDBC connection that is used by two threads at the same
+     * time mixes the two statements up.
+     *
+     * @return {@code true} when the source answered
+     */
+    public boolean ping() {
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
+                Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery("SELECT 1")) {
+            return rs.next();
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "the source does not answer: " + e.getMessage());
+            return false;
+        }
     }
 
     private TableSchema load(String db, String table) throws SQLException {

@@ -493,6 +493,10 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.mysql.include-databases`                   | empty                    | the databases to include, **comma separated**, empty = all. **DDL goes through this filter as well** (database-level DDL is judged by the database only, table-level DDL by database + table) |
 | `cdc.capture.mysql.include-tables` / `exclude-tables`   | empty                    | table-level filtering, **comma separated**, supports `db.table` and `*` wildcards                                                                                        |
 | `cdc.capture.mysql.key-strategy`                        | `PK`                     | `PK` / `ALL` / `NONE`                                                                                                                                                    |
+| `cdc.capture.mysql.keep-alive`                          | `false`                  | whether the keepalive of the binlog connector is on; **it is off by default**: the connector reconnects on its own **with the same server-id** (the source then closes the connection of the capture) and it reads the stream again **from the position it started at**, so everything that was published in between is published a second time; the capture watches the connection itself, see `silence-timeout` |
+| `cdc.capture.mysql.heartbeat-interval`                  | `10000`                  | how often the source sends its heartbeat (ms); it is the proof that the binlog connection is alive, even when nobody writes to the database; `0` switches it off                                          |
+| `cdc.capture.mysql.silence-timeout`                     | `60000`                  | how long the source may be silent before the capture cuts the binlog connection and reconnects (ms); the heartbeat of the source is the proof that the connection is alive, and the capture asks the source over JDBC before it cuts it, so that the log tells a broken connection from a source that is gone; `0` switches the check off |
+| `cdc.capture.mysql.connect-timeout`                     | `30000`                  | how long the connection to the source may take (ms)                                                                                                                       |
 | `cdc.capture.mq.type`                                   | (required)               | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` (`cdc-mq-kafka.jar`, `cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`) |
 | `cdc.capture.mq.env`                                    | `PROD`                   | `PROD` / `TEST`, decides the topic naming                                                                                                                                |
 | `cdc.capture.mq.options.*`                              | —                        | the options of the implementation, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                  |
@@ -1143,14 +1147,18 @@ sink, and then runs four things in parallel for ten minutes:
   again;
 - the **schema** adds and drops a column and an index of the table every 45 to 75 seconds;
 - the **faults** make the source stop answering every 30 to 60 seconds, for eight seconds at a
-  time.
+  time;
+- the **watchdog** starts a replica again when it died on its own (a replica that gives up on its
+  own takes its share of the work with it: the standby cannot take over when the leader dies). A
+  death like that is a defect of the capture, and the report says so.
 
 At the end the final state of the source table is read and compared with the state the sink landed
 (the messages of the log of the sink are replayed). The comparison is the point of the test: the
 capture delivers at-least-once, so the duplicates are tolerated, but no row may be lost, no row may
 survive its deletion and no value may differ. The summary is rendered into the summary of the job,
 and the test fails when a row is missing, when a row survives its deletion, when a value differs,
-when the capture had to block on a row it cannot decode or when no failover happened at all.
+when the capture had to block on a row it cannot decode, when no failover happened at all or when a
+replica died on its own.
 
 ### The faults of the source
 
@@ -2060,6 +2068,28 @@ transaction that was being read**:
 The offset store is **not** the position of a reconnect: it is older (it is only written after a
 successful delivery), so resuming from it would replay the whole in-flight window for nothing. The
 position the capture reads is always at or after the delivered offset, so nothing is lost.
+
+**The capture watches the connection itself.** The keepalive of the binlog connector is **off** by
+default (`cdc.capture.mysql.keep-alive`): the connector reconnects on its own when it thinks that
+the connection is broken, and it does it with the **same server-id** — the source then closes the
+connection of the capture ("a replica with the same server-id has connected"), and the connector
+reads the stream again **from the position it started at**, publishing everything twice. Instead of
+that, the capture watches the stream itself: the source sends a **heartbeat** every
+`heartbeat-interval` milliseconds, even when nobody writes to the database, and the heartbeat is the
+proof that the connection is alive. A source that stays silent for `silence-timeout` has a broken
+connection: the capture asks the source over JDBC whether it is still there (the log then tells a
+broken connection from a source that is gone) and cuts the connection. The reconnect is then the one
+of the capture, and it goes on where the capture stopped. The position of the stream is **not** the
+signal: a quiet source sends its heartbeats at the same position again and again.
+
+**A refused binlog file is a suspicion, not a verdict.** MySQL says "the binlog file is not there"
+with the error 1236 — but it says the same when it closes the connection of a replica because
+another replica with the same server-id has connected. Nothing is purged in that case, and a
+capture that stops itself loses the stream for good. The capture therefore asks the source which
+binlog files it still has (`SHOW BINARY LOGS`) and stops **only** when the file of its position is
+really gone. When the files cannot be read (the source does not answer), the capture goes on: a
+capture that stops on a suspicion loses the stream, and the source may very well be having a bad
+day.
 
 **A restart in the GTID mode.** The `gtid-set` of the configuration is the position of the *first*
 start; the position of the capture is the set of the executed GTIDs, and the offset storage carries

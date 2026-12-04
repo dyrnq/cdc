@@ -90,14 +90,34 @@ public class CaptureConfig {
         public long connectTimeout = 30_000L;
 
         /**
-         * Whether keepalive is enabled.
+         * Whether the keepalive of the connector is enabled.
+         *
+         * <p>The connector reconnects on its own when it thinks that the connection is broken,
+         * and it does it with the same server_id: the source then closes the connection of the
+         * capture, and the connector reads the stream again from the position it started at -
+         * everything that was published in between is published a second time. The capture
+         * watches the connection itself (see silence-timeout), so the keepalive of the
+         * connector is off by default.
          */
-        public boolean keepAlive = true;
+        public boolean keepAlive = false;
 
         /**
          * Heartbeat interval (milliseconds).
          */
         public long heartbeatInterval = 10_000L;
+
+        /**
+         * How long the source may be silent before the capture checks whether it is still there
+         * (milliseconds).
+         *
+         * <p>The heartbeat of the source is the proof that the connection is alive (it comes
+         * every {@code heartbeatInterval} milliseconds, even when nobody writes to the database),
+         * so a source that stays silent for that long has a broken connection: the capture cuts
+         * it and reconnects at the position it has reached. It asks the source over JDBC first,
+         * so that the log tells a broken connection from a source that is gone. A value of 0
+         * switches the check off.
+         */
+        public long silenceTimeout = 60_000L;
 
         /**
          * Databases to include; empty means all of them.
@@ -466,6 +486,7 @@ public class CaptureConfig {
         c.setConnectTimeout(mysql.connectTimeout);
         c.setKeepAlive(mysql.keepAlive);
         c.setHeartbeatInterval(mysql.heartbeatInterval);
+        c.setSilenceTimeout(mysql.silenceTimeout);
         c.setIncludeDatabases(toSet(mysql.includeDatabases));
         c.setExcludeDatabases(toSet(mysql.excludeDatabases));
         c.setIncludeTables(toSet(mysql.includeTables));

@@ -146,7 +146,10 @@ public class CapturePublisher implements Runnable {
             return;
         }
         Thread t = new Thread(this, "cdc-publisher");
-        t.setDaemon(false);
+        // A daemon thread: a publisher that is stuck in a broker that does not answer must not
+        // keep the process alive (and its port bound) after the application has stopped. The
+        // drain of the queue is done by the shutdown of the application, before it.
+        t.setDaemon(true);
         this.thread = t;
         t.start();
         LOG.info("Publisher thread started: queueCapacity=" + (queue.size() + queue.remainingCapacity())

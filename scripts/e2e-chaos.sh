@@ -338,6 +338,9 @@ chaos_loop() {
     [ "$victim_is_leader" = "0" ] && sig="TERM"
     local started
     started=$(date +%s)
+    # the marker tells the watchdog that this replica is on its way out: it must not start it
+    # again behind the back of the chaos
+    printf '%s\n' "$victim_pid" > "$WORK/killing-$victim"
     kill -"$sig" "$victim_pid" 2>/dev/null || true
     chaos_log "kill-$sig" "the replica $victim on the port $victim_port (the leader was $role_a/$role_b)"
 
@@ -381,6 +384,7 @@ chaos_loop() {
     else
       start_capture b "$PORT_B" "$SERVER_ID_B" "$WORK/b.log" > /dev/null
     fi
+    rm -f "$WORK/killing-$victim"
     restarts=$(( restarts + 1 ))
 
     # it has to come back as a standby (the other one is the leader now)
@@ -397,6 +401,55 @@ chaos_loop() {
   done
   printf 'failovers=%s\nleader_kills=%s\ngraceful_stops=%s\nstandby_restarts=%s\n' \
     "$failovers" "$leader_kills" "$graceful_stops" "$restarts" > "$WORK/chaos.stats"
+}
+
+# The watchdog: a replica that died on its own is started again.
+#
+# The chaos kills the replicas on purpose and starts them again itself. A replica that dies on
+# its own is another thing: the process gave up (a fault of the source it could not survive, a
+# bug), and a replica that stays down takes its share of the work with it - the standby cannot
+# take over when the leader dies, and the rows that are written in the meantime are not
+# published any more.
+#
+# The death is also written to the chaos log and to the statistics: a capture that gives up on
+# its own is a defect, and the report has to say so.
+watchdog_loop() {
+  local end=$(( $(date +%s) + DURATION ))
+  local deaths=0
+  printf 'deaths=0\n' > "$WORK/deaths.stats"
+  while [ "$(date +%s)" -lt "$end" ]; do
+    sleep 5
+    [ "$(date +%s)" -lt "$end" ] || break
+    for tag in a b; do
+      # the chaos is restarting this replica itself: it is not a death
+      local marker="$WORK/killing-$tag"
+      if [ -f "$marker" ]; then
+        local age=$(( $(date +%s) - $(stat -c %Y "$marker" 2>/dev/null || echo 0) ))
+        if [ "$age" -lt 120 ]; then
+          continue
+        fi
+        # a marker that is too old: the chaos is not coming back for this one
+        rm -f "$marker"
+      fi
+      local pid
+      pid=$(cat "$WORK/pid-$tag" 2>/dev/null || true)
+      [ -n "$pid" ] || continue
+      if kill -0 "$pid" 2>/dev/null; then
+        continue
+      fi
+      # the process is gone and nobody asked it to go
+      deaths=$(( deaths + 1 ))
+      printf 'deaths=%s\n' "$deaths" > "$WORK/deaths.stats"
+      chaos_log "died" "the replica $tag died on its own (the process $pid is gone)"
+      if [ "$tag" = "a" ]; then
+        start_capture a "$PORT_A" "$SERVER_ID_A" "$WORK/a.log" > /dev/null
+      else
+        start_capture b "$PORT_B" "$SERVER_ID_B" "$WORK/b.log" > /dev/null
+      fi
+      chaos_log "restarted-after-death" "the replica $tag is started again"
+    done
+  done
+  printf 'deaths=%s\n' "$deaths" > "$WORK/deaths.stats"
 }
 
 # ---------------------------------------------------------------------------
@@ -641,6 +694,9 @@ PIDS+=("$SCHEMA_PID")
 chaos_loop &
 CHAOS_PID=$!
 PIDS+=("$CHAOS_PID")
+watchdog_loop &
+WATCHDOG_PID=$!
+PIDS+=("$WATCHDOG_PID")
 if [ "$FAULT_ENABLED" = "1" ]; then
   fault_loop &
   FAULT_PID=$!
@@ -676,6 +732,10 @@ log "the workload is over, the replicas are stopped"
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 kill -TERM "$SCHEMA_PID" 2>/dev/null || true
 kill -TERM "$CHAOS_PID" 2>/dev/null || true
+# the watchdog stops here: the replicas are stopped on purpose below, and it must not start them
+# again
+kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
+wait "$WATCHDOG_PID" 2>/dev/null || true
 [ -n "${FAULT_PID:-}" ] && kill -TERM "$FAULT_PID" 2>/dev/null || true
 
 # the status of the two replicas, before they are stopped
@@ -735,6 +795,7 @@ mysql_root -N -B -e "
   echo "duration=$DURATION"
   [ -f "$WORK/writer.stats" ] && cat "$WORK/writer.stats"
   [ -f "$WORK/chaos.stats" ] && cat "$WORK/chaos.stats"
+  [ -f "$WORK/deaths.stats" ] && cat "$WORK/deaths.stats"
   [ -f "$WORK/faults.stats" ] && cat "$WORK/faults.stats"
   echo "schema_changes=$(cat "$WORK/schema.count" 2>/dev/null || echo 0)"
   # the mode of the row metadata of the source: the capture needs the column names of a position

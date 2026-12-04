@@ -52,4 +52,45 @@ class PurgedBinlogTest {
 
         assertTrue(MySqlBinlogSource.isPurgedBinlog(wrapped), "the file of the position has been purged");
     }
+
+    @Test
+    @DisplayName("the answer about a replica with the same server_id is not a purge")
+    void theAnswerAboutAnotherReplicaIsNotAPurge() {
+        // The source says the same error (1236) when it closes the connection of a replica
+        // because another replica with the same server_id has connected. Nothing is purged
+        // then, and a capture that stops itself loses the stream for good.
+        IOException e = new ServerException(
+                "A replica with the same server_uuid/server_id as this replica has connected to the source;"
+                        + " the first event 'binlog.000003' at 4, the last event read from './binlog.000003' at 1234,"
+                        + " the last byte read from './binlog.000003' at 1234.",
+                1236,
+                "HY000");
+
+        assertFalse(MySqlBinlogSource.isPurgedBinlog(e), "nothing has been purged");
+        assertTrue(MySqlBinlogSource.isDuplicateReplica(e.getMessage()), "the answer is about the replica");
+    }
+
+    @Test
+    @DisplayName("the answer about another replica is recognized when it is wrapped")
+    void theWrappedAnswerAboutAnotherReplicaIsRecognized() {
+        IOException wrapped = new IOException(
+                "the binlog stream is broken",
+                new ServerException(
+                        "A replica with the same server_uuid/server_id as this replica has connected to the source;"
+                                + " the first event 'binlog.000003' at 4, the last event read from './binlog.000003' at 1234,"
+                                + " the last byte read from './binlog.000003' at 1234.",
+                        1236,
+                        "HY000"));
+
+        assertFalse(MySqlBinlogSource.isPurgedBinlog(wrapped), "nothing has been purged");
+    }
+
+    @Test
+    @DisplayName("the answer about a purge is not the answer about another replica")
+    void theAnswerAboutAPurgeIsNotTheAnswerAboutAnotherReplica() {
+        assertFalse(
+                MySqlBinlogSource.isDuplicateReplica("Could not find first log file name in binary log index file"));
+        assertFalse(MySqlBinlogSource.isDuplicateReplica("Access denied"));
+        assertFalse(MySqlBinlogSource.isDuplicateReplica(null));
+    }
 }

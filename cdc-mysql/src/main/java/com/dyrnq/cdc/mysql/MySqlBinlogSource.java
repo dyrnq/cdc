@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.model.BinlogOffset;
@@ -18,12 +19,17 @@ import com.github.shyiko.mysql.binlog.network.ServerException;
  *
  * <p>Wraps a {@link BinaryLogClient} into a component that can be started and stopped:
  * <ul>
- *     <li>a dedicated thread (<b>a non-daemon thread</b>, so that the data still in the stream is
- *         not cut off when the JVM exits);</li>
+ *     <li>a dedicated thread (a daemon thread: a capture that cannot be stopped must not keep
+ *         the process alive, and its port bound, after the application has stopped);</li>
  *     <li>automatic reconnection on a broken connection (a binlog dump is a long connection and
  *         network hiccups are the norm). The stream goes on <b>where it stopped</b>, not where it
  *         started: a reconnect that went back to the starting position would read the whole
  *         stream again and publish everything twice;</li>
+ *     <li>a watchdog that notices a source that does not send anything any more. The heartbeat of
+ *         the source is the proof that the connection is alive (a quiet source sends its
+ *         heartbeats at the same position again and again), and the capture asks the source over
+ *         JDBC before it cuts the connection, so that it can tell a broken connection from a
+ *         source that is gone;</li>
  *     <li>the event to {@link CdcRecord} conversion is delegated to {@link BinlogEventRouter}.</li>
  * </ul>
  *
@@ -85,6 +91,27 @@ public class MySqlBinlogSource implements Closeable {
          * @param cause the reason of the failure
          */
         default void onPurgedBinlog(Throwable cause) {}
+
+        /**
+         * The source refused the binlog file of the position: the file may have been purged.
+         *
+         * <p>The answer of the server is not always about a purge. The error 1236 of MySQL is
+         * also what the server says when it closes an older connection because another replica
+         * with the same server_id has connected - nothing is purged then, and a capture that
+         * stops itself loses the stream for good. Only the source itself can tell the two
+         * apart, so the capture is asked: it reads the binlog files of the source and says
+         * whether the file of the position is really gone.
+         *
+         * <p>The default implementation does not confirm anything: the capture goes on and
+         * reconnects, which is the safe answer when nobody can tell.
+         *
+         * @param cause the failure of the connection
+         * @param file  the binlog file the capture asked for, {@code null} in the GTID mode
+         * @return {@code true} when the file is really not on the source any more
+         */
+        default boolean confirmPurgedBinlog(Throwable cause, String file) {
+            return false;
+        }
     }
 
     private final MySqlSourceConfig config;
@@ -109,9 +136,40 @@ public class MySqlBinlogSource implements Closeable {
 
     private volatile Thread thread;
 
+    private volatile Thread watchdog;
+
     private volatile BinaryLogClient client;
 
     private volatile boolean connected;
+
+    /**
+     * The binlog file the client asked the source for.
+     *
+     * <p>It is the file the source refuses when it does not have it any more, so it is the file
+     * the capture has to ask about when it wants to know whether the position is still on the
+     * source.
+     */
+    private volatile String requestedFile;
+
+    /**
+     * The number of events the source has sent since the capture started.
+     *
+     * <p>It is the proof that the connection is alive: the heartbeat of the source counts too.
+     * The position of the stream does not tell it: a quiet source sends its heartbeats at the
+     * same position again and again, so a position that does not move does not mean that the
+     * connection is broken.
+     */
+    private final AtomicLong eventsReceived = new AtomicLong();
+
+    /**
+     * The number of events the watchdog saw the last time it looked.
+     */
+    private volatile long lastSeenEvents;
+
+    /**
+     * The moment of the last event of the stream (milliseconds).
+     */
+    private volatile long lastEventAt;
 
     /**
      * The capture cut the connection itself, because the rows of a position cannot be decoded
@@ -144,13 +202,30 @@ public class MySqlBinlogSource implements Closeable {
             return;
         }
         Thread t = new Thread(this::runLoop, "cdc-binlog-" + config.getHost() + ":" + config.getPort());
-        t.setDaemon(false);
+        // A daemon thread: a capture that cannot be stopped must not keep the process alive (and
+        // its port bound) after the application has stopped.
+        t.setDaemon(true);
         this.thread = t;
         t.start();
+        if (config.getSilenceTimeout() > 0) {
+            if (config.getHeartbeatInterval() > 0) {
+                Thread w = new Thread(this::watchLoop, "cdc-watchdog-" + config.getHost() + ":" + config.getPort());
+                w.setDaemon(true);
+                this.watchdog = w;
+                w.start();
+            } else {
+                // without the heartbeat of the source, a quiet source and a broken connection look
+                // the same: the capture would cut the connection of a database that nobody writes
+                // to
+                LOG.warning("the heartbeat of the source is off (heartbeat-interval=0): the capture cannot tell"
+                        + " a quiet source from a broken connection, the watchdog is not started");
+            }
+        }
         LOG.info("binlog capture thread started: " + config.getHost() + ":" + config.getPort()
                 + " serverId=" + config.getServerId()
                 + " keepAlive=" + config.isKeepAlive()
-                + " heartbeatIntervalMs=" + config.getHeartbeatInterval());
+                + " heartbeatIntervalMs=" + config.getHeartbeatInterval()
+                + " silenceTimeoutMs=" + config.getSilenceTimeout());
     }
 
     /**
@@ -177,6 +252,11 @@ public class MySqlBinlogSource implements Closeable {
                 Thread.currentThread().interrupt();
             }
         }
+        Thread w = this.watchdog;
+        if (w != null) {
+            this.watchdog = null;
+            w.interrupt();
+        }
         this.thread = null;
         LOG.info("binlog capture thread stopped");
     }
@@ -197,7 +277,7 @@ public class MySqlBinlogSource implements Closeable {
                 if (!running.get()) {
                     break;
                 }
-                if (isPurgedBinlog(e)) {
+                if (isPurgedBinlog(e) && confirmPurged(e)) {
                     // The file of the position is not on the source any more: the position cannot
                     // be reached, and the same connection would fail the same way for ever. The
                     // capture stops here, and the log says why.
@@ -228,25 +308,109 @@ public class MySqlBinlogSource implements Closeable {
     }
 
     /**
+     * Watches the connection: it notices that the source does not send anything any more.
+     *
+     * <p>The heartbeat of the source is the proof that the connection is alive: it comes every
+     * {@code heartbeat-interval} milliseconds, even when nobody writes to the database. A source
+     * that stops sending its heartbeats has a broken connection, whatever the position of the
+     * stream is (a quiet source sends its heartbeats at the same position again and again).
+     *
+     * <p>The connection is then cut <b>by the capture</b>, so that it reconnects at the position it
+     * has reached and not at the position it started at. The capture asks the source over JDBC
+     * before it cuts the connection: it tells whether the source itself is gone (the whole
+     * database is down) or only the binlog connection is broken.
+     */
+    private void watchLoop() {
+        long silenceTimeout = config.getSilenceTimeout();
+        long step = Math.max(1000L, Math.min(silenceTimeout, config.getHeartbeatInterval()));
+        while (running.get()) {
+            sleepQuietly(step);
+            if (!running.get() || !connected) {
+                continue;
+            }
+            long events = eventsReceived.get();
+            if (events != lastSeenEvents) {
+                // the source has sent something: the connection is alive
+                lastSeenEvents = events;
+                lastEventAt = System.currentTimeMillis();
+                continue;
+            }
+            if (System.currentTimeMillis() - lastEventAt < silenceTimeout) {
+                continue;
+            }
+            // the source is silent for a long time: the heartbeat that should have come did not
+            String why;
+            if (schemaCache == null) {
+                why = "the source cannot be asked (there is no schema cache)";
+            } else if (schemaCache.ping()) {
+                why = "the source answers over JDBC, only the binlog connection is broken";
+            } else {
+                why = "the source does not answer over JDBC either";
+            }
+            LOG.warning("the source does not send anything any more at " + positionDesc() + " (" + why
+                    + "): the binlog connection is cut and the capture reconnects at its own position");
+            cutConnection();
+            // the next check is a new one
+            lastEventAt = System.currentTimeMillis();
+        }
+    }
+
+    /**
+     * Asks the capture whether the binlog file of the position is really gone.
+     *
+     * <p>The refusal of the file is only a suspicion: the same error is what the source says
+     * when it closes a connection because another replica with the same server_id has
+     * connected. The capture reads the binlog files of the source and tells.
+     *
+     * @param cause the failure of the connection
+     * @return {@code true} when the file of the position is not on the source any more
+     */
+    private boolean confirmPurged(Throwable cause) {
+        if (stateListener == null) {
+            // nobody can tell: the capture goes on, a reconnect is the safe answer
+            return false;
+        }
+        try {
+            return stateListener.confirmPurgedBinlog(cause, requestedFile);
+        } catch (RuntimeException e) {
+            LOG.log(
+                    Level.WARNING,
+                    "Failed to check whether the binlog file of the position is on the source any more: "
+                            + e.getMessage(),
+                    e);
+            return false;
+        }
+    }
+
+    /**
      * Whether the failure says that the binlog file of the position is not on the source any more.
      *
      * <p>The source purges its binlog files (the retention, a {@code PURGE BINARY LOGS}, a
      * {@code RESET MASTER}), and the file of the position is then not in the index of the files
      * any more. The server says so with the errors 1236 and 1237 of MySQL.
      *
+     * <p>The error 1236 does not always mean that: the source says the same when it closes an
+     * older connection because another replica with the same server_id has connected. Nothing is
+     * purged then, and the capture that stops itself loses the stream for good.
+     *
      * @param e the failure of the connection
-     * @return {@code true} when the file of the position has been purged
+     * @return {@code true} when the failure says that the file of the position has been purged
      */
     static boolean isPurgedBinlog(Throwable e) {
         Throwable cause = e;
         while (cause != null) {
+            String message = cause.getMessage();
+            if (message != null && isDuplicateReplica(message)) {
+                // another replica with the same server_id has connected: the source closed this
+                // connection, nothing has been purged
+                return false;
+            }
             if (cause instanceof ServerException server) {
                 int code = server.getErrorCode();
                 if (code == 1236 || code == 1237) {
                     return true;
                 }
             }
-            String message = cause.getMessage();
             if (message != null
                     && (message.contains("Could not find first log file name in binary log index file")
                             || message.contains("Could not find the last log file name in binary log index file"))) {
@@ -255,6 +419,20 @@ public class MySqlBinlogSource implements Closeable {
             cause = cause.getCause() == cause ? null : cause.getCause();
         }
         return false;
+    }
+
+    /**
+     * Whether the answer of the source says that another replica with the same server_id has
+     * connected.
+     *
+     * @param message the answer of the source
+     * @return whether it is the answer about the replica that connected
+     */
+    static boolean isDuplicateReplica(String message) {
+        return message != null
+                && (message.contains("has connected to the source")
+                        || message.contains("with the same server_uuid")
+                        || message.contains("with the same server_id"));
     }
 
     /**
@@ -322,6 +500,8 @@ public class MySqlBinlogSource implements Closeable {
                 }
             }
             c.setGtidSet(set);
+            // the GTID mode asks for a set of transactions and not for a file
+            this.requestedFile = null;
             LOG.info("starting in GTID mode: " + set);
         } else {
             String file = config.getBinlogFilename();
@@ -332,6 +512,9 @@ public class MySqlBinlogSource implements Closeable {
             }
             c.setBinlogFilename(file);
             c.setBinlogPosition(position);
+            // the file the source is asked for: it is the file the source refuses when it does
+            // not have it any more
+            this.requestedFile = file;
             LOG.info("starting in file/pos mode: " + file + ":" + position);
         }
 
@@ -343,6 +526,10 @@ public class MySqlBinlogSource implements Closeable {
             @Override
             public void onConnect(BinaryLogClient client) {
                 connected = true;
+                // the clock of the silence starts here: the source has just answered, it has
+                // had no reason to send anything yet
+                lastEventAt = System.currentTimeMillis();
+                lastSeenEvents = eventsReceived.get();
                 LOG.info("binlog connection established: " + config.getHost() + ":" + config.getPort()
                         + " serverId=" + config.getServerId()
                         + " position=" + positionDesc());
@@ -354,7 +541,7 @@ public class MySqlBinlogSource implements Closeable {
             @Override
             public void onCommunicationFailure(BinaryLogClient client, Exception ex) {
                 connected = false;
-                if (isPurgedBinlog(ex)) {
+                if (isPurgedBinlog(ex) && confirmPurged(ex)) {
                     // The file of the position is not on the source any more. The connector
                     // swallows this failure and returns: the capture would connect again, and
                     // the source would refuse the same file again, for ever. The capture stops
@@ -390,6 +577,9 @@ public class MySqlBinlogSource implements Closeable {
     }
 
     private void onEvent(Event event) {
+        // The event arrived: the connection is alive, whatever the event is (the heartbeat of the
+        // source counts too - it is the only proof that a quiet source still has its connection)
+        eventsReceived.incrementAndGet();
         List<CdcRecord> records;
         try {
             records = router.route(event);
@@ -518,6 +708,15 @@ public class MySqlBinlogSource implements Closeable {
      */
     public BinlogEventRouter router() {
         return router;
+    }
+
+    /**
+     * The binlog file the client asked the source for.
+     *
+     * @return the file, {@code null} in the GTID mode or before the first connection
+     */
+    public String requestedFile() {
+        return requestedFile;
     }
 
     /**

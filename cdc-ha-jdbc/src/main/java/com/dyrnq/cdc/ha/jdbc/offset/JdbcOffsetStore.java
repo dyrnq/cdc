@@ -11,6 +11,7 @@ import java.util.logging.Logger;
 import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialect;
 import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialects;
 import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 
@@ -291,7 +292,7 @@ public class JdbcOffsetStore implements OffsetStore {
             if (c != null && !c.isClosed()) {
                 return c;
             }
-            c = DriverManager.getConnection(jdbcUrl, username, password);
+            c = DriverManager.getConnection(JdbcUrls.withTimeouts(jdbcUrl), username, password);
             c.setAutoCommit(true);
             this.connection = c;
             return c;

@@ -332,6 +332,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
     schema_blocked = max(schema_blocked, blocked)
     sink_failures = number(sink.get("counters", {}).get("failures"))
     failovers = number(stats.get("failovers"))
+    deaths = number(stats.get("deaths"))
     schema_changes = number(stats.get("schema_changes"))
     ddl_seen = len(ddl_statements)
     row_metadata = stats.get("row_metadata", "")
@@ -354,6 +355,9 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         problems.append("the sink reported %d processing failure(s)" % sink_failures)
     if failovers < 1 and failover_required(args):
         problems.append("no failover happened during the run")
+    if deaths:
+        problems.append(
+            "%d replica(s) died on their own: a capture must not give up on its own" % deaths)
     if schema_changes and ddl_seen < schema_changes:
         problems.append(
             "the sink saw %d DDL message(s) but %d schema change(s) were made" % (ddl_seen, schema_changes))
@@ -392,6 +396,7 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 ["the leader kills (SIGKILL)", stats.get("leader_kills", "?")],
                 ["the graceful stops (SIGTERM)", stats.get("graceful_stops", "?")],
                 ["the standby restarts", stats.get("standby_restarts", "?")],
+                ["the replicas that died on their own", stats.get("deaths", "0")],
                 [
                     "the takeover latency (min / avg / max)",
                     "%s / %s / %s s" % (latency_min, latency, latency_max),
