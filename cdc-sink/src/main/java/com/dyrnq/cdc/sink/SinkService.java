@@ -98,6 +98,14 @@ public class SinkService implements LifecycleBean {
 
     private final AtomicBoolean paused = new AtomicBoolean();
 
+    /**
+     * The landing is up: the sink lands the messages it polls.
+     *
+     * <p>It is false while the destination cannot be reached: the sink waits for it and consumes
+     * nothing (see {@link #createLanding()}).
+     */
+    private final AtomicBoolean landingReady = new AtomicBoolean();
+
     private final AtomicLong polled = new AtomicLong();
 
     private final AtomicLong handled = new AtomicLong();
@@ -151,6 +159,11 @@ public class SinkService implements LifecycleBean {
     private volatile Thread worker;
 
     private volatile String lastError = "";
+
+    /**
+     * The reason the landing did not come up, empty when it is up.
+     */
+    private volatile String landingError = "";
 
     private volatile String lastSummary = "";
 
@@ -213,6 +226,10 @@ public class SinkService implements LifecycleBean {
      * Starts the consumption: the consumer is created, the topics are subscribed and the worker that
      * lands the messages is started.
      *
+     * <p>The landing is created by the worker, not here: the destination is not always there when
+     * the sink starts (the database is restarting, the network is not ready yet), and the worker
+     * waits for it instead of the process dying (see {@link #createLanding()}).
+     *
      * <p>The method is called once, when the application is up. Calling it again does nothing.
      */
     public synchronized void startConsuming() {
@@ -222,9 +239,12 @@ public class SinkService implements LifecycleBean {
         this.consumer = MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()));
         this.deadLetter = new DeadLetter(config.deadLetterDir);
         this.decoder = new MessageDecoder(config, deadLetter);
-        this.writer =
-                SinkFactory.createWriter(config.sink.type, config.toSinkContext(sinkOptions(), this::reportSkipped));
         this.landingPolicy = normalizeLandingPolicy(config.landingPolicy);
+        // The type of the landing is checked here, and not in the worker that creates it: a
+        // wrong type is a wrong configuration, not a transient failure, and the process has to
+        // stop and say what is wrong (a worker that dies would leave a sink that consumes
+        // nothing behind).
+        SinkFactory.provider(config.sink.type);
 
         List<String> topics = config.mq.topics;
         try {
@@ -318,9 +338,62 @@ public class SinkService implements LifecycleBean {
     }
 
     /**
+     * Creates the landing and waits for it to come up.
+     *
+     * <p>The destination is not always there when the sink starts: the database is restarting, the
+     * network is not ready yet, the connection times out. The sink does not die for that — it
+     * retries the landing with a backoff and consumes nothing while the destination cannot be
+     * reached (the offset is committed only after a successful landing, so nothing is lost and
+     * nothing is taken from the queue that cannot be landed).
+     *
+     * <p>A <b>wrong configuration</b> is not a transient failure: an unknown type of landing is
+     * not retried, the process stops and says what is wrong.
+     *
+     * @return whether the landing came up; {@code false} when the sink is stopping
+     */
+    private boolean createLanding() {
+        int attempt = 0;
+        while (running.get()) {
+            attempt++;
+            try {
+                SinkWriter w = SinkFactory.createWriter(
+                        config.sink.type, config.toSinkContext(sinkOptions(), this::reportSkipped));
+                this.writer = w;
+                this.landingReady.set(true);
+                this.landingError = "";
+                LOG.info("the landing '" + config.sink.type + "' is up");
+                return true;
+            } catch (IllegalArgumentException e) {
+                // the type of the landing is unknown: the configuration is wrong, retrying would
+                // only repeat the same failure
+                throw e;
+            } catch (RuntimeException e) {
+                this.landingError = String.valueOf(e.getMessage());
+                long wait = backoffMs(attempt);
+                String message = "The landing '" + config.sink.type + "' did not come up (attempt #" + attempt
+                        + "), it is tried again in " + wait + "ms: " + e.getMessage();
+                if (attempt == 1) {
+                    // The first failure carries the stack trace: the message of the exception is
+                    // often not enough to tell what went wrong (a timeout, a refused connection).
+                    LOG.log(Level.WARNING, message, e);
+                } else {
+                    LOG.log(Level.WARNING, message);
+                }
+                sleep(wait);
+            }
+        }
+        return false;
+    }
+
+    /**
      * Consume loop.
      */
     private void loop() {
+        // The landing comes up before the first message is polled: a sink whose destination cannot
+        // be reached consumes nothing, so nothing is lost while it waits for it.
+        if (!createLanding()) {
+            return;
+        }
         // A batch that has already been polled but is not fully landed yet; it is kept while paused and processed
         // after resume
         List<MqMessage> pending = new ArrayList<>();
@@ -593,6 +666,8 @@ public class SinkService implements LifecycleBean {
                 + " uptime=" + ((now - startedAt) / 1000L) + "s"
                 + " lastTopic=" + (lastTopic.isEmpty() ? "-" : lastTopic)
                 + " last=" + (lastLanded.isEmpty() ? "-" : lastLanded)
+                + " landingReady=" + landingReady.get()
+                + (landingError.isEmpty() ? "" : " landingError=" + landingError)
                 + (lastError.isEmpty() ? "" : " lastError=" + lastError));
     }
 
@@ -674,6 +749,10 @@ public class SinkService implements LifecycleBean {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("running", running.get());
         out.put("paused", paused.get());
+        // The landing is up: the sink lands what it polls. A sink whose destination cannot be
+        // reached waits for it and consumes nothing.
+        out.put("landingReady", landingReady.get());
+        out.put("landingError", landingError);
         out.put("instanceId", config.instanceId);
 
         Map<String, Object> mq = new LinkedHashMap<>();

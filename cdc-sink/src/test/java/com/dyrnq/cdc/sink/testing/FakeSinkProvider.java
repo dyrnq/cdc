@@ -30,6 +30,20 @@ public class FakeSinkProvider implements SinkProvider {
     private static volatile String brokenKey;
 
     /**
+     * The number of the creations of the landing that fail before it comes up.
+     */
+    private static volatile int failingCreations;
+
+    /**
+     * Makes the landing fail to come up the first times.
+     *
+     * @param count the number of the creations that fail
+     */
+    public static void failsFirstCreations(int count) {
+        failingCreations = count;
+    }
+
+    /**
      * The landing of the last creation; the test reads what it wrote.
      */
     private static volatile FakeWriter last;
@@ -57,6 +71,11 @@ public class FakeSinkProvider implements SinkProvider {
 
     @Override
     public SinkWriter createWriter(SinkContext context) {
+        if (failingCreations > 0) {
+            // the destination cannot be reached: the landing does not come up
+            failingCreations--;
+            throw new IllegalStateException("the destination cannot be reached (the test)");
+        }
         FakeWriter writer = new FakeWriter(context, brokenKey);
         last = writer;
         return writer;
