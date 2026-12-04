@@ -2136,6 +2136,12 @@ shutdown would be formatted and then dropped, without any error in the log. The 
 console handler back before they write them, so `capture stopped: …` and `sink stopped: …` really
 reach the operator.
 
+**The encoding of the log.** The log is UTF-8, whatever the locale of the host is. The handler of
+the console writes to `System.err`, and the charset of that stream (`stderr.encoding`) follows the
+locale: on a host whose locale is not a UTF-8 one (the `C` locale of a container, for instance),
+every character that is not ASCII would be written as `?` — the text of a row would be lost in the
+log of the `log` landing, which the end-to-end test parses.
+
 ---
 
 ## Known limitations

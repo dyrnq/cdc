@@ -1,12 +1,14 @@
 package com.dyrnq.cdc.spi.log;
 
 import java.util.logging.ConsoleHandler;
+import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
+import java.util.logging.StreamHandler;
 
 /**
- * A small helper for the log of the shutdown.
+ * A small helper for the log of the applications.
  *
  * <p><b>Why</b>: the JDK closes the handlers of {@code java.util.logging} when the JVM shuts down.
  * The {@code LogManager} registers a shutdown hook ("Logging-Cleaner") that resets the
@@ -19,6 +21,10 @@ import java.util.logging.Logger;
  *
  * <p>The handler writes to {@code System.err}, exactly like the default one of the JDK, and it uses
  * the same formatter: the lines look the same as the other ones of the log.
+ *
+ * <p>{@link #ensureUtf8()} makes the log UTF-8, whatever the locale of the host is: the bytes of
+ * the log are the bytes of the text of the rows, and a log that writes the Chinese of a row as
+ * {@code ?} has lost it (the landing that writes to the log is parsed by the end-to-end test).
  */
 public final class CdcLog {
 
@@ -44,6 +50,31 @@ public final class CdcLog {
             root.addHandler(handler);
         } catch (Exception | LinkageError e) {
             // the log is not worth breaking the shutdown for
+        }
+    }
+
+    /**
+     * Makes the log of the process UTF-8, whatever the locale of the host is.
+     *
+     * <p>The handler of the console writes to {@code System.err}, and the writer of a
+     * {@code java.util.logging} handler takes the charset of that stream when it is a
+     * {@code PrintStream}: the charset of {@code System.err} is {@code stderr.encoding}, which
+     * follows the locale of the host. On a host whose locale is not a UTF-8 one (the {@code C}
+     * locale of a container, for instance), every character that is not ASCII is written as
+     * {@code ?}: the text of a row is lost in the log, and nothing says so.
+     *
+     * <p>It never throws: a broken log must not break the startup.
+     */
+    public static void ensureUtf8() {
+        try {
+            Logger root = LogManager.getLogManager().getLogger("");
+            for (Handler handler : root.getHandlers()) {
+                if (handler instanceof StreamHandler stream) {
+                    stream.setEncoding("UTF-8");
+                }
+            }
+        } catch (Exception | LinkageError e) {
+            // the log is not worth breaking the startup for
         }
     }
 }

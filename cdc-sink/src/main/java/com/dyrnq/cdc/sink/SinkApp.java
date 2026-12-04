@@ -3,6 +3,7 @@ package com.dyrnq.cdc.sink;
 import java.nio.file.Paths;
 import org.noear.solon.Solon;
 import org.noear.solon.SolonApp;
+import com.dyrnq.cdc.spi.log.CdcLog;
 
 /**
  * Entry point of the sink side.
@@ -26,10 +27,15 @@ public class SinkApp {
      * @throws Exception if startup fails
      */
     public static void main(String[] args) throws Exception {
+        // The log of the process is UTF-8, whatever the locale of the host is: the bytes of the
+        // log are the bytes of the text of the rows.
+        CdcLog.ensureUtf8();
         SolonApp app = Solon.start(SinkApp.class, args, a -> loadExternalConfig(a));
         // The server of the application is up: the sink takes the messages of the queue only now. A
         // sink that could not bind its port must not consume anything (see SinkService).
         if (app.context().isStarted()) {
+            // The framework may have replaced the handlers of the log: they are set back to UTF-8
+            CdcLog.ensureUtf8();
             SinkService sink = app.context().getBean(SinkService.class);
             if (sink != null) {
                 sink.startConsuming();
