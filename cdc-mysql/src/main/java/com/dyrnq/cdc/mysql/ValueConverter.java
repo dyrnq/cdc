@@ -2,7 +2,7 @@ package com.dyrnq.cdc.mysql;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -108,7 +108,12 @@ public final class ValueConverter {
     }
 
     /**
-     * Renders a binary column as base64, decodes a text column as UTF-8.
+     * Renders a binary column as base64, decodes a text column with the charset of the column.
+     *
+     * <p>The bytes of a text column are the bytes of the charset of that column: a column of
+     * {@code gbk} holds its text in GBK, and decoding it as UTF-8 would replace every byte that
+     * is not valid UTF-8 with U+FFFD - the text would be lost. A column whose charset is unknown
+     * (the source does not say) is decoded as UTF-8.
      *
      * @param column column metadata
      * @param bytes  the raw bytes
@@ -118,7 +123,8 @@ public final class ValueConverter {
         if (column != null && column.isBinary()) {
             return Base64.getEncoder().encodeToString(bytes);
         }
-        return new String(bytes, StandardCharsets.UTF_8);
+        Charset charset = column == null ? MySqlCharsets.DEFAULT : MySqlCharsets.of(column.getCharset());
+        return new String(bytes, charset);
     }
 
     /**

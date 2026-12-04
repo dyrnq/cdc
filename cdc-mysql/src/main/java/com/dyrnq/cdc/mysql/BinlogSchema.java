@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mysql;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.function.IntFunction;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata;
 
@@ -38,6 +39,22 @@ public final class BinlogSchema {
      *         schema cannot be rebuilt (the server does not send the column names)
      */
     public static TableSchema from(TableSchema jdbc, TableMapEventData tableMap) {
+        return from(jdbc, tableMap, null);
+    }
+
+    /**
+     * Builds the schema of a table from the TABLE_MAP event of the binlog.
+     *
+     * @param jdbc      the schema of the table as the JDBC knows it now; {@code null} when the
+     *                  table cannot be read (no privilege, the table does not exist)
+     * @param tableMap  the TABLE_MAP event of the position
+     * @param charsetOf the name of the charset of a collation id of the source; {@code null} when
+     *                  the source cannot be asked, and then the charset of a column that the
+     *                  source dropped is unknown (its text is decoded as UTF-8)
+     * @return the schema of the table at the position of the event, or {@code null} when the
+     *         schema cannot be rebuilt (the server does not send the column names)
+     */
+    public static TableSchema from(TableSchema jdbc, TableMapEventData tableMap, IntFunction<String> charsetOf) {
         if (notRebuildable(jdbc, tableMap) != null) {
             return null;
         }
@@ -51,7 +68,8 @@ public final class BinlogSchema {
         List<ColumnMeta> columns = new ArrayList<>(names.size());
         for (int i = 0; i < names.size(); i++) {
             ColumnMeta known = jdbc.column(names.get(i));
-            columns.add(known != null ? new ColumnMeta(known) : BinlogColumnTypes.from(tableMap, i, metadata));
+            columns.add(
+                    known != null ? new ColumnMeta(known) : BinlogColumnTypes.from(tableMap, i, metadata, charsetOf));
         }
 
         BitSet signedness = metadata.getSignedness();

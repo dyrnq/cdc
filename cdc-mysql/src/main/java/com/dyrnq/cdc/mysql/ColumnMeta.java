@@ -43,6 +43,15 @@ public class ColumnMeta {
     private boolean binary;
 
     /**
+     * The charset of the column as MySQL names it ({@code utf8mb4}, {@code gbk}, ...); empty
+     * when the column has no charset (a number, a date) or when the source does not say.
+     *
+     * <p>The bytes of a text column are the bytes of that charset, so the text is decoded with
+     * it (see {@link MySqlCharsets}).
+     */
+    private String charset = "";
+
+    /**
      * Candidate values of ENUM / SET, in definition order.
      */
     private List<String> enumValues = new ArrayList<>();
@@ -127,6 +136,7 @@ public class ColumnMeta {
         this.typeName = other.typeName;
         this.unsigned = other.unsigned;
         this.binary = other.binary;
+        this.charset = other.charset;
         this.enumValues = new ArrayList<>(other.enumValues);
         this.kind = other.kind;
         this.pkOrdinal = other.pkOrdinal;
@@ -220,6 +230,21 @@ public class ColumnMeta {
      */
     public void setBinary(boolean binary) {
         this.binary = binary;
+    }
+
+    /**
+     * @return the charset of the column as MySQL names it, empty when it has none
+     */
+    public String getCharset() {
+        return charset;
+    }
+
+    /**
+     * @param charset the charset of the column as MySQL names it ({@code utf8mb4}, {@code gbk},
+     *                ...); empty when the column has no charset
+     */
+    public void setCharset(String charset) {
+        this.charset = charset == null ? "" : charset;
     }
 
     /**

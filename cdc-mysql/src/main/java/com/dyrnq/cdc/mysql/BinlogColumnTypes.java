@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mysql;
 import java.sql.Types;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.IntFunction;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata;
 import com.github.shyiko.mysql.binlog.event.deserialization.ColumnType;
@@ -49,6 +50,23 @@ public final class BinlogColumnTypes {
      * @return the definition of the column (an empty one when the binlog does not know the type)
      */
     public static ColumnMeta from(TableMapEventData tableMap, int index, TableMapEventMetadata metadata) {
+        return from(tableMap, index, metadata, null);
+    }
+
+    /**
+     * Builds the definition of a column of a position out of the binlog.
+     *
+     * @param tableMap  the TABLE_MAP event of the position
+     * @param index     the index of the column
+     * @param metadata  the metadata of the position (the names, the charsets, the candidate values of
+     *                  the enums); it may be {@code null} when the source does not send it
+     * @param charsetOf the name of the charset of a collation id of the source; {@code null} when
+     *                  the source cannot be asked, and then the charset of the column is unknown
+     *                  (the text is decoded as UTF-8)
+     * @return the definition of the column (an empty one when the binlog does not know the type)
+     */
+    public static ColumnMeta from(
+            TableMapEventData tableMap, int index, TableMapEventMetadata metadata, IntFunction<String> charsetOf) {
         ColumnMeta column = new ColumnMeta();
         byte[] types = tableMap == null ? null : tableMap.getColumnTypes();
         if (types == null || index < 0 || index >= types.length) {
@@ -66,9 +84,41 @@ public final class BinlogColumnTypes {
         column.setTypeName(typeName(type));
         column.setJdbcType(jdbcType(type));
         column.setBinary(binary(type, metadata, charsetIndex(types, index)));
+        column.setCharset(charset(type, metadata, charsetIndex(types, index), charsetOf));
         applyKind(column, type, metadata, types, index);
         applySize(column, type, meta);
         return column;
+    }
+
+    /**
+     * The name of the charset of a column.
+     *
+     * <p>The binlog carries the <b>collation id</b> of the column, not the name of its charset,
+     * so the source is asked which charset that collation belongs to. A column that has no
+     * charset (a number, a date) has none here either.
+     *
+     * @param type         the type of the column in the binlog
+     * @param metadata     the metadata of the position
+     * @param charsetIndex the index of the column in the list of the charsets
+     * @param charsetOf    the name of the charset of a collation id of the source; {@code null}
+     *                     when the source cannot be asked
+     * @return the name of the charset of the column, empty when it has none or when it is unknown
+     */
+    private static String charset(
+            ColumnType type, TableMapEventMetadata metadata, int charsetIndex, IntFunction<String> charsetOf) {
+        if (charsetOf == null || metadata == null || !hasCharset(type)) {
+            return "";
+        }
+        List<Integer> charsets = metadata.getColumnCharsets();
+        if (charsets == null || charsetIndex < 0 || charsetIndex >= charsets.size()) {
+            return "";
+        }
+        Integer charset = charsets.get(charsetIndex);
+        if (charset == null) {
+            return "";
+        }
+        String name = charsetOf.apply(charset.intValue());
+        return name == null ? "" : name;
     }
 
     /**

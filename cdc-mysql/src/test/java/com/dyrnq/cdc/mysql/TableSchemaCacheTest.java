@@ -38,6 +38,8 @@ class TableSchemaCacheTest {
 
     private static final String TABLE = "t_schema";
 
+    private static final String CHARSET_TABLE = "t_charset";
+
     private static Connection admin;
 
     @BeforeAll
@@ -70,6 +72,14 @@ class TableSchemaCacheTest {
                     + "status ENUM('new','paid','done') NOT NULL DEFAULT 'new', "
                     + "tags SET('a','b','c') NULL, "
                     + "PRIMARY KEY(id), UNIQUE KEY uk_order_no(order_no)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            st.execute("CREATE TABLE " + CHARSET_TABLE + " ("
+                    + "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, "
+                    + "txt VARCHAR(64) CHARACTER SET gbk NULL, "
+                    + "lat VARCHAR(64) CHARACTER SET latin1 NULL, "
+                    + "utf VARCHAR(64) CHARACTER SET utf8mb4 NULL, "
+                    + "qty INT NOT NULL DEFAULT 0, "
+                    + "PRIMARY KEY(id)"
                     + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         } catch (SQLException e) {
             admin = null;
@@ -205,6 +215,37 @@ class TableSchemaCacheTest {
             assertEquals(1, cache.size());
             cache.get(DB, TABLE);
             assertEquals(1, cache.size());
+        }
+    }
+
+    @Test
+    @DisplayName("the charset of every column is read from the source")
+    void theCharsetsOfTheColumns() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            TableSchema schema = cache.get(DB, CHARSET_TABLE);
+            assertNotNull(schema);
+            assertEquals("gbk", column(schema, "txt").getCharset());
+            assertEquals("latin1", column(schema, "lat").getCharset());
+            assertEquals("utf8mb4", column(schema, "utf").getCharset());
+            // a column without a charset (a number) has none
+            assertEquals("", column(schema, "qty").getCharset());
+        }
+    }
+
+    @Test
+    @DisplayName("the charset of a collation id is read from the source")
+    void theCharsetOfACollation() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            // the ids are the ones of information_schema.collations
+            assertEquals("gbk", cache.charsetOf(28));
+            assertEquals("utf8mb4", cache.charsetOf(45));
+            assertEquals("latin1", cache.charsetOf(8));
+            assertEquals("binary", cache.charsetOf(63));
+            assertNull(cache.charsetOf(9999));
         }
     }
 

@@ -44,6 +44,10 @@ public class TableSchemaCache implements Closeable {
 
     private final Map<String, TableSchema> cache = new ConcurrentHashMap<>();
 
+    private final Map<Integer, String> collations = new ConcurrentHashMap<>();
+
+    private volatile boolean collationsRead;
+
     private volatile Connection connection;
 
     public TableSchemaCache(String jdbcUrl, String username, String password) {
@@ -169,8 +173,41 @@ public class TableSchemaCache implements Closeable {
                     applyColumnDetail(column, detail);
                 }
             }
+            reportCharsets(db, table, columns);
         }
         return columns;
+    }
+
+    /**
+     * Says which columns of a table are not in UTF-8.
+     *
+     * <p>The text of such a column is decoded with the charset of the column and lands in the
+     * destination as UTF-8: the characters are the ones that were written, but the destination
+     * does not sort them the way the source does. A charset that the JVM does not know is worse:
+     * the text is decoded as UTF-8 and the characters that are not valid UTF-8 are lost.
+     *
+     * @param db      the database name
+     * @param table   the table name
+     * @param columns the columns of the table
+     */
+    private void reportCharsets(String db, String table, List<ColumnMeta> columns) {
+        for (ColumnMeta column : columns) {
+            String charset = column.getCharset();
+            if (charset.isEmpty() || MySqlCharsets.isUtf8(charset)) {
+                continue;
+            }
+            if (!MySqlCharsets.isKnown(charset)) {
+                LOG.log(
+                        Level.WARNING,
+                        "the charset " + charset + " of the column " + db + "." + table + "." + column.getName()
+                                + " is not known to the JVM: the text of that column is decoded as UTF-8 and it may be mangled");
+            } else {
+                LOG.log(
+                        Level.INFO,
+                        "the text of the column " + db + "." + table + "." + column.getName() + " is in " + charset
+                                + ": it is decoded with that charset and it lands in the destination as UTF-8");
+            }
+        }
     }
 
     /**
@@ -189,7 +226,8 @@ public class TableSchemaCache implements Closeable {
     private Map<String, ColumnDetail> readColumnDetails(String db, String table) throws SQLException {
         Map<String, ColumnDetail> details = new TreeMap<>();
         String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, "
-                + "NUMERIC_SCALE, DATETIME_PRECISION, IS_NULLABLE FROM information_schema.columns "
+                + "NUMERIC_SCALE, DATETIME_PRECISION, IS_NULLABLE, CHARACTER_SET_NAME "
+                + "FROM information_schema.columns "
                 + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
         try (PreparedStatement ps = connection().prepareStatement(sql)) {
             ps.setString(1, db);
@@ -204,11 +242,46 @@ public class TableSchemaCache implements Closeable {
                                     rs.getLong(4),
                                     rs.getLong(5),
                                     rs.getLong(6),
-                                    !"NO".equalsIgnoreCase(rs.getString(7))));
+                                    !"NO".equalsIgnoreCase(rs.getString(7)),
+                                    rs.getString(8)));
                 }
             }
         }
         return details;
+    }
+
+    /**
+     * The name of the charset of a collation.
+     *
+     * <p>The binlog carries the <b>collation id</b> of every column, not the name of its
+     * charset: the ids are the ones of {@code information_schema.collations}, so the source is
+     * asked which charset a collation belongs to. The table is read once and kept.
+     *
+     * @param collationId the id of the collation
+     * @return the name of the charset of that collation, {@code null} when the source does not
+     *         know that id
+     */
+    public String charsetOf(int collationId) {
+        if (!collationsRead) {
+            readCollations();
+        }
+        return collations.get(collationId);
+    }
+
+    /**
+     * Reads the collations of the source (the id of every collation and the name of its charset).
+     */
+    private void readCollations() {
+        String sql = "SELECT ID, CHARACTER_SET_NAME FROM information_schema.collations";
+        try (PreparedStatement ps = connection().prepareStatement(sql);
+                ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                collations.put(rs.getInt(1), rs.getString(2));
+            }
+            collationsRead = true;
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "the collations of the source cannot be read: " + e.getMessage());
+        }
     }
 
     /**
@@ -220,6 +293,9 @@ public class TableSchemaCache implements Closeable {
      * @param numericScale      the scale of a decimal column (0 when there is none)
      * @param datetimePrecision the fractional seconds of a temporal column (0 when there are none)
      * @param nullable          whether the column accepts nulls
+     * @param charset           the charset of the column as MySQL names it ({@code utf8mb4},
+     *                          {@code gbk}, ...), {@code null} when the column has no charset
+     *                          (a number, a date)
      */
     private record ColumnDetail(
             String columnType,
@@ -227,7 +303,8 @@ public class TableSchemaCache implements Closeable {
             long numericPrecision,
             long numericScale,
             long datetimePrecision,
-            boolean nullable) {}
+            boolean nullable,
+            String charset) {}
 
     private void collectColumns(
             DatabaseMetaData meta, String catalog, String schemaPattern, String table, List<ColumnMeta> out)
@@ -284,6 +361,7 @@ public class TableSchemaCache implements Closeable {
     private void applyColumnDetail(ColumnMeta column, ColumnDetail detail) {
         column.setColumnType(detail.columnType());
         column.setNullable(detail.nullable());
+        column.setCharset(detail.charset());
         switch (ColumnTypes.family(column)) {
             case ColumnSchema.CHAR:
             case ColumnSchema.VARCHAR:

@@ -121,6 +121,44 @@ class ValueConverterTest {
     }
 
     @Test
+    @DisplayName("the text of a column is decoded with the charset of the column")
+    void theCharsetOfTheColumn() {
+        // the bytes of "中文" in GBK: they are not valid UTF-8, so decoding them as UTF-8 would
+        // replace every one of them with U+FFFD and the text would be lost
+        byte[] gbk = {(byte) 0xD6, (byte) 0xD0, (byte) 0xCE, (byte) 0xC4};
+
+        ColumnMeta column = column(Types.VARCHAR);
+        column.setCharset("gbk");
+        assertEquals("中文", ValueConverter.convert(column, gbk, 0));
+
+        // the same bytes decoded as UTF-8: the text is mangled
+        ColumnMeta utf8 = column(Types.VARCHAR);
+        assertEquals("����", ValueConverter.convert(utf8, gbk, 0));
+    }
+
+    @Test
+    @DisplayName("a column whose charset is not known is decoded as UTF-8")
+    void anUnknownCharset() {
+        // the bytes of "中文" in GBK
+        byte[] gbk = {(byte) 0xD6, (byte) 0xD0, (byte) 0xCE, (byte) 0xC4};
+
+        ColumnMeta column = column(Types.VARCHAR);
+        column.setCharset("armscii8");
+        assertEquals("����", ValueConverter.convert(column, gbk, 0));
+    }
+
+    @Test
+    @DisplayName("the text of a latin1 column keeps its characters")
+    void latin1() {
+        // "café" in latin1 (the é is 0xE9)
+        byte[] latin1 = {0x63, 0x61, 0x66, (byte) 0xE9};
+
+        ColumnMeta column = column(Types.VARCHAR);
+        column.setCharset("latin1");
+        assertEquals("café", ValueConverter.convert(column, latin1, 0));
+    }
+
+    @Test
     @DisplayName("a BIT is rendered as the base64 of a fixed length byte array")
     void bitSet() {
         ColumnMeta bit = column(Types.BIT);

@@ -520,7 +520,7 @@ public class BinlogEventRouter {
                 // the schema of that position is already built
                 return known.schema;
             }
-            TableSchema rebuilt = BinlogSchema.from(schema, tableMap);
+            TableSchema rebuilt = BinlogSchema.from(schema, tableMap, schemaCache::charsetOf);
             if (rebuilt != null) {
                 positionSchemas.put(key, new PositionSchema(tableMap, schema, rebuilt));
                 LOG.info(

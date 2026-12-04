@@ -440,6 +440,24 @@ values (see [the landings of the sink](#the-landings-of-the-sink)).
 | BINARY/VARBINARY/BLOB/JSON/GEOMETRY/BIT | **base64 string**                                                                             |
 | NULL                                 | `null` (the key is kept)                                                                        |
 
+**The charset of a column.** The bytes of a text column are the bytes of the charset of that
+column: a column of `gbk` holds the Chinese text in GBK, and decoding those bytes as UTF-8
+replaces every byte that is not valid UTF-8 with U+FFFD — the text is lost, and nothing says so.
+The capture therefore decodes **each text column with the charset that column really has** (the
+charset is read from `information_schema.columns` of the source, and the collation id of the binlog
+gives it back for a column that the source dropped after the position). The text that is published
+is always UTF-8, and the columns of the destination are UTF-8 too: the charset is converted, the
+text is not. The capture says so for every column that is not UTF-8:
+
+```
+the text of the column demo.t_order.txt is in gbk: it is decoded with that charset and it lands
+in the destination as UTF-8
+```
+
+A charset that the JVM does not know (the obsolete ones: `armscii8`, `dec8`, `hp8`, `keybcs2`,
+`swe7`, `geostd8`) is decoded as UTF-8, and the capture warns that the text of such a column may
+be mangled.
+
 ---
 
 ## Configuration
@@ -2250,6 +2268,12 @@ reach the operator.
     batch is landed and the offset moves on. Only a landing that tells a permanent failure from a
     transient one can do that; the JDBC landing does (it writes the rows one by one, each of them
     in a savepoint, to find the row that does not fit the destination).
+22. **The candidate values of an ENUM or of a SET are decoded by the connector, not by the
+    capture**: they come from the `COLUMN_TYPE` of `information_schema.columns`, and the connector
+    reads them with the charset of its connection (UTF-8). A column of `gbk` whose ENUM carries
+    Chinese labels therefore publishes the labels mangled, even though the **values** of that
+    column are decoded with the charset of the column. The value itself (the index of the ENUM)
+    is fine: only the labels are affected.
 
 ---
 
