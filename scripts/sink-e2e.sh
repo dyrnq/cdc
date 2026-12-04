@@ -17,7 +17,8 @@
 #      primary key is gone, the row of the new one is there;
 #   7. a delete removes the row;
 #   8. a table of the source without a primary key lands in the technical key column
-#      (__cdc_key);
+#      (__cdc_key), and an update of one of its rows replaces it: the identity of such a row is
+#      the whole row, so the row of the old identity is gone;
 #   9. a column that is added in the source is added in the destinations;
 #  10. the sink commits its offsets;
 #  11. a message that cannot be decoded (a poison message) does not block the partition: it is
@@ -916,13 +917,18 @@ for i in $(seq 1 "$NOPK_ROWS"); do
 done
 mysql_root "$DB" -e "INSERT INTO $NOPK_TABLE(tag, payload) VALUES $NOPK_VALUES;"
 
+log "updating a row of the table without a primary key"
+# the identity of a row of that table is the whole row: the update changes it, so the row of the
+# old identity has to be removed by the landing, the new one has to take its place
+mysql_root "$DB" -e "UPDATE $NOPK_TABLE SET payload='payload-2-updated' WHERE tag='tag-2';"
+
 log "adding a column to the table of the source"
 mysql_root "$DB" -e "ALTER TABLE $TABLE ADD COLUMN extra VARCHAR(32) NULL;"
 mysql_root "$DB" -e "UPDATE $TABLE SET extra='extra-1' WHERE order_no='SINK-01';"
 
 # the rows, the update, the update that changes the primary key, the delete, the rows of the table
-# without a primary key, the DDL and the update that follows it
-EXPECTED=$(( ROWS + 1 + 1 + 1 + NOPK_ROWS + 1 + 1 ))
+# without a primary key, the update of one of them, the DDL and the update that follows it
+EXPECTED=$(( ROWS + 1 + 1 + 1 + NOPK_ROWS + 1 + 1 + 1 ))
 info "the test waits for $EXPECTED messages"
 write_workload
 
@@ -1489,6 +1495,30 @@ PG_NOPK=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\";")
 [ "$PG_NOPK" = "$NOPK_ROWS" ] && pass "the $NOPK_ROWS rows without a primary key landed in PostgreSQL" \
                                "$PG_NOPK rows" \
                                || fail "the PostgreSQL destination holds $PG_NOPK rows without a primary key" "$PG_NOPK rows"
+
+# the update of a row of that table replaced it: the identity of the row is the whole row, so the
+# row of the old identity is gone and the row of the new one took its place (the count does not
+# change)
+MYSQL_NOPK_OLD=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='tag-2|payload-2';")
+PG_NOPK_OLD=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='tag-2|payload-2';")
+MYSQL_NOPK_NEW=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $NOPK_TABLE WHERE __cdc_key='tag-2|payload-2-updated';")
+PG_NOPK_NEW=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$NOPK_TABLE\" WHERE __cdc_key='tag-2|payload-2-updated';")
+[ "$MYSQL_NOPK_OLD" = "0" ] && pass "the row of the old identity is gone from MySQL" \
+                              "the row of the technical key tag-2|payload-2 is not there" \
+                              || fail "the row of the old identity is still in MySQL" \
+                                     "$MYSQL_NOPK_OLD rows still hold the technical key tag-2|payload-2"
+[ "$PG_NOPK_OLD" = "0" ] && pass "the row of the old identity is gone from PostgreSQL" \
+                           "the row of the technical key tag-2|payload-2 is not there" \
+                           || fail "the row of the old identity is still in PostgreSQL" \
+                                  "$PG_NOPK_OLD rows still hold the technical key tag-2|payload-2"
+[ "$MYSQL_NOPK_NEW" = "1" ] && pass "the row of the new identity is in MySQL" \
+                              "the row of the technical key tag-2|payload-2-updated is there" \
+                              || fail "the row of the new identity is not in MySQL" \
+                                     "$MYSQL_NOPK_NEW rows hold the technical key tag-2|payload-2-updated"
+[ "$PG_NOPK_NEW" = "1" ] && pass "the row of the new identity is in PostgreSQL" \
+                           "the row of the technical key tag-2|payload-2-updated is there" \
+                           || fail "the row of the new identity is not in PostgreSQL" \
+                                  "$PG_NOPK_NEW rows hold the technical key tag-2|payload-2-updated"
 
 # the technical key column holds the key of the message: the values of the row joined with a bar
 MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHERE tag='tag-1';")
