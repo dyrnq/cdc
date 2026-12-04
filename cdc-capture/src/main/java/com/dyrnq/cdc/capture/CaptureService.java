@@ -5,6 +5,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -16,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.noear.solon.Solon;
 import org.noear.solon.annotation.Component;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.core.AppContext;
@@ -111,6 +113,14 @@ public class CaptureService implements LifecycleBean {
      * The error of MySQL when a statement does not exist (the syntax error).
      */
     private static final int ERROR_SYNTAX = 1064;
+
+    /**
+     * A binlog file of the source.
+     *
+     * @param name the name of the file
+     * @param size the size of the file on the disk (bytes)
+     */
+    public record BinlogFile(String name, long size) {}
 
     @Inject
     private CaptureConfig config;
@@ -308,6 +318,14 @@ public class CaptureService implements LifecycleBean {
             startPipeline(sourceConfig);
             LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
                     + startOffsetDesc);
+        } catch (PurgedBinlogException e) {
+            // The start position is not on the source any more: the window is lost, and every
+            // replica of the group fails the same way (they share the offset). The capture
+            // stops instead of trying again and again.
+            LOG.log(Level.SEVERE, "The capture stops: " + e.getMessage(), e);
+            this.leader = false;
+            election.release();
+            Solon.stop(1);
         } catch (Exception e) {
             LOG.log(Level.SEVERE, "Failed to take over the capture: " + e.getMessage(), e);
             this.leader = false;
@@ -365,6 +383,23 @@ public class CaptureService implements LifecycleBean {
                                 Level.WARNING,
                                 "binlog disconnected: " + (cause == null ? "unknown" : cause.getMessage()),
                                 cause);
+                    }
+
+                    @Override
+                    public void onPurgedBinlog(Throwable cause) {
+                        // The capture cannot go on: the increments that were written after the
+                        // position are not on the source any more. The process goes away instead
+                        // of staying up with its port bound and nothing captured - an
+                        // orchestrator that sees a healthy process would not know that the
+                        // capture is dead.
+                        LOG.log(
+                                Level.SEVERE,
+                                "The capture stops: the binlog of the position is not on the source any more ("
+                                        + (cause == null ? "unknown" : cause.getMessage())
+                                        + "). The rows of the window have to be loaded again (a snapshot of the"
+                                        + " source) before the capture goes on.",
+                                cause);
+                        Solon.stop(1);
                     }
                 });
         this.source.start();
@@ -600,6 +635,11 @@ public class CaptureService implements LifecycleBean {
      * policy of a corrupted offset ({@code cdc.capture.offset-corrupt-policy}) decides, and the
      * capture does not fall back to the current position of the source on its own.
      *
+     * <p>The position that is decided is <b>checked</b> against the binlog files of the source: a
+     * file that has been purged cannot be read, and the connector would fail over and over again
+     * without saying why. The policy of a purged binlog
+     * ({@code cdc.capture.purged-binlog-policy}) decides instead.
+     *
      * @param sourceConfig the source configuration
      */
     private void resolveStartPosition(MySqlSourceConfig sourceConfig) {
@@ -622,17 +662,216 @@ public class CaptureService implements LifecycleBean {
             }
         }
         String description = resolveStartPosition(sourceConfig, saved);
-        if (description != null) {
-            this.startOffsetDesc = description;
+        if (description == null) {
+            // nothing is configured and nothing is stored: the capture starts at the current
+            // position of the source, which is on the source by definition
+            BinlogOffset now = currentServerOffset(sourceConfig);
+            if (now != null) {
+                sourceConfig.setBinlogFilename(now.getFile());
+                sourceConfig.setBinlogPosition(now.getPosition());
+                this.startOffsetDesc = now.getFile() + ":" + now.getPosition() + " (current offset)";
+            } else {
+                this.startOffsetDesc = "unknown (MySQL will decide once the connection is established)";
+            }
             return;
         }
+        this.startOffsetDesc = validateStartPosition(sourceConfig, description);
+    }
+
+    /**
+     * Checks that the source still has the start position, and applies the policy when it does not.
+     *
+     * <p>The source purges its binlog files: the increments that were written after the start
+     * position are then not on the source any more, and the capture cannot read them. The
+     * connector asks for a file that does not exist and fails, every three seconds, for ever -
+     * the capture never starts, never publishes, and the log holds nothing but the errors of the
+     * connector.
+     *
+     * <p>The check is done in the file/pos mode: in the GTID mode the position is a set of
+     * transactions and not a file.
+     *
+     * @param sourceConfig the source configuration (it is updated with the resolved position)
+     * @param description  the description of the position that was decided
+     * @return the description of the position the capture starts at
+     */
+    private String validateStartPosition(MySqlSourceConfig sourceConfig, String description) {
+        String file = sourceConfig.getBinlogFilename();
+        if (file == null || file.isBlank()) {
+            // the GTID mode: the position is a set of transactions, not a file
+            return description;
+        }
+        long position = sourceConfig.getBinlogPosition();
+        List<BinlogFile> files = serverBinlogFiles(sourceConfig);
+        if (files == null || files.isEmpty()) {
+            // the files cannot be read: the capture cannot tell whether the position is there, and
+            // it starts anyway (the connector says what it thinks of the position)
+            LOG.warning("The binlog files of the source cannot be read: the start position " + file + ":" + position
+                    + " cannot be checked");
+            return description;
+        }
+        String reason = missingPosition(files, file, position);
+        if (reason == null) {
+            return description;
+        }
+
+        String configured = config.purgedBinlogPolicy;
+        CaptureConfig.PurgedBinlogPolicy policy = config.effectivePurgedBinlogPolicy();
+        if (configured != null
+                && !configured.isBlank()
+                && CaptureConfig.PurgedBinlogPolicy.parse(configured) != policy) {
+            LOG.warning("The purged-binlog-policy is unknown (" + configured + "): the policy '"
+                    + policy.name().toLowerCase(Locale.ROOT) + "' is applied");
+        }
+        String resolved = applyPurgedPolicy(
+                policy,
+                file,
+                position,
+                reason,
+                sourceConfig,
+                () -> earliestServerOffset(sourceConfig),
+                () -> currentServerOffset(sourceConfig));
+        if (resolved != null) {
+            return resolved;
+        }
+        // the policy 'latest' and the source does not tell its current position: the capture
+        // starts where the source is, and the connector decides
         BinlogOffset now = currentServerOffset(sourceConfig);
-        if (now != null) {
-            sourceConfig.setBinlogFilename(now.getFile());
-            sourceConfig.setBinlogPosition(now.getPosition());
-            this.startOffsetDesc = now.getFile() + ":" + now.getPosition() + " (current offset)";
-        } else {
-            this.startOffsetDesc = "unknown (MySQL will decide once the connection is established)";
+        if (now == null) {
+            return "unknown (the source does not tell its current position)";
+        }
+        sourceConfig.setBinlogFilename(now.getFile());
+        sourceConfig.setBinlogPosition(now.getPosition());
+        return now.getFile() + ":" + now.getPosition() + " (current offset)";
+    }
+
+    /**
+     * The reason why the source does not have the position any more.
+     *
+     * @param files    the binlog files of the source
+     * @param file     the file of the position
+     * @param position the position in the file
+     * @return the reason, {@code null} when the source still has the position
+     */
+    static String missingPosition(List<BinlogFile> files, String file, long position) {
+        BinlogFile found = null;
+        for (BinlogFile candidate : files) {
+            if (candidate.name().equals(file)) {
+                found = candidate;
+                break;
+            }
+        }
+        if (found == null) {
+            return "the binlog file '" + file + "' is not on the source any more (the oldest file it still has is '"
+                    + files.get(0).name() + "'), it has been purged";
+        }
+        if (position > found.size()) {
+            return "the position " + position + " of the binlog file '" + file + "' is past the end of the file ("
+                    + found.size() + " bytes), the file is not the one the position was taken from";
+        }
+        return null;
+    }
+
+    /**
+     * Applies the policy of a start position that the source does not have any more.
+     *
+     * <p>{@code fail} (the default) refuses to start: the capture stops and says that the binlog
+     * of the start position has been purged, so that an operator recovers the window (a snapshot
+     * of the source) before the capture goes on. {@code earliest} starts at the oldest binlog file
+     * the source still has, {@code latest} starts at the current position of the source - the
+     * increments of the window are <b>lost</b> in both cases, which is why they have to be chosen
+     * explicitly.
+     *
+     * @param policy         the policy
+     * @param file           the file of the start position
+     * @param position       the position of the start position
+     * @param reason         why the source does not have the position any more
+     * @param sourceConfig   the source configuration (it is updated with the resolved position)
+     * @param earliestOffset reads the oldest binlog file of the source
+     * @param currentOffset  reads the current position of the source
+     * @return the description of the position, {@code null} when the resolution continues (the
+     *         {@code latest} policy, when the source does not tell its current position)
+     * @throws IllegalStateException when the policy is {@code fail} (the capture does not start)
+     */
+    static String applyPurgedPolicy(
+            CaptureConfig.PurgedBinlogPolicy policy,
+            String file,
+            long position,
+            String reason,
+            MySqlSourceConfig sourceConfig,
+            Supplier<BinlogOffset> earliestOffset,
+            Supplier<BinlogOffset> currentOffset) {
+        switch (policy) {
+            case EARLIEST -> {
+                BinlogOffset earliest = earliestOffset.get();
+                if (earliest == null) {
+                    throw new IllegalStateException("The start position of the capture is not on the source any more ("
+                            + reason + ") and the policy 'earliest' cannot read the oldest binlog file of the source:"
+                            + " grant the REPLICATION CLIENT privilege to the account of the capture");
+                }
+                // the file/pos mode: the GTID set would decide the position otherwise
+                sourceConfig.setGtidSet(null);
+                sourceConfig.setBinlogFilename(earliest.getFile());
+                sourceConfig.setBinlogPosition(earliest.getPosition());
+                LOG.severe("The start position of the capture is not on the source any more (" + reason + "): the"
+                        + " capture starts at the oldest binlog file of the source (" + earliest.getFile() + ":"
+                        + earliest.getPosition() + "), the increments of the window are LOST");
+                return earliest.getFile() + ":" + earliest.getPosition()
+                        + " (the oldest binlog file of the source: the start position has been purged)";
+            }
+            case LATEST -> {
+                BinlogOffset now = currentOffset.get();
+                if (now == null) {
+                    // the caller asks the source for its current position
+                    return null;
+                }
+                sourceConfig.setGtidSet(null);
+                sourceConfig.setBinlogFilename(now.getFile());
+                sourceConfig.setBinlogPosition(now.getPosition());
+                LOG.severe("The start position of the capture is not on the source any more (" + reason + "): the"
+                        + " capture starts at the current position of the source (" + now.getFile() + ":"
+                        + now.getPosition()
+                        + "), the increments of the window are LOST");
+                return now.getFile() + ":" + now.getPosition()
+                        + " (the current position of the source: the start position has been purged)";
+            }
+            default ->
+                throw new PurgedBinlogException(
+                        "The start position of the capture is not on the source any more ("
+                                + reason
+                                + "). The capture does not start: the increments that were written after that position"
+                                + " are not in the binlog of the source any more, and they cannot be read."
+                                + " Load the rows of the window again (a snapshot of the source), or set"
+                                + " cdc.capture.purged-binlog-policy explicitly:"
+                                + " 'earliest' starts at the oldest binlog file of the source (the increments of the window are"
+                                + " lost),"
+                                + " 'latest' starts at the current position of the source (the increments of the window are lost)");
+        }
+    }
+
+    /**
+     * Reads the binlog files of the source.
+     *
+     * <p>The first file of {@code SHOW BINARY LOGS} is the oldest one that was not purged yet, and
+     * the size of a file is the size it has on the disk: a position that is past the end of a file
+     * is not a position of that file.
+     *
+     * @param sourceConfig the source configuration
+     * @return the files of the source, {@code null} when they cannot be read
+     */
+    private List<BinlogFile> serverBinlogFiles(MySqlSourceConfig sourceConfig) {
+        try (Connection conn = DriverManager.getConnection(
+                        sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword());
+                Statement st = conn.createStatement()) {
+            List<BinlogFile> files = new ArrayList<>();
+            try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
+                while (rs.next()) {
+                    files.add(new BinlogFile(rs.getString("Log_name"), rs.getLong("File_size")));
+                }
+            }
+            return files;
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, "Failed to read the binlog files of the source: " + e.getMessage());
+            return null;
         }
     }
 

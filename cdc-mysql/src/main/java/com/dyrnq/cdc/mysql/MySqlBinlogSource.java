@@ -11,6 +11,7 @@ import com.dyrnq.cdc.model.CdcRecord;
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
+import com.github.shyiko.mysql.binlog.network.ServerException;
 
 /**
  * MySQL binlog capture source.
@@ -72,6 +73,18 @@ public class MySqlBinlogSource implements Closeable {
          * @param cause the reason of the disconnection
          */
         void onDisconnected(Throwable cause);
+
+        /**
+         * The capture cannot go on: the binlog file of the position is not on the source any
+         * more.
+         *
+         * <p>The source stops the reading of the binlog and says why; a capture that listens
+         * stops its pipeline and tells its operator that the window has to be loaded again. The
+         * default implementation does nothing.
+         *
+         * @param cause the reason of the failure
+         */
+        default void onPurgedBinlog(Throwable cause) {}
     }
 
     private final MySqlSourceConfig config;
@@ -87,6 +100,12 @@ public class MySqlBinlogSource implements Closeable {
     private final StateListener stateListener;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+
+    /**
+     * Whether the failure of a purged binlog has already been reported: the source stops on the
+     * first one, and the shutdown of the connection produces a second one.
+     */
+    private final AtomicBoolean purgedReported = new AtomicBoolean(false);
 
     private volatile Thread thread;
 
@@ -178,6 +197,13 @@ public class MySqlBinlogSource implements Closeable {
                 if (!running.get()) {
                     break;
                 }
+                if (isPurgedBinlog(e)) {
+                    // The file of the position is not on the source any more: the position cannot
+                    // be reached, and the same connection would fail the same way for ever. The
+                    // capture stops here, and the log says why.
+                    stopOnPurgedBinlog(e);
+                    break;
+                }
                 LOG.log(
                         Level.WARNING,
                         "binlog connection dropped, reconnecting in 3 seconds at " + positionDesc() + ": "
@@ -198,6 +224,65 @@ public class MySqlBinlogSource implements Closeable {
                 cutByCapture = false;
                 sleepQuietly(3000L);
             }
+        }
+    }
+
+    /**
+     * Whether the failure says that the binlog file of the position is not on the source any more.
+     *
+     * <p>The source purges its binlog files (the retention, a {@code PURGE BINARY LOGS}, a
+     * {@code RESET MASTER}), and the file of the position is then not in the index of the files
+     * any more. The server says so with the errors 1236 and 1237 of MySQL.
+     *
+     * @param e the failure of the connection
+     * @return {@code true} when the file of the position has been purged
+     */
+    static boolean isPurgedBinlog(Throwable e) {
+        Throwable cause = e;
+        while (cause != null) {
+            if (cause instanceof ServerException server) {
+                int code = server.getErrorCode();
+                if (code == 1236 || code == 1237) {
+                    return true;
+                }
+            }
+            String message = cause.getMessage();
+            if (message != null
+                    && (message.contains("Could not find first log file name in binary log index file")
+                            || message.contains("Could not find the last log file name in binary log index file"))) {
+                return true;
+            }
+            cause = cause.getCause() == cause ? null : cause.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * Stops the capture: the binlog file of the position is not on the source any more.
+     *
+     * <p>The position cannot be reached, and every reconnect would fail the same way: the capture
+     * stops instead of asking the source again and again. The failure is reported once (the
+     * shutdown of the connection produces it a second time), and the capture that listens stops
+     * its pipeline.
+     *
+     * @param cause the failure of the connection
+     */
+    private void stopOnPurgedBinlog(Throwable cause) {
+        if (!purgedReported.compareAndSet(false, true)) {
+            return;
+        }
+        LOG.log(
+                Level.SEVERE,
+                "the binlog file of the position is not on the source any more ("
+                        + (cause == null ? "unknown" : cause.getMessage()) + "): the capture stops at "
+                        + positionDesc() + ". The increments that were written after that position are not in the"
+                        + " binlog of the source any more, and they cannot be read. Load the rows of the window again"
+                        + " (a snapshot of the source), or set cdc.capture.purged-binlog-policy to 'earliest' or"
+                        + " 'latest' and start the capture again",
+                cause);
+        running.set(false);
+        if (stateListener != null) {
+            stateListener.onPurgedBinlog(cause);
         }
     }
 
@@ -269,6 +354,14 @@ public class MySqlBinlogSource implements Closeable {
             @Override
             public void onCommunicationFailure(BinaryLogClient client, Exception ex) {
                 connected = false;
+                if (isPurgedBinlog(ex)) {
+                    // The file of the position is not on the source any more. The connector
+                    // swallows this failure and returns: the capture would connect again, and
+                    // the source would refuse the same file again, for ever. The capture stops
+                    // here, and the log says why.
+                    stopOnPurgedBinlog(ex);
+                    return;
+                }
                 LOG.log(Level.WARNING, "binlog communication failed at " + positionDesc() + ": " + ex.getMessage(), ex);
             }
 

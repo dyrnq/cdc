@@ -315,6 +315,11 @@ therefore has to be **idempotent** (the JDBC landing uses an upsert by the prima
 consumer keeps only the newest delivery of a message: the list of the delivered messages does not
 grow with every redelivery, and a message that was delivered again is not acknowledged twice.
 
+**The capture streams the changes, it does not copy the rows that are already there.** The first
+start of a table is a snapshot (the rows as they are) followed by the increments (the changes that
+come after it). The snapshot belongs to the operator — the procedure is in
+[The first start: the snapshot of the source](#the-first-start-the-snapshot-of-the-source).
+
 ---
 
 ## Wire format contract
@@ -496,6 +501,7 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.offset-persist`                            | `true`                   | whether the offset is persisted                                                                                                                                          |
 | `cdc.capture.offset-store`                              | `file`                   | the implementation of the offset storage: `file` (local file, single instance, the only built-in one), `jdbc` (a table of a JDBC database), `zookeeper` (a znode) or `redis` (a hash); the last three are **required by the HA mode** and need their add-on jar in `lib/`; any other Java SPI implementation works too |
 | `cdc.capture.offset-corrupt-policy`                     | `fail`                   | what the capture does when the offset storage holds an offset that cannot be read: `fail` (the default, the capture refuses to start), `earliest` (the capture starts at the oldest binlog file of the source, everything is replayed) or `latest` (the capture starts at the current position of the source, the increments of the window are lost); **the file storage only**, a shared storage that cannot be read always stops the capture |
+| `cdc.capture.purged-binlog-policy`                      | `fail`                   | what the capture does when the binlog file of its start position is not on the source any more (the source purged it): `fail` (the default, the capture refuses to start and says that the window has to be loaded again), `earliest` (the capture starts at the oldest binlog file of the source) or `latest` (the capture starts at the current position of the source); the increments of the window are **lost** in the two last cases; **the file/pos mode only** |
 | `cdc.capture.offset-options.*`                          | —                        | the options of the offset storage, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                   |
 | `cdc.capture.ha.enabled`                                | unset                    | `true`/`false` forces the HA mode on/off; when it is unset, the mode is on as soon as an election is configured (it requires a **shared** offset storage)                   |
 | `cdc.capture.ha.elector`                                | empty                    | the implementation of the leader election: `jdbc` (the advisory lock of a JDBC database), `zookeeper` (the ephemeral nodes), `redis` (a lease on a key) or any other Java SPI implementation; empty = no election, the HA mode is off; the backends are add-on jars in `lib/` |
@@ -1979,6 +1985,60 @@ backpressure goes back to MySQL → the binlog of the source database piles up o
 **Being slow is fine, losing data is not**. If the `queue.size` in `/status` keeps approaching
 `queue.capacity`, the downstream (or the MQ) cannot keep up.
 
+### The first start: the snapshot of the source
+
+The capture streams the **changes** of the source. It does **not** copy the rows that are already
+there: the first start of a table is made of two halves, and they are not made by the same tool.
+
+- the **snapshot**: the rows of the source as they are at a given instant. It belongs to the
+  operator (or to another tool): this project reads the binlog of the source and nothing else (the
+  tables are only read for the schema of a table), so it never copies the data of the source.
+- the **increments**: the changes that come after the snapshot. They are what the capture publishes
+  and what the sink lands.
+
+The consequence of that boundary is that the snapshot and the position of the capture have to
+**correspond to the same instant** — otherwise the destination ends up with rows that are too old
+or too new.
+
+The procedure of a first start:
+
+1. take the snapshot **with the position of the source in it**: `mysqldump --single-transaction
+   --source-data=2` (MySQL 8.0; `--master-data=2` before it) writes the binlog file and the
+   position of the dump into the dump itself, and the snapshot is a consistent read view of the
+   InnoDB tables — the position and the rows belong to the same instant;
+2. load the snapshot into the destination (the landing is an **upsert** by the primary key, so the
+   rows of the snapshot can be loaded into a destination that already holds rows);
+3. start the capture at the position of the dump: `--cdc.capture.mysql.binlog-filename=<file>
+   --cdc.capture.mysql.binlog-position=<position>` (or `gtid-set` in the GTID mode). The capture
+   publishes the changes that come after that position, and the sink writes them over the rows of
+   the snapshot.
+
+**The order matters.** The position has to be read **at the same instant** as the snapshot, or
+**before** it: a position that is read *after* the snapshot leaves a gap (the changes that
+happened in between are neither in the snapshot nor in the stream, and they are lost for good). A
+position that is read *before* the snapshot is safe — the stream then covers a superset of the
+window, and the increments of the window are written over the rows of the snapshot (the landing is
+an upsert, so the destination converges to the state of the source). The `--source-data=2` of the
+dump does both at once. The position can also be read by hand (`SHOW BINARY LOG STATUS`, or
+`SHOW MASTER STATUS` before MySQL 8.4), but then it is the operator who has to take the snapshot
+at that instant.
+
+**A window that was lost is loaded again with a snapshot.** When the capture stops because the
+binlog of its position has been purged (see
+[Offset resumption](#offset-resumption)), the increments of that window are gone for good: they
+are not in the binlog of the source any more and no tool can read them. The rows of the window are
+loaded **again** with a snapshot of the source (a new dump of the tables that were written in the
+window), and the capture goes on:
+
+- with `purged-binlog-policy=earliest` the capture starts at the oldest binlog file the source
+  still has: the increments that are still there are replayed and written over the rows of the
+  snapshot (the landing is idempotent, so the duplicates are harmless);
+- with `purged-binlog-policy=latest` the capture starts at the current position of the source: the
+  increments of the window are only in the snapshot, and nowhere else.
+
+The snapshot of the recovery has to be taken **after** the decision, and the capture has to start at
+the position of that snapshot — the same rule as the first start.
+
 ### Offset resumption
 
 The offset is written **after** the batch has been delivered successfully, so a restart replays at
@@ -2054,6 +2114,38 @@ standby (it tries again).
 
 The write of the offset fails loudly as well: the storage throws (like the shared ones do), the
 publisher retries the batch, and the offset does not move past a batch that is not on the disk.
+
+**A start position that the source does not have any more is a failure, not a position.** The
+source purges its binlog files (the retention of the server, a `PURGE BINARY LOGS`, a
+`RESET MASTER`), and the increments that were written after the start position are then **not on
+the source any more**: no tool can read them any more. The capture checks the position against the
+binlog files of the source (`SHOW BINARY LOGS`) **before it starts**, and the policy
+`cdc.capture.purged-binlog-policy` decides:
+
+- `fail` (the default): the capture refuses to start and says that the binlog of the start
+  position has been purged — the window has to be loaded again (a snapshot of the source) before
+  the capture goes on. The process goes away with the exit code 1: a capture that is up but
+  captures nothing is a lie;
+- `earliest`: the capture starts at the oldest binlog file the source still has, and the increments
+  of the window are **lost**;
+- `latest`: the capture starts at the current position of the source, and the increments of the
+  window are **lost**.
+
+The check is done in the **file/pos mode**: in the GTID mode the position is a set of transactions
+and not a file. It does not depend on the storage: the binlog of the offset of a shared storage can
+be purged as well.
+
+Without that check the failure looks like a broken connection: the connector asks for a file that
+does not exist, the server refuses it, and the capture connects again — over and over again, for
+ever. It never starts, never publishes, and the log holds nothing but the errors of the connector.
+
+**The same failure at runtime stops the capture.** The binlog of the position can be purged while
+the capture runs (a retention that is shorter than a downtime). The server then says that it does
+not know the file any more (the errors 1236 and 1237 of MySQL). The capture does **not** reconnect
+for ever: it stops, says that the binlog of the position has been purged, and the process goes
+away — so that the operator sees the reason instead of a log full of the errors of the connector,
+and an orchestrator sees a capture that is dead instead of a capture that waits for a source that
+will never answer.
 
 ### Scaling
 

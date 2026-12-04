@@ -377,6 +377,78 @@ public class CaptureConfig {
     }
 
     /**
+     * What the capture does when the binlog file of its start position is not on the source any
+     * more: {@code fail} (the default), {@code earliest} or {@code latest}.
+     *
+     * <p>The source purges its binlog files (the retention of {@code binlog_expire_logs_seconds},
+     * a {@code PURGE BINARY LOGS}, a {@code RESET MASTER}). The increments that were written after
+     * the start position are then not on the source any more, and the capture cannot read them:
+     * the connector asks for a file that does not exist and fails, over and over again.
+     *
+     * <ul>
+     *     <li>{@code fail}: the capture refuses to start and says that the binlog of the start
+     *     position has been purged - the window has to be loaded again (a snapshot of the source)
+     *     before the capture goes on;</li>
+     *     <li>{@code earliest}: the capture starts at the oldest binlog file the source still has:
+     *     the capture goes on, the increments of the window are <b>lost</b>;</li>
+     *     <li>{@code latest}: the capture starts at the current position of the source: the capture
+     *     goes on, the increments of the window are <b>lost</b>.</li>
+     * </ul>
+     *
+     * <p>The policy applies to the file/pos mode: in the GTID mode the position is a set of
+     * transactions and not a file.
+     */
+    public String purgedBinlogPolicy = "fail";
+
+    /**
+     * The policy of a start position that the source does not have any more.
+     */
+    public enum PurgedBinlogPolicy {
+
+        /**
+         * The capture refuses to start.
+         */
+        FAIL,
+
+        /**
+         * The capture starts at the oldest binlog file of the source.
+         */
+        EARLIEST,
+
+        /**
+         * The capture starts at the current position of the source.
+         */
+        LATEST;
+
+        /**
+         * Parses the configured value.
+         *
+         * @param value the configured value; empty means {@link #FAIL}
+         * @return the policy, {@link #FAIL} when the value is not known (the safest one: the
+         *         capture does not start on a position it cannot read)
+         */
+        public static PurgedBinlogPolicy parse(String value) {
+            if (value == null || value.isBlank()) {
+                return FAIL;
+            }
+            try {
+                return valueOf(value.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return FAIL;
+            }
+        }
+    }
+
+    /**
+     * The policy of a start position that the source does not have any more.
+     *
+     * @return the policy that is applied when the binlog file of the start position has been purged
+     */
+    public PurgedBinlogPolicy effectivePurgedBinlogPolicy() {
+        return PurgedBinlogPolicy.parse(purgedBinlogPolicy);
+    }
+
+    /**
      * Converts to the capture kernel configuration.
      *
      * @return the capture kernel configuration

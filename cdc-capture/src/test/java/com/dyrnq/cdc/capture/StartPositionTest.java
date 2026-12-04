@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.BinlogOffset;
@@ -277,5 +278,145 @@ class StartPositionTest {
         assertEquals(CaptureConfig.OffsetCorruptPolicy.FAIL, CaptureConfig.OffsetCorruptPolicy.parse(null));
         assertEquals(CaptureConfig.OffsetCorruptPolicy.EARLIEST, CaptureConfig.OffsetCorruptPolicy.parse("earliest"));
         assertEquals(CaptureConfig.OffsetCorruptPolicy.LATEST, CaptureConfig.OffsetCorruptPolicy.parse("Latest"));
+    }
+
+    @Test
+    @DisplayName("a position that is on the source is not purged")
+    void aPositionThatIsOnTheSourceIsNotPurged() {
+        List<CaptureService.BinlogFile> files = List.of(
+                new CaptureService.BinlogFile("binlog.000003", 1000L),
+                new CaptureService.BinlogFile("binlog.000004", 2000L));
+
+        assertNull(CaptureService.missingPosition(files, "binlog.000004", 1500L), "the position is on the source");
+        assertNull(CaptureService.missingPosition(files, "binlog.000004", 2000L), "the end of the file is a position");
+    }
+
+    @Test
+    @DisplayName("a file that is not on the source any more has been purged")
+    void aFileThatIsNotOnTheSourceHasBeenPurged() {
+        List<CaptureService.BinlogFile> files = List.of(new CaptureService.BinlogFile("binlog.000004", 2000L));
+
+        String reason = CaptureService.missingPosition(files, "binlog.000003", 1500L);
+
+        assertTrue(reason != null && reason.contains("purged"), "the operator has to know that the file is gone");
+        assertTrue(reason.contains("binlog.000004"), "the operator has to know what the source still has");
+    }
+
+    @Test
+    @DisplayName("a position past the end of the file is not a position of that file")
+    void aPositionPastTheEndOfTheFileIsNotAPositionOfIt() {
+        List<CaptureService.BinlogFile> files = List.of(new CaptureService.BinlogFile("binlog.000004", 2000L));
+
+        String reason = CaptureService.missingPosition(files, "binlog.000004", 2500L);
+
+        assertTrue(reason != null && reason.contains("past the end"), "the operator has to know what is wrong");
+    }
+
+    @Test
+    @DisplayName("a purged binlog stops the capture by default")
+    void aPurgedBinlogStopsTheCapture() {
+        MySqlSourceConfig config = config(null);
+        config.setBinlogFilename("binlog.000003");
+        config.setBinlogPosition(1500L);
+
+        IllegalStateException e = assertThrows(
+                PurgedBinlogException.class,
+                () -> CaptureService.applyPurgedPolicy(
+                        CaptureConfig.PurgedBinlogPolicy.FAIL,
+                        "binlog.000003",
+                        1500L,
+                        "the binlog file 'binlog.000003' is not on the source any more, it has been purged",
+                        config,
+                        () -> new BinlogOffset("binlog.000004", 4L),
+                        () -> new BinlogOffset("binlog.000004", 900L)));
+
+        assertTrue(e.getMessage().contains("purged-binlog-policy"), "the operator has to know what to do");
+        assertTrue(e.getMessage().contains("has been purged"), "the operator has to know what is wrong");
+    }
+
+    @Test
+    @DisplayName("the policy 'earliest' starts at the oldest binlog file of the source")
+    void theEarliestPolicyStartsAtTheOldestFileOfTheSource() {
+        MySqlSourceConfig config = config(null);
+        config.setBinlogFilename("binlog.000003");
+        config.setBinlogPosition(1500L);
+
+        String description = CaptureService.applyPurgedPolicy(
+                CaptureConfig.PurgedBinlogPolicy.EARLIEST,
+                "binlog.000003",
+                1500L,
+                "the binlog file 'binlog.000003' is not on the source any more, it has been purged",
+                config,
+                () -> new BinlogOffset("binlog.000004", 4L),
+                () -> new BinlogOffset("binlog.000004", 900L));
+
+        assertEquals("binlog.000004", config.getBinlogFilename());
+        assertEquals(4L, config.getBinlogPosition());
+        assertTrue(description.startsWith("binlog.000004:4"), description);
+    }
+
+    @Test
+    @DisplayName("the policy 'earliest' of a purged binlog fails when the source cannot tell its oldest file")
+    void theEarliestPolicyOfAPurgedBinlogFailsWithoutTheOldestFile() {
+        MySqlSourceConfig config = config(null);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> CaptureService.applyPurgedPolicy(
+                        CaptureConfig.PurgedBinlogPolicy.EARLIEST,
+                        "binlog.000003",
+                        1500L,
+                        "it has been purged",
+                        config,
+                        () -> null,
+                        () -> new BinlogOffset("binlog.000004", 900L)));
+    }
+
+    @Test
+    @DisplayName("the policy 'latest' starts at the current position of the source")
+    void theLatestPolicyStartsAtTheCurrentPosition() {
+        MySqlSourceConfig config = config(null);
+        config.setBinlogFilename("binlog.000003");
+        config.setBinlogPosition(1500L);
+
+        String description = CaptureService.applyPurgedPolicy(
+                CaptureConfig.PurgedBinlogPolicy.LATEST,
+                "binlog.000003",
+                1500L,
+                "it has been purged",
+                config,
+                () -> new BinlogOffset("binlog.000004", 4L),
+                () -> new BinlogOffset("binlog.000004", 900L));
+
+        assertEquals("binlog.000004", config.getBinlogFilename());
+        assertEquals(900L, config.getBinlogPosition());
+        assertTrue(description.startsWith("binlog.000004:900"), description);
+    }
+
+    @Test
+    @DisplayName("the policy 'latest' continues when the source does not tell its current position")
+    void theLatestPolicyContinuesWithoutACurrentPosition() {
+        MySqlSourceConfig config = config(null);
+
+        String description = CaptureService.applyPurgedPolicy(
+                CaptureConfig.PurgedBinlogPolicy.LATEST,
+                "binlog.000003",
+                1500L,
+                "it has been purged",
+                config,
+                () -> new BinlogOffset("binlog.000004", 4L),
+                () -> null);
+
+        assertNull(description, "the resolution continues: the source is asked for its current position");
+    }
+
+    @Test
+    @DisplayName("an unknown policy of a purged binlog is the safe one")
+    void anUnknownPurgedPolicyIsTheSafeOne() {
+        assertEquals(CaptureConfig.PurgedBinlogPolicy.FAIL, CaptureConfig.PurgedBinlogPolicy.parse("whatever"));
+        assertEquals(CaptureConfig.PurgedBinlogPolicy.FAIL, CaptureConfig.PurgedBinlogPolicy.parse(""));
+        assertEquals(CaptureConfig.PurgedBinlogPolicy.FAIL, CaptureConfig.PurgedBinlogPolicy.parse(null));
+        assertEquals(CaptureConfig.PurgedBinlogPolicy.EARLIEST, CaptureConfig.PurgedBinlogPolicy.parse("earliest"));
+        assertEquals(CaptureConfig.PurgedBinlogPolicy.LATEST, CaptureConfig.PurgedBinlogPolicy.parse("Latest"));
     }
 }

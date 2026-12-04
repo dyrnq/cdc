@@ -1,6 +1,8 @@
 package com.dyrnq.cdc.capture;
 
 import java.nio.file.Paths;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import org.noear.solon.Solon;
 import org.noear.solon.SolonApp;
 import com.dyrnq.cdc.spi.log.CdcLog;
@@ -22,6 +24,8 @@ import com.dyrnq.cdc.spi.log.CdcLog;
  */
 public class CaptureApp {
 
+    private static final Logger LOG = Logger.getLogger(CaptureApp.class.getName());
+
     /**
      * Starts the capture side.
      *
@@ -40,7 +44,17 @@ public class CaptureApp {
             CdcLog.ensureUtf8();
             CaptureService capture = app.context().getBean(CaptureService.class);
             if (capture != null) {
-                capture.startCapture();
+                try {
+                    capture.startCapture();
+                } catch (RuntimeException e) {
+                    // The capture does not start (the offset storage is broken, the start position
+                    // is not on the source any more): the process goes away instead of staying up
+                    // with its port bound and nothing captured. An orchestrator that sees a
+                    // healthy process would not know that the capture is dead.
+                    LOG.log(Level.SEVERE, "The capture does not start: " + e.getMessage(), e);
+                    Solon.stop(1);
+                    return;
+                }
             }
         }
         // Block until the process receives a stop signal (Solon registers a JVM shutdown hook and

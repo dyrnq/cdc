@@ -160,6 +160,23 @@ cdc:
     # it at the oldest binlog file would deliver everything again and break the continuity of the
     # failover, so a shared storage that cannot be read always stops the capture.
     offset-corrupt-policy: fail
+    # What the capture does when the binlog file of its start position is not on the source any
+    # more (the source purges its binlog files: the retention, a PURGE BINARY LOGS, a RESET
+    # MASTER). The increments that were written after the start position are then not on the
+    # source any more, and the capture cannot read them: the connector asks for a file that does
+    # not exist and fails, over and over again. The capture checks the position against the
+    # binlog files of the source before it starts, and the policy decides:
+    #   fail      (the default) the capture refuses to start and says that the binlog of the start
+    #             position has been purged - the window has to be loaded again (a snapshot of the
+    #             source) before the capture goes on
+    #   earliest  the capture starts at the oldest binlog file the source still has: the capture
+    #             goes on, the increments of the window are lost
+    #   latest    the capture starts at the current position of the source: the capture goes on,
+    #             the increments of the window are lost
+    #
+    # The policy applies to the file/pos mode: in the GTID mode the position is a set of
+    # transactions and not a file.
+    purged-binlog-policy: fail
     # High availability: the replicas of the same job compete for a lock, the winner captures the
     # stream, the others wait in standby and take over when it dies.
     #
