@@ -131,6 +131,21 @@ final class BinlogFixture {
     }
 
     /**
+     * Reads the bytes of the fixture file.
+     *
+     * @return the bytes of the binlog file
+     * @throws IOException when the read fails
+     */
+    static byte[] bytes() throws IOException {
+        try (InputStream in = BinlogFixture.class.getClassLoader().getResourceAsStream(FILE)) {
+            if (in == null) {
+                throw new IOException("fixture not found: " + FILE);
+            }
+            return in.readAllBytes();
+        }
+    }
+
+    /**
      * Reads the binlog events one by one out of the fixture file.
      *
      * @param tableMaps the registry that the TABLE_MAP events are read into (the router needs the
@@ -140,13 +155,7 @@ final class BinlogFixture {
      */
     static List<Event> events(TableMapRegistry tableMaps) throws IOException {
         EventDeserializer deserializer = EventDeserializerFactory.create(tableMaps.raw());
-        byte[] bytes;
-        try (InputStream in = BinlogFixture.class.getClassLoader().getResourceAsStream(FILE)) {
-            if (in == null) {
-                throw new IOException("fixture not found: " + FILE);
-            }
-            bytes = in.readAllBytes();
-        }
+        byte[] bytes = bytes();
         // Skip the 4 bytes of the binlog file header
         ByteArrayInputStream stream = new ByteArrayInputStream(Arrays.copyOfRange(bytes, 4, bytes.length));
         List<Event> out = new ArrayList<>();

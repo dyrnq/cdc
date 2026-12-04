@@ -31,6 +31,10 @@ import com.github.shyiko.mysql.binlog.network.ServerException;
  *         JDBC before it cuts the connection, so that it can tell a broken connection from a
  *         source that is gone;</li>
  *     <li>the event to {@link CdcRecord} conversion is delegated to {@link BinlogEventRouter}.</li>
+ *     <li>a position that <b>cannot be read</b> is not consumed: an event that cannot be
+ *     deserialized, a row that cannot be decoded and a schema that cannot be read cut the
+ *     connection, and the transaction is read again from its beginning. The offset never moves
+ *     past a row that was not published.</li>
  * </ul>
  *
  * <p><b>Single instance constraint</b>: a binlog dump is one ordered stream on the server and
@@ -178,6 +182,19 @@ public class MySqlBinlogSource implements Closeable {
     private volatile boolean cutByCapture;
 
     /**
+     * The capture is blocked: the events of the connection are not published.
+     *
+     * <p>When a position cannot be read (an event that cannot be deserialized, rows that cannot be
+     * decoded, a schema that cannot be read), the rows of that position must not be consumed: the
+     * offset would move past them and they would never be read again. The capture cuts the
+     * connection and reads the transaction again from its beginning, so nothing of the
+     * connection may be published in the meantime - <b>not even the commit of the transaction
+     * that cannot be read</b>: it would publish the transaction without the rows that are
+     * missing, and the position would move past them.
+     */
+    private volatile boolean blocked;
+
+    /**
      * The moment of the last line of a blocked capture.
      */
     private volatile long lastBlockedLogTs;
@@ -284,11 +301,18 @@ public class MySqlBinlogSource implements Closeable {
                     stopOnPurgedBinlog(e);
                     break;
                 }
-                LOG.log(
-                        Level.WARNING,
-                        "binlog connection dropped, reconnecting in 3 seconds at " + positionDesc() + ": "
-                                + e.getMessage(),
-                        e);
+                if (cutByCapture) {
+                    // The capture cut the connection itself (the position cannot be read): the
+                    // line of the block says why, and it is written at most once every 30
+                    // seconds. This one would only repeat it every few seconds.
+                    LOG.log(Level.FINE, "binlog connection dropped at " + positionDesc() + ": " + e.getMessage(), e);
+                } else {
+                    LOG.log(
+                            Level.WARNING,
+                            "binlog connection dropped, reconnecting in 3 seconds at " + positionDesc() + ": "
+                                    + e.getMessage(),
+                            e);
+                }
                 if (stateListener != null) {
                     stateListener.onDisconnected(e);
                 }
@@ -475,15 +499,7 @@ public class MySqlBinlogSource implements Closeable {
         // The GTID mode and the file/pos mode are mutually exclusive:
         // calling setGtidSet is exactly what turns the GTID mode on
         String gtidSet = config.getGtidSet();
-        BinlogOffset resume = router.resumeOffset();
-        if (resume != null) {
-            // The connection broke in the middle of the stream: the capture goes on where it
-            // stopped, not where it started. Going back to the start of the configuration would
-            // read the whole stream again and publish everything twice.
-            // The transaction that was being read is read again from its beginning, so the
-            // records that are still buffered are dropped.
-            router.resetTransaction();
-        }
+        BinlogOffset resume = prepareTheReconnect();
         if (gtidSet != null && !gtidSet.isBlank()) {
             // In the GTID mode the position is the set of the executed GTIDs: the server sends
             // the transactions that are not in it. The set of the configuration is merged with
@@ -525,11 +541,7 @@ public class MySqlBinlogSource implements Closeable {
         c.registerLifecycleListener(new BinaryLogClient.LifecycleListener() {
             @Override
             public void onConnect(BinaryLogClient client) {
-                connected = true;
-                // the clock of the silence starts here: the source has just answered, it has
-                // had no reason to send anything yet
-                lastEventAt = System.currentTimeMillis();
-                lastSeenEvents = eventsReceived.get();
+                connectionEstablished();
                 LOG.info("binlog connection established: " + config.getHost() + ":" + config.getPort()
                         + " serverId=" + config.getServerId()
                         + " position=" + positionDesc());
@@ -554,10 +566,10 @@ public class MySqlBinlogSource implements Closeable {
 
             @Override
             public void onEventDeserializationFailure(BinaryLogClient client, Exception ex) {
-                // The most common case is that, when joining in the middle with file/pos, the
-                // first event is already a row event (the TABLE_MAP is missing); the connector
-                // only warns and does not abort - without logging it the rows are silently lost
-                LOG.log(Level.WARNING, "event deserialization failed (rows may be lost): " + ex.getMessage(), ex);
+                // The connector only warns and goes on to the next event: the rows of this event
+                // would be lost, and the commit of the transaction that follows would move the
+                // position past them. The capture does not let that happen.
+                MySqlBinlogSource.this.onEventDeserializationFailure(ex);
             }
 
             @Override
@@ -576,10 +588,78 @@ public class MySqlBinlogSource implements Closeable {
         }
     }
 
-    private void onEvent(Event event) {
+    /**
+     * Prepares the reconnect: the capture goes on where it stopped, not where it started.
+     *
+     * <p>Going back to the start of the configuration would read the whole stream again and
+     * publish everything twice. The transaction that was being read is read again from its
+     * beginning, so the records that are still buffered are dropped.
+     *
+     * @return the position the capture goes back to, {@code null} when nothing has been read yet
+     */
+    BinlogOffset prepareTheReconnect() {
+        BinlogOffset resume = router.resumeOffset();
+        if (resume != null) {
+            // The connection broke in the middle of the stream: the capture goes on where it
+            // stopped, not where it started. Going back to the start of the configuration would
+            // read the whole stream again and publish everything twice.
+            // The transaction that was being read is read again from its beginning, so the
+            // records that are still buffered are dropped.
+            router.resetTransaction();
+        }
+        return resume;
+    }
+
+    /**
+     * The connection has been established: the capture is not blocked any more.
+     *
+     * <p>The transaction that could not be read is read again from its beginning (the resume
+     * position is the beginning of the transaction), so the events of the new connection can be
+     * published.
+     */
+    void connectionEstablished() {
+        connected = true;
+        blocked = false;
+        // the clock of the silence starts here: the source has just answered, it has
+        // had no reason to send anything yet
+        lastEventAt = System.currentTimeMillis();
+        lastSeenEvents = eventsReceived.get();
+    }
+
+    /**
+     * @return whether the capture is blocked on a position that cannot be read
+     */
+    boolean blocked() {
+        return blocked;
+    }
+
+    /**
+     * @return the position the capture goes back to when the connection is cut
+     */
+    BinlogOffset resumeOffset() {
+        return router.resumeOffset();
+    }
+
+    /**
+     * Routes an event of the binlog and publishes the records it produces.
+     *
+     * <p>An event that cannot be read does not reach this method (the connector skips it and
+     * reports it), but the events that follow it do: they are not published either, the
+     * transaction they belong to is read again from its beginning.
+     *
+     * @param event the event
+     */
+    void onEvent(Event event) {
         // The event arrived: the connection is alive, whatever the event is (the heartbeat of the
         // source counts too - it is the only proof that a quiet source still has its connection)
         eventsReceived.incrementAndGet();
+        if (blocked) {
+            // The capture is blocked on a position that cannot be read: the events that follow it
+            // are not published, the commit of the transaction in particular. It would publish the
+            // transaction without the rows that could not be read, and the position would move
+            // past them: they would be lost for good.
+            return;
+        }
         List<CdcRecord> records;
         try {
             records = router.route(event);
@@ -588,9 +668,10 @@ public class MySqlBinlogSource implements Closeable {
             // position cannot be decoded, so they must not be consumed - the connection is cut
             // here, and the capture reads them again when the source answers (dropping them
             // would lose the data, and the offset would move past them).
-            LOG.log(
-                    Level.WARNING,
-                    "the schema of the source cannot be read, the connection is cut: " + e.getMessage(),
+            blocked = true;
+            logBlocked(
+                    "the schema of the source cannot be read, the capture is blocked and the connection is cut: "
+                            + e.getMessage(),
                     e);
             cutByCapture = true;
             cutConnection();
@@ -601,7 +682,11 @@ public class MySqlBinlogSource implements Closeable {
             // the offset would move past them and they would never be read again. The connection
             // is cut, and the capture reads the transaction again from its beginning - the rows
             // are published as soon as they can be decoded.
-            logBlocked(e);
+            blocked = true;
+            logBlocked(
+                    "the rows of " + e.table()
+                            + " cannot be decoded, the capture is blocked and the connection is cut: " + e.reason(),
+                    e);
             cutByCapture = true;
             cutConnection();
             return;
@@ -614,26 +699,47 @@ public class MySqlBinlogSource implements Closeable {
     }
 
     /**
+     * Reports an event of the binlog that could not be read.
+     *
+     * <p>The connector does not abort when it cannot read an event: it says so and goes on to the
+     * next one. The rows of the event would be lost, and the commit of the transaction that
+     * follows would move the position past them. The capture does not let that happen: it is
+     * blocked, the connection is cut, and the transaction is read again from its beginning (the
+     * resume position is the beginning of the transaction), so the rows that could not be read
+     * are read again instead of being lost.
+     *
+     * @param cause the failure of the connector
+     */
+    void onEventDeserializationFailure(Exception cause) {
+        blocked = true;
+        cutByCapture = true;
+        logBlocked(
+                "an event of the binlog cannot be read, the capture is blocked and the connection is cut: "
+                        + cause.getMessage()
+                        + " (the most common cause is a start position in the middle of a transaction: the TABLE_MAP"
+                        + " of the table is missing then)",
+                cause);
+        cutConnection();
+    }
+
+    /**
      * Writes the line of a blocked capture.
      *
      * <p>The capture stays blocked as long as the source cannot be decoded, and it tries again
      * every few seconds: one line per attempt would drown the log, so the line is written at
      * most once every {@link #BLOCKED_LOG_INTERVAL_MS} milliseconds.
      *
-     * @param e the failure of the decoding
+     * @param message what cannot be read
+     * @param cause   the failure
      */
-    private void logBlocked(UndecodableRowException e) {
+    private void logBlocked(String message, Throwable cause) {
         long now = System.currentTimeMillis();
         long last = lastBlockedLogTs;
         if (last != 0L && now - last < BLOCKED_LOG_INTERVAL_MS) {
             return;
         }
         lastBlockedLogTs = now;
-        LOG.log(
-                Level.SEVERE,
-                "the rows of " + e.table() + " cannot be decoded, the capture is blocked and the connection is cut: "
-                        + e.reason(),
-                e);
+        LOG.log(Level.SEVERE, message, cause);
     }
 
     /**

@@ -1907,6 +1907,11 @@ sink (default 8091):
   does not match the binlog) is not consumed either: the offset does not move past it, the capture
   cuts the connection and reads the transaction again. The capture is blocked until the source can
   be decoded (the operator has to repair it), and its log says why.
+- capture: an event of the binlog that **cannot be read** (the connector cannot deserialize it) is
+  not consumed either: the capture cuts the connection and reads the transaction again from its
+  beginning, so the rows of that event are read again instead of being lost. Nothing of that
+  transaction is published in the meantime — **not even its commit**, which would publish the
+  transaction without the rows that are missing and move the position past them.
 - sink: the consumption offset is committed only after a whole batch has been landed; a failed
   landing is retried in place and **does not commit the offset**, so after a process restart
   that batch of messages is replayed.
@@ -2281,6 +2286,7 @@ operator needs:
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
 | `the rows of … cannot be decoded, the capture is blocked and the connection is cut: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, or the schema of the table cannot be read). The row is **not lost** — the offset does not move past it, the transaction is read again — and the counters `schema.mismatch` / `schema.blocked` of `/status` count it |
+| `an event of the binlog cannot be read, the capture is blocked and the connection is cut: …`   | an event that the connector could not deserialize: the capture cuts the connection and reads the transaction again from its beginning, so **no row is lost**. The most common cause is a start position in the middle of a transaction: the TABLE_MAP of the table is missing then |
 | `the schema of the position is rebuilt: … columnCount=…` | the capture resumed at a position that lies before a DDL and rebuilt the schema of that position out of the binlog: the rows of that window are published instead of being dropped |
 | `capture stopped: published=… publishFailures=… enqueued=…` / `sink stopped: polled=… handled=… commits=… failures=…` | the final counters of the process                                     |
 | `[SINK] topic=… op=… db=… table=… key=… ts=… row={…}`                        | the changes themselves (the `log` landing)                                                                              |
