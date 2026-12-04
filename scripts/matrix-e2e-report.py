@@ -32,8 +32,12 @@ def read_cells(directory):
     """Reads the result of the cells of the run.
 
     Every cell writes a file whose fields are tab separated: the name of the cell, the queue, the
-    HA mode, the landing, the position mode of the capture, the status, the duration in seconds,
+    HA mode, the landing, the variant of the cell, the status, the duration in seconds,
     the detail of a failure and the fault the cell was put under (empty when it had none).
+
+    The variant of a cell is the list of its variants: "pos" (the file and the position in the
+    binlog), "gtid" (the set of the transactions the server has executed) and "nokey" (the
+    capture builds no key).
 
     :param directory: the directory of the results
     :return: the cells, the name of the cell -> the result
@@ -50,14 +54,14 @@ def read_cells(directory):
                     continue
                 name = parts[0]
                 if len(parts) >= 8:
-                    # the position mode of the capture is in the file
-                    position = parts[4]
+                    # the variant of the cell is in the file
+                    variant = parts[4]
                     status = parts[5]
                     seconds = parts[6]
                     detail = parts[7]
                 else:
                     # a run of an older version: the capture read the binlog in the file/pos mode
-                    position = "pos"
+                    variant = "pos"
                     status = parts[4]
                     seconds = parts[5] if len(parts) > 5 else ""
                     detail = parts[6] if len(parts) > 6 else ""
@@ -67,7 +71,7 @@ def read_cells(directory):
                     "queue": parts[1],
                     "mode": parts[2],
                     "landing": parts[3],
-                    "position": position,
+                    "variant": variant,
                     "status": status,
                     "seconds": seconds,
                     "detail": detail,
@@ -137,8 +141,8 @@ def build_report(cells):
             for mode in MODES:
                 cell = None
                 for candidate in cells.values():
-                    if candidate["position"] != "pos":
-                        # the cells of the GTID mode have a table of their own
+                    if candidate["variant"] != "pos":
+                        # the cells of a variant have a table of their own
                         continue
                     if candidate["queue"] == queue and candidate["mode"] == mode \
                             and candidate["landing"] == landing:
@@ -156,7 +160,7 @@ def build_report(cells):
 
     # The cells of the GTID mode: the capture reads the binlog in the GTID mode (the position is
     # the set of the transactions that the server has executed).
-    gtid_cells = [c for c in cells.values() if c["position"] == "gtid"]
+    gtid_cells = [c for c in cells.values() if "gtid" in c["variant"].split(",")]
     if gtid_cells:
         rows = [["the cell", "the queue", "the HA mode", "the landing", "the result", "the seconds"]]
         for cell in gtid_cells:
@@ -169,6 +173,22 @@ def build_report(cells):
                 cell["seconds"],
             ])
         out.append(section("The cells of the GTID mode", rows))
+
+    # The cells of the capture that builds no key: the rows have no identity of their own, and
+    # the landing has to find the row that a change replaces in the image before the change.
+    nokey_cells = [c for c in cells.values() if "nokey" in c["variant"].split(",")]
+    if nokey_cells:
+        rows = [["the cell", "the queue", "the HA mode", "the landing", "the result", "the seconds"]]
+        for cell in nokey_cells:
+            rows.append([
+                cell["name"],
+                cell["queue"],
+                cell["mode"],
+                cell["landing"],
+                mark(cell),
+                cell["seconds"],
+            ])
+        out.append(section("The cells of the capture that builds no key", rows))
 
     # The cells that were put under a fault: the source (and the queue) of the cell stopped
     # answering for a while, and the capture had to reconnect and to resume from its offset.

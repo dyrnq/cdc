@@ -97,7 +97,7 @@ public final class EsSinkWriter implements SinkWriter {
         LOG.warning("The document that the update replaces cannot be identified, so the change is appended and the"
                 + " document of the index is not replaced: " + detail
                 + ". The capture has to publish the image before the change (binlog_row_image=FULL),"
-                + " and the table has to have a primary key.");
+                + " and that image has to carry every column of the table.");
     }
 
     /**

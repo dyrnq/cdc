@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink.es;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -43,6 +44,36 @@ class EsDocumentsTest {
         row.put("amount", "10.50");
         row.put("created_at", "2024-01-15T10:20:30.123Z");
         row.put("created_time", "10:20:30.123456Z");
+        row.put("f_ts", 1700000000000L);
+        return row;
+    }
+
+    /**
+     * The image of a row before a change: it carries every column of the schema (the image
+     * before a change never carries the timestamp of the materialization).
+     *
+     * @return the image
+     */
+    private static Map<String, Object> beforeRow() {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 42L);
+        before.put("name", "first");
+        before.put("amount", "10.50");
+        before.put("payload", "eyJhIjoxfQ==");
+        before.put("data", "AQL/");
+        before.put("created_at", "2024-01-15T10:20:30.123Z");
+        before.put("created_time", "10:20:30.123456Z");
+        return before;
+    }
+
+    /**
+     * The row of a change: the content of the row and the timestamp of the materialization.
+     *
+     * @param content the content of the row
+     * @return the row
+     */
+    private static Map<String, Object> rowOf(Map<String, Object> content) {
+        Map<String, Object> row = new LinkedHashMap<>(content);
         row.put("f_ts", 1700000000000L);
         return row;
     }
@@ -181,5 +212,97 @@ class EsDocumentsTest {
         // the document of the old identity cannot be known: nothing is removed
         assertEquals(2, lines.length);
         assertEquals("42", MAPPER.readTree(lines[0]).path("index").path("_id").asText());
+    }
+
+    @Test
+    @DisplayName("the identifier of a document does not depend on the moment the message was published")
+    void theIdentifierIsTheSameOnEveryMessage() {
+        // the same row, published twice: the timestamp of the materialization is different
+        Map<String, Object> first = row();
+        Map<String, Object> second = row();
+        second.put("f_ts", 1700000000123L);
+
+        assertEquals(
+                EsDocuments.idOf(record(OpType.INSERT, null, first)),
+                EsDocuments.idOf(record(OpType.INSERT, null, second)));
+    }
+
+    @Test
+    @DisplayName("the document of the row before an update is found when the capture builds no keys")
+    void anUpdateWithoutKeys() throws Exception {
+        // The capture publishes no key (key-strategy=NONE): the identity of the row is its
+        // content, so the document of the row before the change is the digest of the image
+        // before the change.
+        Map<String, Object> before = beforeRow();
+        String[] lines =
+                bulk(record(OpType.UPDATE_AFTER, null, row(), before, null)).split("\n");
+
+        // the delete of the document of the old content, then the action and the document of the new one
+        assertEquals(3, lines.length);
+        JsonNode delete = MAPPER.readTree(lines[0]);
+        assertEquals("demo.t_order", delete.path("delete").path("_index").asText());
+        assertEquals(
+                EsDocuments.digest(before), delete.path("delete").path("_id").asText());
+        // it is the document the insert of that row wrote
+        assertEquals(
+                EsDocuments.idOf(record(OpType.INSERT, null, rowOf(before))),
+                delete.path("delete").path("_id").asText());
+    }
+
+    @Test
+    @DisplayName("an update that does not change the content of the row only writes the document")
+    void anUpdateWithoutKeysAndWithoutChange() throws Exception {
+        Map<String, Object> before = beforeRow();
+        String[] lines = bulk(record(OpType.UPDATE_AFTER, null, rowOf(before), before, null))
+                .split("\n");
+
+        // the content of the row did not change: the document of the row is replaced by the
+        // upsert, nothing is removed
+        assertEquals(2, lines.length);
+        assertEquals(
+                EsDocuments.digest(before),
+                MAPPER.readTree(lines[0]).path("index").path("_id").asText());
+    }
+
+    @Test
+    @DisplayName("the document of the row before an update is not found when the image before it is partial")
+    void anUpdateWithoutKeysAndAPartialImage() throws Exception {
+        // the capture sent a partial image (binlog_row_image=MINIMAL): the digest of that image
+        // is the digest of another row
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 42L);
+
+        assertNull(EsDocuments.oldIdOf(record(OpType.UPDATE_AFTER, null, row(), before, null)));
+        String[] lines =
+                bulk(record(OpType.UPDATE_AFTER, null, row(), before, null)).split("\n");
+        assertEquals(2, lines.length);
+    }
+
+    @Test
+    @DisplayName("the document of the row before an update is not found when the capture published no image")
+    void anUpdateWithoutKeysAndWithoutImage() {
+        assertNull(EsDocuments.oldIdOf(record(OpType.UPDATE_AFTER, null, row(), Map.of(), null)));
+    }
+
+    @Test
+    @DisplayName("the document of the row before an update is not found when the message has a key")
+    void anUpdateWithAKeyAndAPartialImage() {
+        // the message has a key but the image before the change does not: the identity of the
+        // row before the change cannot be computed
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("id", 42L);
+        assertNull(EsDocuments.oldIdOf(record(OpType.UPDATE_AFTER, "42", row(), before, null)));
+    }
+
+    @Test
+    @DisplayName("a delete without a key removes the document of the row")
+    void aDeleteWithoutKeys() throws Exception {
+        String[] lines = bulk(record(OpType.DELETE, null, row())).split("\n");
+
+        assertEquals(1, lines.length);
+        JsonNode action = MAPPER.readTree(lines[0]);
+        assertEquals("demo.t_order", action.path("delete").path("_index").asText());
+        assertEquals(
+                EsDocuments.digest(row()), action.path("delete").path("_id").asText());
     }
 }

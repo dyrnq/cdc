@@ -27,6 +27,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * joined with {@code |}. It is the identifier of the row, so writing the same message twice
  * lands on the same document (the landing is idempotent, as the at-least-once semantics of the
  * sink require).
+ *
+ * <p>A capture that builds no keys ({@code key-strategy=NONE}) publishes no key: the identifier
+ * of the document is then the digest of the content of the row. The identity of a row is its
+ * content, so a row that changes its content changes its identifier, and the document of the
+ * old content is removed before the new one is written (see {@link #oldIdOf(SinkRecord)}).
  */
 public final class EsDocuments {
 
@@ -56,12 +61,19 @@ public final class EsDocuments {
     /**
      * The digest of the content of a row.
      *
+     * <p>The timestamp of the materialization ({@code f_ts}) is <b>not</b> part of the content:
+     * it is the moment the message was published, and it is different on every message. The
+     * identity of a row has to be the same for every message of that row, otherwise every
+     * message of a row would land on a document of its own, and the document that an update
+     * replaces could never be found.
+     *
      * @param row the row
      * @return the digest, as a hexadecimal text
      */
     public static String digest(Map<String, Object> row) {
         StringBuilder sb = new StringBuilder();
         row.entrySet().stream()
+                .filter(entry -> !RowConstants.SYNC_TS.equals(entry.getKey()))
                 .sorted(Map.Entry.comparingByKey())
                 .forEach(entry -> sb.append(entry.getKey())
                         .append('=')
@@ -89,16 +101,57 @@ public final class EsDocuments {
      * the row. It is {@code null} when it is not known (the capture did not publish the image
      * before the change, or it does not carry the columns the key is made of).
      *
+     * <p><b>A capture that builds no keys</b> ({@code key-strategy=NONE}) publishes no key at
+     * all: the identity of a row is then its content, and the identity of the row before the
+     * change is the digest of the image before the change — the same way the identity of the row
+     * after the change is the digest of the image after it. The image before the change has to
+     * carry every column of the table: the digest of a partial image is the digest of another
+     * row.
+     *
      * @param record the change
      * @return the identifier of the document of the row before the change, {@code null} when it
      *         is not known
      */
     public static String oldIdOf(SinkRecord record) {
         String beforeKey = record.beforeKey();
-        if (beforeKey == null || beforeKey.isEmpty()) {
+        if (beforeKey != null && !beforeKey.isEmpty()) {
+            return beforeKey;
+        }
+        if (record.key() != null && !record.key().isEmpty()) {
+            // The message has a key but the image before the change has none: the identity of
+            // the row before the change cannot be computed (the capture sent a partial image).
             return null;
         }
-        return beforeKey;
+        if (!isComplete(record.schema(), record.before())) {
+            return null;
+        }
+        return digest(record.before());
+    }
+
+    /**
+     * Whether the image before a change carries every column of the table.
+     *
+     * <p>A column that is not in the image is a column whose value is not known (the capture
+     * sent a partial image, {@code binlog_row_image=MINIMAL}): the digest of such an image is
+     * the digest of another row, and it would address a document that does not exist.
+     *
+     * @param schema the schema of the table of the change
+     * @param before the image before the change
+     * @return whether the image carries every column of the table
+     */
+    private static boolean isComplete(TableSchemaInfo schema, Map<String, Object> before) {
+        if (schema == null || schema.isEmpty() || before == null || before.isEmpty()) {
+            return false;
+        }
+        if (before.size() != schema.columns().size()) {
+            return false;
+        }
+        for (ColumnSchema column : schema.columns()) {
+            if (!before.containsKey(column.name())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

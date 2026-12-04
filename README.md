@@ -383,6 +383,12 @@ partition**, so a single-row change never gets reordered.
 The key of an UPDATE is the key of the row **after** the change; the key of the row before it is
 `before_key` (see [The image before an update](#the-image-before-an-update)).
 
+A capture that builds **no key** (`--cdc.capture.mysql.key-strategy=NONE`) publishes no key at all
+(and no `before_key`): the rows of that capture have no identity of their own, so the landing has
+to find the row that a change replaces in the image before the change. The
+[Elasticsearch landing](#the-elasticsearch-landing-cdc-sink-es-type-es) does it with the content of
+the row.
+
 ### Headers
 
 The body carries **only the values of a row**, so everything that surrounds them is put into the
@@ -1398,10 +1404,19 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
   an underscore;
 - the **id of a document** is the key of the message (the primary key of the source), so a replay
   of a batch overwrites the document instead of creating a second one;
+- a **capture that builds no key** (`--cdc.capture.mysql.key-strategy=NONE`) publishes no key: the
+  id of a document is then the **digest of the content of the row**. The timestamp of the
+  materialization (`f_ts`) is not part of that content, so the id of a row is the same for every
+  message of that row — a replay still overwrites the document instead of creating a second one;
 - an **update whose row changed its identity** (its primary key changed) deletes the document of
   the old identity before it writes the new one (the old id comes from the image before the change,
   see [the image before an update](#the-image-before-an-update)); without that delete the index
   would keep the document of the old id next to the new one;
+- a **capture that builds no key** has no id to delete: the document of the row before the change
+  is then the digest of the image before the change (the identity of a row is its content). That
+  image has to carry every column of the table: when it is partial
+  (`binlog_row_image=MINIMAL`) the id of the old document is not known, the change is appended and
+  the landing says so in a warning;
 - the **document** holds the columns of the row, and the metadata of the change (`op`, `db`,
   `table`, `source`, `key`, `ts`) in an object `__cdc` when the option `include-meta` is on (it is
   on by default);
@@ -2244,7 +2259,10 @@ log of the `log` landing, which the end-to-end test parses.
     the old primary key and writes the new one (the Elasticsearch landing deletes the document of
     the old id). The old identity is not known when the source sends a **partial image**
     (`binlog_row_image=MINIMAL`) of a table without a primary key: the change is then **appended**
-    and the landing logs a warning once per table.
+    and the landing logs a warning once per table. A capture that builds **no key**
+    (`--cdc.capture.mysql.key-strategy=NONE`) publishes no `before_key`: the landing then takes the
+    old identity out of the image before the change itself (the primary key of the row in the JDBC
+    landing, the content of the row in the Elasticsearch landing).
 17. **The translation of the DDL of MySQL into PostgreSQL has edges**: the foreign keys are dropped
     (the table they point at may not exist yet), the `ON UPDATE CURRENT_TIMESTAMP` is dropped (it
     would need a trigger), the table options (`ENGINE=`, `CHARSET=`, `COLLATE=`, `ROW_FORMAT=`)

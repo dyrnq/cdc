@@ -23,6 +23,14 @@
 # has the GTID mode of MySQL turned on: the driver starts one with docker for those cells (the
 # source of the other cells does not need it).
 #
+# The last component of the name of a cell is the variant of the cell, and a cell can have more
+# than one (mq/ha/sink/gtid,nokey):
+#
+#   gtid   the capture reads the binlog in the GTID mode
+#   nokey  the capture builds no key (the option key-strategy=NONE): the rows have no identity
+#          of their own, and the landing has to find the row that a change replaces in the
+#          image before the change
+#
 # Every cell but the ones that are left out is put under a fault: a toxiproxy sits between the
 # cell and the source (and between the cell and the queue, when the queue is a single server),
 # and the fault cuts the connections or slows them down. The capture has to reconnect and to
@@ -90,6 +98,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib/matrix-sink.sh"
 # shellcheck source=scripts/lib/matrix-gtid.sh
 . "$ROOT/scripts/lib/matrix-gtid.sh"
+# shellcheck source=scripts/lib/matrix-keys.sh
+. "$ROOT/scripts/lib/matrix-keys.sh"
 # shellcheck source=scripts/lib/matrix-fault.sh
 . "$ROOT/scripts/lib/matrix-fault.sh"
 
@@ -185,6 +195,10 @@ STARTED_ES=0
 #   full   48 cells: the whole matrix
 #   gtid   the cells of the GTID mode only
 #
+# Every tier but the one of the GTID mode also holds the cells of the scenarios: the cells of
+# the GTID mode and the cells of the capture that builds no key (the two lists are added to the
+# cells of the tier).
+#
 # The cells of the GTID mode are in every tier: they are the ones that prove that the capture
 # reads the offset storage back when it reads the binlog in the GTID mode.
 tier_cells() {
@@ -230,6 +244,7 @@ tier_cells() {
   esac
   if [ "$1" != "gtid" ]; then
     cells+=($GTID_CELLS)
+    cells+=($NOKEY_CELLS)
   fi
   printf '%s\n' "${cells[@]}"
 }
@@ -583,24 +598,37 @@ ddl_phase() {
 # a cell
 # ---------------------------------------------------------------------------
 
-# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <position> <index> <fault>
+# Runs one cell of the matrix: run_cell <mq> <ha> <sink> <variant> <index> <fault>
 #
-# The position mode of the capture is "pos" (the file and the position in the binlog) or "gtid"
-# (the set of the transactions that the server has executed).
+# The variant of the cell is the list of its variants, separated by commas: "pos" (the file and
+# the position in the binlog), "gtid" (the set of the transactions that the server has executed)
+# and "nokey" (the capture builds no key).
 #
 # The fault is the type of the fault of the cell (empty when the cell has no fault): a proxy
 # sits between the cell and the source, and the fault is injected into it.
 #
 # The cell runs in a subshell: its variables, its processes and its trap belong to it alone.
 run_cell() {
-  local mq="$1" ha="$2" sink="$3" position="$4" idx="$5" fault="${6:-}"
-  [ -n "$position" ] || position="pos"
-  # The cells of the GTID mode have their own names: they do not share the database, the topic,
-  # the offset table and the lock with the cells of the other position mode.
+  local mq="$1" ha="$2" sink="$3" variant="$4" idx="$5" fault="${6:-}"
+  [ -n "$variant" ] || variant="pos"
+  # The position mode of the capture and the strategy of its key: the two are independent, and a
+  # cell can be in one, in the other, or in both.
+  local position="pos" keys="pk"
+  # The cells of a variant have their own names: they do not share the database, the topic, the
+  # offset table and the lock with the cells of the other variants.
   local suffix=""
-  if [ "$position" = "gtid" ]; then
-    suffix="_gtid"
-  fi
+  case ",$variant," in
+    *,gtid,*)
+      position="gtid"
+      suffix="${suffix}_gtid"
+      ;;
+  esac
+  case ",$variant," in
+    *,nokey,*)
+      keys="none"
+      suffix="${suffix}_nokey"
+      ;;
+  esac
   local cell="${mq}_${ha}_${sink}${suffix}"
   local started
   started=$(date +%s)
@@ -690,7 +718,7 @@ run_cell() {
     kill -9 "$CAPTURE_PID_A" "$CAPTURE_PID_B" "$SINK_PID" 2>/dev/null || true
     fault_cell_cleanup "$cell"
     if [ "$rc" != "0" ] && [ ! -f "$CELLS_DIR/$cell.tsv" ]; then
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the cell stopped with the exit code $rc" "$fault"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the cell stopped with the exit code $rc" "$fault"
     fi
   }
   trap cell_cleanup EXIT
@@ -724,7 +752,7 @@ run_cell() {
     else
       fail "the source does not have the GTID mode of MySQL turned on" \
            "the set of the executed transactions of $MYSQL_HOST:$MYSQL_PORT is empty"
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" \
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" \
         "the source does not have the GTID mode of MySQL turned on" "$fault"
       return 1
     fi
@@ -771,7 +799,7 @@ run_cell() {
     else
       fail "the proxies of the cell could not be created" \
            "the toxiproxy on $TOXIPROXY_API did not answer"
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" \
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" \
         "the proxies of the cell could not be created" "$fault"
       return 1
     fi
@@ -794,6 +822,9 @@ run_cell() {
     )
     CAPTURE_ARGS+=("${MQ_ARGS[@]}")
     CAPTURE_ARGS+=("${HA_ARGS[@]}")
+    # The strategy of the key of the message: the rows have no identity of their own when the
+    # capture builds no key.
+    key_capture_args "$keys"
     if [ "$position" = "gtid" ]; then
       # The position of the first start: the set of the transactions that the source has executed.
       # The set of the offset storage is merged into it on every start, so that the capture
@@ -813,7 +844,7 @@ run_cell() {
   for port in "$CAPTURE_PORT_A" "$CAPTURE_PORT_B" "$SINK_PORT"; do
     if ! wait_for_port_free 127.0.0.1 "$port" 60; then
       fail "the port $port is not free" "something is still listening on the port $port"
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the port $port is not free" "$fault"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the port $port is not free" "$fault"
       return 1
     fi
   done
@@ -870,7 +901,7 @@ run_cell() {
     fail "the capture did not come up" \
          "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up" "$fault"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the capture did not come up" "$fault"
     return 1
   fi
   CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -880,7 +911,7 @@ run_cell() {
     fail "the capture did not connect to MySQL" \
          "$(capture_failure_reason "$CELL_DIR/capture-a.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
     tail -20 "$CELL_DIR/capture-a.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not connect to MySQL" "$fault"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the capture did not connect to MySQL" "$fault"
     return 1
   fi
   pass "the capture is connected to $CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT"
@@ -891,7 +922,7 @@ run_cell() {
       fail "the second replica did not come up" \
            "$(capture_failure_reason "$CELL_DIR/capture-b.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-b.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the second replica did not come up" "$fault"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the second replica did not come up" "$fault"
       return 1
     fi
     CAPTURE_PORT_B="$STARTED_CAPTURE_PORT"
@@ -1061,7 +1092,7 @@ run_cell() {
       fail "the capture did not come up again" \
            "$(capture_failure_reason "$CELL_DIR/capture-a-restart.log" "$CAPTURE_MYSQL_HOST:$CAPTURE_MYSQL_PORT")"
       tail -20 "$CELL_DIR/capture-a-restart.log" >&2 || true
-      cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the capture did not come up again" "$fault"
+      cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the capture did not come up again" "$fault"
       return 1
     fi
     CAPTURE_PORT_A="$STARTED_CAPTURE_PORT"
@@ -1204,7 +1235,7 @@ run_cell() {
   if ! start_sink; then
     fail "the sink did not come up" "the sink did not come up on the port $SINK_PORT"
     tail -20 "$CELL_DIR/sink.log" >&2 || true
-    cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "the sink did not come up" "$fault"
+    cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "the sink did not come up" "$fault"
     return 1
   fi
 
@@ -1299,7 +1330,7 @@ run_cell() {
   # ---------------------------------------------------------------------------
   # 11. the result
   # ---------------------------------------------------------------------------
-  cell_result "$cell" "$mq" "$ha" "$sink" "$position" "$started" "" "$fault"
+  cell_result "$cell" "$mq" "$ha" "$sink" "$variant" "$started" "" "$fault"
   return 0
 }
 
@@ -1315,14 +1346,14 @@ wait_for_published() {
 }
 
 # The result of the cell, in the file the report reads:
-# cell_result <cell> <mq> <ha> <sink> <position> <start> <detail>
+# cell_result <cell> <mq> <ha> <sink> <variant> <start> <detail>
 cell_result() {
-  local cell="$1" mq="$2" ha="$3" sink="$4" position="$5" started="$6" detail="$7" fault="${8:-}"
+  local cell="$1" mq="$2" ha="$3" sink="$4" variant="$5" started="$6" detail="$7" fault="${8:-}"
   local status="ok" seconds=$(( $(date +%s) - started ))
   [ "$CELL_FAILED" = "1" ] && status="failed"
   [ -n "$detail" ] || detail="${CELL_DETAIL:-}"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$cell" "$mq" "$ha" "$sink" "$position" "$status" "$seconds" "$detail" "$fault" > "$CELLS_DIR/$cell.tsv"
+    "$cell" "$mq" "$ha" "$sink" "$variant" "$status" "$seconds" "$detail" "$fault" > "$CELLS_DIR/$cell.tsv"
 }
 
 # ---------------------------------------------------------------------------
@@ -1340,14 +1371,14 @@ run_cells() {
 
 # The preconditions of the run: preconditions <cells...>
 preconditions() {
-  local cell mq ha sink position
+  local cell mq ha sink variant
   local need_pg=0 need_zk=0 need_es=0 need_redis=0 need_kafka=0 need_rocketmq=0 need_gtid=0
   for cell in "$@"; do
-    IFS=/ read -r mq ha sink position <<< "$cell"
+    IFS=/ read -r mq ha sink variant <<< "$cell"
     case "$sink" in postgresql) need_pg=1 ;; es) need_es=1 ;; esac
     case "$ha" in zookeeper) need_zk=1 ;; esac
     case "$mq" in redis) need_redis=1 ;; kafka) need_kafka=1 ;; rocketmq) need_rocketmq=1 ;; esac
-    case "$position" in gtid) need_gtid=1 ;; esac
+    case ",$variant," in *,gtid,*) need_gtid=1 ;; esac
   done
 
   [ -f "$CAPTURE_JAR" ] || { echo "the capture jar is missing, run './mvnw clean package' first" >&2; exit 1; }
@@ -1454,11 +1485,11 @@ FAILED=0
 idx=0
 running=0
 for cell in "${CELLS[@]}"; do
-  IFS=/ read -r mq ha sink position <<< "$cell"
+  IFS=/ read -r mq ha sink variant <<< "$cell"
   fault="${FAULTS[$idx]}"
   log "the cell $cell${fault:+ (the fault is $fault)}"
   (
-    run_cell "$mq" "$ha" "$sink" "$position" "$idx" "$fault"
+    run_cell "$mq" "$ha" "$sink" "$variant" "$idx" "$fault"
   ) > "$CELLS_DIR/$idx.log" 2>&1 &
   idx=$(( idx + 1 ))
   running=$(( running + 1 ))
@@ -1483,7 +1514,7 @@ fi
 python3 "$REPORT" "${REPORT_ARGS[@]}" || FAILED=1
 
 # The cells that failed are shown.
-while IFS=$'\t' read -r cell mq ha sink position status seconds detail; do
+while IFS=$'\t' read -r cell mq ha sink variant status seconds detail; do
   if [ "$status" = "failed" ]; then
     printf '\033[1;31m  FAIL\033[0m %s (%s)\n' "$cell" "$detail"
     FAILED=1
