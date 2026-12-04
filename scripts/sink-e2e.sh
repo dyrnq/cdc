@@ -30,7 +30,11 @@
 #      by exactly one of them;
 #  14. a member of the group that dies does not stop the group: the other one goes on;
 #  15. the messages that a dead member had read but not acknowledged are taken over by the
-#      survivors: no row is lost.
+#      survivors: no row is lost;
+#  16. the text of the Asian languages lands as it was written: the Chinese, the Japanese and the
+#      Korean of a column of utf8mb4 land byte for byte, and the text of a column that is not
+#      utf8mb4 (a gbk column, a latin1 column) is decoded with the charset of that column and
+#      lands as UTF-8, without a character that is lost.
 #
 # A markdown summary of the run is rendered at the end: the checks, the state of the processes and
 # the rows of the source and of the two destinations. It is written into
@@ -58,6 +62,8 @@
 #   DB                             the database of the source (default demo)
 #   TABLE                          the table of the source (default t_sink_<stamp>)
 #   NOPK_TABLE                     the table of the source without a primary key
+#   CJK_TABLE                      the table of the source whose columns hold the text of the
+#                                  Asian languages (in utf8mb4, in gbk and in latin1)
 #   DEST                           the database (MySQL) and the schema (PostgreSQL) of the
 #                                  destination (default cdc_sink_dest)
 #   ROWS                           the rows of the test (default 10)
@@ -137,6 +143,9 @@ if [ -z "${TABLE:-}" ]; then
 fi
 # The table without a primary key: it lands in the technical key column
 NOPK_TABLE=${NOPK_TABLE:-"t_nopk_$STAMP"}
+# The table whose columns hold the text of the Asian languages: one column is utf8mb4 (the
+# Chinese, the Japanese and the Korean), one is gbk and one is latin1
+CJK_TABLE=${CJK_TABLE:-"t_cjk_$STAMP"}
 # The database (MySQL) and the schema (PostgreSQL) of the destination
 DEST=${DEST:-cdc_sink_dest}
 # Whether the destination is created by the test: it is dropped at the end when it is
@@ -145,6 +154,8 @@ OWN_DEST=0
 ROWS=${ROWS:-10}
 # The rows of the table without a primary key
 NOPK_ROWS=${NOPK_ROWS:-3}
+# The rows of the table of the text of the Asian languages: one row per language
+CJK_ROWS=${CJK_ROWS:-4}
 
 # The JDBC URLs of the destinations
 MYSQL_URL=${MYSQL_URL:-"jdbc:mysql://$MYSQL_HOST:$MYSQL_PORT/$DB?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"}
@@ -170,7 +181,7 @@ CLAIM_MIN_IDLE_MS=${CLAIM_MIN_IDLE_MS:-5000}
 # The topics of this run only: the sinks of a previous run may have left messages that were not
 # acknowledged (a run that was killed in the middle), and they would be delivered again and
 # counted, so that the counters of the run would not be the counters of the run.
-TOPIC_PATTERN="^flink\\.$DB\\.($TABLE|$NOPK_TABLE)$"
+TOPIC_PATTERN="^flink\\.$DB\\.($TABLE|$NOPK_TABLE|$CJK_TABLE)$"
 # The topic of the table of the test: the messages of the group of the MySQL landing are
 # published in it
 MAIN_TOPIC="flink.$DB.$TABLE"
@@ -243,9 +254,11 @@ write_workload() {
     echo "db=$DB"
     echo "table=$TABLE"
     echo "nopk_table=$NOPK_TABLE"
+    echo "cjk_table=$CJK_TABLE"
     echo "dest=$DEST"
     echo "rows=$ROWS"
     echo "nopk_rows=$NOPK_ROWS"
+    echo "cjk_rows=$CJK_ROWS"
     echo "expected=${EXPECTED:-0}"
     echo "handled=$(group_handled)"
     echo "poisoned=$(group_poisoned)"
@@ -264,7 +277,7 @@ cleanup() {
     [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
   done
   if [ "$OWN_TABLE" = "1" ]; then
-    mysql_root "$DB" -e "DROP TABLE IF EXISTS $TABLE; DROP TABLE IF EXISTS $NOPK_TABLE;" >/dev/null 2>&1 || true
+    mysql_root "$DB" -e "DROP TABLE IF EXISTS $TABLE; DROP TABLE IF EXISTS $NOPK_TABLE; DROP TABLE IF EXISTS $CJK_TABLE;" >/dev/null 2>&1 || true
   fi
   if [ "$OWN_DEST" = "1" ]; then
     mysql_root -e "DROP DATABASE IF EXISTS $DEST;" >/dev/null 2>&1 || true
@@ -755,6 +768,16 @@ CREATE TABLE $DB.$NOPK_TABLE (
   payload VARCHAR(128) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+DROP TABLE IF EXISTS $DB.$CJK_TABLE;
+CREATE TABLE $DB.$CJK_TABLE (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  lang VARCHAR(16) NOT NULL,
+  txt VARCHAR(64) NOT NULL,
+  gbk_txt VARCHAR(64) CHARACTER SET gbk NOT NULL,
+  latin_txt VARCHAR(64) CHARACTER SET latin1 NOT NULL,
+  PRIMARY KEY(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
 GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
 FLUSH PRIVILEGES;
@@ -922,13 +945,29 @@ log "updating a row of the table without a primary key"
 # old identity has to be removed by the landing, the new one has to take its place
 mysql_root "$DB" -e "UPDATE $NOPK_TABLE SET payload='payload-2-updated' WHERE tag='tag-2';"
 
+log "inserting the rows of the text of the Asian languages"
+# The text of the first column is utf8mb4 (the Chinese, the Japanese and the Korean, and the
+# emoji that are outside the Basic Multilingual Plane), the text of the second one is gbk and
+# the text of the third one is latin1: the bytes of those two columns are not valid UTF-8, so a
+# capture that decodes every text as UTF-8 loses them (they land as U+FFFD).
+#
+# The client is told to speak utf8mb4, so that the literals of the statement are the text of the
+# script: the server converts them into the charset of the column that receives them.
+mysql_root --default-character-set=utf8mb4 "$DB" -e "
+  INSERT INTO $CJK_TABLE(lang, txt, gbk_txt, latin_txt) VALUES
+    ('zh','中文测试-订单-张三','中文订单','café'),
+    ('ja','日本語テスト-注文-田中','日本订单','naïve'),
+    ('ko','한국어테스트-주문-김','韩国订单','résumé'),
+    ('emoji','emoji-😀-🚀-𝄞','表情符号','±');"
+
 log "adding a column to the table of the source"
 mysql_root "$DB" -e "ALTER TABLE $TABLE ADD COLUMN extra VARCHAR(32) NULL;"
 mysql_root "$DB" -e "UPDATE $TABLE SET extra='extra-1' WHERE order_no='SINK-01';"
 
 # the rows, the update, the update that changes the primary key, the delete, the rows of the table
-# without a primary key, the update of one of them, the DDL and the update that follows it
-EXPECTED=$(( ROWS + 1 + 1 + 1 + NOPK_ROWS + 1 + 1 + 1 ))
+# without a primary key, the update of one of them, the rows of the text of the Asian languages,
+# the DDL and the update that follows it
+EXPECTED=$(( ROWS + 1 + 1 + 1 + NOPK_ROWS + 1 + CJK_ROWS + 1 + 1 ))
 info "the test waits for $EXPECTED messages"
 write_workload
 
@@ -1369,6 +1408,50 @@ else
   fail "the rows of the PostgreSQL destination are not the rows of the source" \
        "the source holds $SOURCE_COUNT rows, the PostgreSQL destination holds $PG_LINE_COUNT rows"
   diff -u "$WORK/source.txt" "$WORK/postgresql.txt" >&2 || true
+fi
+
+# The text of the Asian languages lands as it was written: the bytes of the text of the source
+# and the bytes of the text of the destination are the same.
+#
+# The comparison is made on the hexadecimal form of the bytes, so that the encoding of the client
+# of the database cannot change it. The text of the columns that are not utf8mb4 is converted
+# into UTF-8 first: that is what the capture does with it (the text of a gbk column is the
+# Chinese in GBK, and it lands as UTF-8).
+log "comparing the text of the Asian languages with the text of the destinations"
+CJK_SOURCE=$(mysql_root --default-character-set=utf8mb4 -N -B "$DB" -e "
+  SELECT CONCAT_WS('|', id, lang,
+         HEX(CONVERT(txt USING utf8mb4)),
+         HEX(CONVERT(gbk_txt USING utf8mb4)),
+         HEX(CONVERT(latin_txt USING utf8mb4)))
+  FROM $CJK_TABLE ORDER BY id;")
+CJK_MYSQL=$(mysql_root --default-character-set=utf8mb4 -N -B "$DEST" -e "
+  SELECT CONCAT_WS('|', id, lang, HEX(txt), HEX(gbk_txt), HEX(latin_txt))
+  FROM $CJK_TABLE ORDER BY id;")
+CJK_PG=$(psql_root -t -A -c "
+  SELECT concat_ws('|', id, lang,
+         upper(encode(convert_to(txt,'UTF8'),'hex')),
+         upper(encode(convert_to(gbk_txt,'UTF8'),'hex')),
+         upper(encode(convert_to(latin_txt,'UTF8'),'hex')))
+  FROM \"$DEST\".\"$CJK_TABLE\" ORDER BY id;")
+printf '%s\n' "$CJK_SOURCE" > "$WORK/cjk-source.txt"
+printf '%s\n' "$CJK_MYSQL" > "$WORK/cjk-mysql.txt"
+printf '%s\n' "$CJK_PG" > "$WORK/cjk-postgresql.txt"
+
+CJK_COUNT=$(grep -c . "$WORK/cjk-source.txt" || true)
+if [ "$CJK_SOURCE" = "$CJK_MYSQL" ]; then
+  pass "the text of the Asian languages is the text of the MySQL destination" "$CJK_COUNT rows"
+else
+  fail "the text of the MySQL destination is not the text of the source" \
+       "the source holds $CJK_COUNT rows, the MySQL destination holds $(grep -c . "$WORK/cjk-mysql.txt" || true) rows"
+  diff -u "$WORK/cjk-source.txt" "$WORK/cjk-mysql.txt" >&2 || true
+fi
+
+if [ "$CJK_SOURCE" = "$CJK_PG" ]; then
+  pass "the text of the Asian languages is the text of the PostgreSQL destination" "$CJK_COUNT rows"
+else
+  fail "the text of the PostgreSQL destination is not the text of the source" \
+       "the source holds $CJK_COUNT rows, the PostgreSQL destination holds $(grep -c . "$WORK/cjk-postgresql.txt" || true) rows"
+  diff -u "$WORK/cjk-source.txt" "$WORK/cjk-postgresql.txt" >&2 || true
 fi
 
 # every message of the capture was handled by the group, and by one of its members only: the sum

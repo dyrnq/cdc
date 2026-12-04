@@ -190,6 +190,10 @@ def build_report(args):
                     "the table without a primary key",
                     "%s.%s" % (workload.get("db", "?"), workload.get("nopk_table", "?")),
                 ],
+                [
+                    "the table of the text of the Asian languages",
+                    "%s.%s" % (workload.get("db", "?"), workload.get("cjk_table", "?")),
+                ],
                 ["the destination of MySQL", "%s.%s" % (workload.get("dest", "?"), workload.get("table", "?"))],
                 [
                     "the destination of PostgreSQL",
@@ -200,6 +204,7 @@ def build_report(args):
                 ["the members of the group", workload.get("group_members", "?")],
                 ["the rows of the group", workload.get("group_rows", "?")],
                 ["the rows without a primary key", workload.get("nopk_rows", "?")],
+                ["the rows of the text of the Asian languages", workload.get("cjk_rows", "?")],
                 ["the messages expected", workload.get("expected", "?")],
                 ["the messages handled", workload.get("handled", "?")],
                 ["the messages that could not be decoded", workload.get("poisoned", "?")],

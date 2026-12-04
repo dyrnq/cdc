@@ -90,7 +90,9 @@ sink_dest_rows() {
       # the log landing has no destination: its rows are in the log of the sink
       ;;
     jdbc)
-      mysql_root -N -B "$DEST" -e "
+      # the client speaks UTF-8 whatever the locale of the host is: the text of a row is compared
+      # byte by byte with the text of the source
+      mysql_root --default-character-set=utf8mb4 -N -B "$DEST" -e "
         SELECT id, id, order_no, amount, qty, COALESCE(note,'NULL')
         FROM $TABLE ORDER BY id;"
       ;;
@@ -101,7 +103,9 @@ sink_dest_rows() {
         FROM \"$DEST\".\"$TABLE\" ORDER BY id;"
       ;;
     es)
-      python3 - "$MATRIX_ES_URL" "$DEST" "$MATRIX_COLUMNS" <<'PY'
+      # the output is UTF-8 whatever the locale of the host is: the text of a row is compared byte
+      # by byte with the text of the source
+      PYTHONIOENCODING=utf-8 python3 - "$MATRIX_ES_URL" "$DEST" "$MATRIX_COLUMNS" <<'PY'
 import json, sys, urllib.error, urllib.request
 
 url, index, columns = sys.argv[1], sys.argv[2], sys.argv[3].split(",")

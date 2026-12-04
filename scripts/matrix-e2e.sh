@@ -1121,11 +1121,15 @@ run_cell() {
   # 7. the workload, the second phase
   # ---------------------------------------------------------------------------
   log "the rows of the second phase"
-  mysql_root "$DB" -e "
+  # The note of the last row holds the text of the Asian languages: the rows of the source and the
+  # rows of the destination are compared byte by byte, so the text has to land as it was written
+  # (the Chinese, the Japanese, the Korean and an emoji that is outside the Basic Multilingual
+  # Plane).
+  mysql_root --default-character-set=utf8mb4 "$DB" -e "
     INSERT INTO $TABLE(order_no, amount, qty, note) VALUES
       ('MX-6',6.0000,6,'n6'),
       ('MX-7',7.0000,7,'n7'),
-      ('MX-8',8.0000,8,'n8');
+      ('MX-8',8.0000,8,'中文-日本語-한국어-😀');
     UPDATE $TABLE SET amount=99.0000 WHERE order_no='MX-2';
     DELETE FROM $TABLE WHERE order_no='MX-3';"
 

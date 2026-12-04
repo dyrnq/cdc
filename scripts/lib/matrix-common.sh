@@ -160,11 +160,13 @@ mysql_at() {
 # The client of PostgreSQL: the binary of the host when it is installed, the one of the container
 # otherwise (the image of PostgreSQL always carries it).
 psql_root() {
+  # the client speaks UTF-8 whatever the locale of the host is: the text of a row is compared
+  # byte by byte with the text of the source
   if command -v psql >/dev/null 2>&1; then
-    PGPASSWORD="$PG_PASSWORD" psql -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" \
+    PGPASSWORD="$PG_PASSWORD" PGCLIENTENCODING=UTF8 psql -v ON_ERROR_STOP=1 -h "$PG_HOST" -p "$PG_PORT" \
       -U "$PG_USER" -d "$PG_DATABASE" "$@"
   else
-    docker exec -i -e PGPASSWORD="$PG_PASSWORD" "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 \
+    docker exec -i -e PGPASSWORD="$PG_PASSWORD" -e PGCLIENTENCODING=UTF8 "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 \
       -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" "$@"
   fi
 }
@@ -237,7 +239,9 @@ SQL
 
 # The rows of the table of the source, in the format of the report.
 source_rows() {
-  mysql_root -N -B "$DB" -e "
+  # the client speaks UTF-8 whatever the locale of the host is: the text of a row is compared
+  # byte by byte with the text of the destination
+  mysql_root --default-character-set=utf8mb4 -N -B "$DB" -e "
     SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
     FROM $TABLE ORDER BY id;"
 }
