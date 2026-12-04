@@ -100,6 +100,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/cdc-key.sh
+. "$ROOT/scripts/lib/cdc-key.sh"
 # shellcheck source=scripts/lib/matrix-common.sh
 . "$ROOT/scripts/lib/matrix-common.sh"
 # shellcheck source=scripts/lib/matrix-source.sh

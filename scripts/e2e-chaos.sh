@@ -45,6 +45,8 @@ REPORT="$ROOT/scripts/e2e-report.py"
 REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
 # shellcheck source=scripts/lib/mysql-source.sh
 . "$ROOT/scripts/lib/mysql-source.sh"
+# shellcheck source=scripts/lib/cdc-key.sh
+. "$ROOT/scripts/lib/cdc-key.sh"
 # shellcheck source=scripts/lib/toxiproxy.sh
 . "$ROOT/scripts/lib/toxiproxy.sh"
 
@@ -800,10 +802,11 @@ curl -s --max-time 5 "localhost:$SINK_PORT/status" > "$WORK/sink-status.json" 2>
 # ---------------------------------------------------------------------------
 log "reading the final state of the source table"
 # the first column is the key (the primary key of the row, the key of the message), the rest are
-# the compared columns
+# the compared columns. The key is written the way the capture writes it, so that the report can
+# compare the identity of the rows of the source with the identity of the rows the sink landed.
 mysql_root -N -B -e "
   SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
-  FROM demo.t_order ORDER BY id;" > "$WORK/source.tsv"
+  FROM demo.t_order ORDER BY id;" | cdc_key_column > "$WORK/source.tsv"
 
 # the statistics of the run
 {

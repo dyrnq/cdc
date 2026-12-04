@@ -83,6 +83,8 @@ REPORT="$ROOT/scripts/sink-e2e-report.py"
 REDIS_SCRIPT="$ROOT/scripts/redis-stream.py"
 # shellcheck source=scripts/lib/mysql-source.sh
 . "$ROOT/scripts/lib/mysql-source.sh"
+# shellcheck source=scripts/lib/cdc-key.sh
+. "$ROOT/scripts/lib/cdc-key.sh"
 
 WORK=${WORK:-/tmp/cdc-sink-e2e}
 # The add-on jars: one directory per landing, so that the classpath of a sink holds one landing
@@ -545,30 +547,6 @@ redis_xreadgroup() {
   local key="$1" group="$2" consumer="$3" count="$4"
   python3 "$REDIS_SCRIPT" xreadgroup --host "$REDIS_HOST" --port "$REDIS_PORT" \
     --key "$key" --group "$group" --consumer "$consumer" --count "$count" 2>/dev/null || true
-}
-
-# The key of a message: the identity of a row.
-#
-# The values of the key are encoded with their type and their length (the "v2" encoding), so that
-# two different rows never have the same key: a value that holds the separator of a plain join
-# does not make the keys of two rows identical any more.
-#
-# cdc_key <value> [<value> ...]
-#
-# The key comes out. The values are the texts of the columns of the row, in the order of the
-# columns. The value NULL is the SQL NULL of a column.
-cdc_key() {
-  local key="v2:" value length
-  for value in "$@"; do
-    if [ "$value" = "NULL" ]; then
-      key="${key}n0:"
-    else
-      # the length is the number of the bytes of the value
-      length=$(LC_ALL=C; export LC_ALL; printf '%s' "${#value}")
-      key="${key}s${length}:${value}"
-    fi
-  done
-  printf '%s' "$key"
 }
 
 # Inserts <count> rows of the source and waits until the capture published them:

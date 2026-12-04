@@ -321,12 +321,17 @@ SQL
 # ---------------------------------------------------------------------------
 
 # The rows of the table of the source, in the format of the report.
+#
+# The first column of a row is the key of the message (the identity of the row), the rest are the
+# compared columns. The key is written the way the capture writes it, so that the rows of the
+# source and the rows of the destination can be compared (the log landing compares them by their
+# identity, and the other landings compare them byte by byte).
 source_rows() {
   # the client speaks UTF-8 whatever the version of the source is (see mysql_at): the text of a
   # row is compared byte by byte with the text of the destination
   mysql_root -N -B "$DB" -e "
     SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
-    FROM $TABLE ORDER BY id;"
+    FROM $TABLE ORDER BY id;" | cdc_key_column
 }
 
 # The columns of the table of the source, in the order of the table: source_columns

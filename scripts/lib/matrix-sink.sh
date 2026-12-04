@@ -85,6 +85,13 @@ sink_args() {
 # then the columns. The two are compared byte by byte, so the values have to be rendered the
 # same way on both sides.
 sink_dest_rows() {
+  # the first column of a row is the identity of the row, written the way the capture writes the
+  # key of a message (the rows of the source are written the same way)
+  sink_dest_rows_raw "$1" | cdc_key_column
+}
+
+# The rows of the destination, with the values of the columns as they are: sink_dest_rows_raw <sink>
+sink_dest_rows_raw() {
   case "$1" in
     log)
       # the log landing has no destination: its rows are in the log of the sink
