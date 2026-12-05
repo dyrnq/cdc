@@ -522,6 +522,13 @@ values (see [the landings of the sink](#the-landings-of-the-sink)).
 | BINARY/VARBINARY/BLOB/JSON/GEOMETRY/BIT | **base64 string**                                                                             |
 | NULL                                 | `null` (the key is kept)                                                                        |
 
+**A date that is not a date of the calendar.** MySQL accepts a date that the calendar does not know
+(the 30th of February for instance) when the `sql_mode` of the session holds `ALLOW_INVALID_DATES`,
+and it writes that value in the binlog. The capture does not stop on it — it would stop on that row
+for ever: the value is published as its text, with the rules of the table above, so that the
+destination decides what to do with it. A MySQL that allows the invalid dates takes it, a
+PostgreSQL that has none refuses it, and the policy of the landing applies.
+
 **The charset of a column.** The bytes of a text column are the bytes of the charset of that
 column: a column of `gbk` holds the Chinese text in GBK, and decoding those bytes as UTF-8
 replaces every byte that is not valid UTF-8 with U+FFFD — the text is lost, and nothing says so.

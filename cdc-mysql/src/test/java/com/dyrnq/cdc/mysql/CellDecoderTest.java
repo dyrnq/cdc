@@ -134,8 +134,8 @@ class CellDecoderTest {
         // The layout: after removing DATETIMEF_INT_OFS, bit22-38=(year*13+month), bit17-21=day,
         //       bit12-16=hour, bit6-11=minute, bit0-5=second,
         //       the fraction is 2 bytes big endian, in units of 10^-4 second (1230 -> 0.1230 second)
-        LocalDateTime time = CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0x5e, 0xdb, 0x5e, 0x04, 0xce), 3);
-        assertEquals(LocalDateTime.of(2024, 1, 15, 13, 45, 30, 123_000_000), time);
+        LocalDateTime time = LocalDateTime.of(2024, 1, 15, 13, 45, 30, 123_000_000);
+        assertEquals(time, CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0x5e, 0xdb, 0x5e, 0x04, 0xce), 3));
     }
 
     @Test
@@ -148,8 +148,25 @@ class CellDecoderTest {
     @Test
     @DisplayName("DATETIME_V2: fsp=0 carries no fraction")
     void datetimeV2NoFraction() throws IOException {
-        LocalDateTime time = CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0x5e, 0xdb, 0x5e), 0);
-        assertEquals(LocalDateTime.of(2024, 1, 15, 13, 45, 30), time);
+        LocalDateTime time = LocalDateTime.of(2024, 1, 15, 13, 45, 30);
+        assertEquals(time, CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0x5e, 0xdb, 0x5e), 0));
+    }
+
+    @Test
+    @DisplayName("DATETIME_V2: a date that is not a date of the calendar is published as it is")
+    void datetimeV2ThatIsNotACalendarDate() throws IOException {
+        // 2024-02-30 12:34:56: MySQL accepts it when the sql_mode holds ALLOW_INVALID_DATES,
+        // so the capture cannot refuse it (it would stop on that row for ever)
+        assertEquals("2024-02-30T12:34:56.000", CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0xbc, 0xc8, 0xb8), 0));
+    }
+
+    @Test
+    @DisplayName("DATETIME_V2: a date that is not a date of the calendar keeps the fraction")
+    void datetimeV2ThatIsNotACalendarDateWithFraction() throws IOException {
+        // 2024-02-30 12:34:56.123, fsp=3
+        assertEquals(
+                "2024-02-30T12:34:56.123000Z",
+                CellDecoder.decodeDatetimeV2(stream(0x99, 0xb2, 0xbc, 0xc8, 0xb8, 0x04, 0xce), 3));
     }
 
     // ------------------------------------------------------------------
@@ -180,6 +197,21 @@ class CellDecoderTest {
     @DisplayName("DATE: the zero date returns null")
     void dateZero() throws IOException {
         assertNull(CellDecoder.decodeDate(stream(0x00, 0x00, 0x00)));
+    }
+
+    @Test
+    @DisplayName("DATE: a date that is not a date of the calendar is published as it is")
+    void dateThatIsNotACalendarDate() throws IOException {
+        // 2024-02-30: MySQL accepts it when the sql_mode holds ALLOW_INVALID_DATES, so the
+        // capture cannot refuse it (it would stop on that row for ever)
+        assertEquals("2024-02-30", CellDecoder.decodeDate(stream(0x5e, 0xd0, 0x0f)));
+    }
+
+    @Test
+    @DisplayName("DATE: a month that is not a month of the calendar is published as it is")
+    void dateWithAMonthThatIsNotAMonth() throws IOException {
+        // 2024-00-30: the zero month of a date that is not the zero date
+        assertEquals("2024-00-30", CellDecoder.decodeDate(stream(0x1e, 0xd0, 0x0f)));
     }
 
     // ------------------------------------------------------------------

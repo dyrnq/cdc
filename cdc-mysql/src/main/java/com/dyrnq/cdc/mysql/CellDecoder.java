@@ -2,11 +2,13 @@ package com.dyrnq.cdc.mysql;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Locale;
 import java.util.Map;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.deserialization.ColumnType;
@@ -219,10 +221,11 @@ public final class CellDecoder {
      *
      * @param in  the input stream
      * @param fsp the fractional second precision 0~6
-     * @return the local date time, {@code null} for a MySQL zero date
+     * @return the local date time, {@code null} for a MySQL zero date, the text of the value
+     *         when it is not a date of the calendar
      * @throws IOException when the read fails
      */
-    public static LocalDateTime decodeDatetimeV2(ByteArrayInputStream in, int fsp) throws IOException {
+    public static Serializable decodeDatetimeV2(ByteArrayInputStream in, int fsp) throws IOException {
         // 40 bit big endian, the highest bit is the sign bit; only after removing the offset
         // are the low 39 bits the real "year month day hour minute second"
         long intpart = readUnsigned(in, 5) - DATETIMEF_INT_OFS;
@@ -235,11 +238,19 @@ public final class CellDecoder {
         int second = (int) (intpart & 0x3FL);
         int micros = decodeFraction(in, fsp);
 
-        if (year == 0 || month == 0 || day == 0) {
+        if (year == 0 && month == 0 && day == 0) {
             // The MySQL zero date (0000-00-00)
             return null;
         }
-        return LocalDateTime.of(year, month, day, hour, minute, second, micros * 1000);
+        try {
+            return LocalDateTime.of(year, month, day, hour, minute, second, micros * 1000);
+        } catch (DateTimeException e) {
+            // The value is not a date of the calendar: MySQL accepts it when the sql_mode holds
+            // ALLOW_INVALID_DATES, so the capture cannot refuse it (the capture would stop on
+            // that row for ever). The value is published as it is, so that the destination
+            // decides what to do with it.
+            return dateTimeText(year, month, day, hour, minute, second, micros, fsp);
+        }
     }
 
     /**
@@ -249,10 +260,11 @@ public final class CellDecoder {
      * length prefix of a VARCHAR), packed into {@code (year << 9) | (month << 5) | day}.
      *
      * @param in the input stream
-     * @return the date, {@code null} for a MySQL zero date
+     * @return the date, {@code null} for a MySQL zero date, the text of the value when it is not
+     *         a date of the calendar
      * @throws IOException when the read fails
      */
-    public static LocalDate decodeDate(ByteArrayInputStream in) throws IOException {
+    public static Serializable decodeDate(ByteArrayInputStream in) throws IOException {
         byte[] raw = in.read(3);
         if (raw == null || raw.length != 3) {
             throw new IOException("truncated date value: expect 3 bytes");
@@ -265,7 +277,54 @@ public final class CellDecoder {
         int year = packed >> 9;
         int month = (packed >> 5) & 0x0F;
         int day = packed & 0x1F;
-        return LocalDate.of(year, month, day);
+        try {
+            return LocalDate.of(year, month, day);
+        } catch (DateTimeException e) {
+            // The value is not a date of the calendar: the value is published as it is, so that
+            // the destination decides what to do with it.
+            return dateText(year, month, day);
+        }
+    }
+
+    /**
+     * The text of a date that is not a date of the calendar.
+     *
+     * <p>The text is the one of the contract ({@code yyyy-MM-dd}), so that the value that reaches
+     * the destination is the value of the source.
+     *
+     * @param year  the year
+     * @param month the month
+     * @param day   the day
+     * @return the text of the date
+     */
+    private static String dateText(int year, int month, int day) {
+        return String.format(Locale.ROOT, "%04d-%02d-%02d", year, month, day);
+    }
+
+    /**
+     * The text of a date and a time that are not a date of the calendar.
+     *
+     * <p>The text is the one of the contract: the fractional seconds are rendered with the
+     * precision of the column ({@code .SSS} without a fraction, {@code .SSSSSSZ} with one).
+     *
+     * @param year   the year
+     * @param month  the month
+     * @param day    the day
+     * @param hour   the hour
+     * @param minute the minute
+     * @param second the second
+     * @param micros the microseconds
+     * @param fsp    the fractional second precision of the column
+     * @return the text of the date and the time
+     */
+    private static String dateTimeText(
+            int year, int month, int day, int hour, int minute, int second, int micros, int fsp) {
+        if (fsp <= 0) {
+            return String.format(
+                    Locale.ROOT, "%04d-%02d-%02dT%02d:%02d:%02d.000", year, month, day, hour, minute, second);
+        }
+        return String.format(
+                Locale.ROOT, "%04d-%02d-%02dT%02d:%02d:%02d.%06dZ", year, month, day, hour, minute, second, micros);
     }
 
     /**
