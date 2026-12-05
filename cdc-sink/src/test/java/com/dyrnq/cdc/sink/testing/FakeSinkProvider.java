@@ -56,6 +56,19 @@ public class FakeSinkProvider implements SinkProvider {
     }
 
     /**
+     * Resets the state of the fake.
+     *
+     * <p>The fakes are shared by the tests of the module: a test that leaves a failure behind
+     * would break the test that runs after it.
+     */
+    public static void reset() {
+        brokenKey = null;
+        failingCreations = 0;
+        wrongConfiguration = null;
+        wrongConfigurationAtCreation = null;
+    }
+
+    /**
      * Makes the options of the landing wrong: the check of the options refuses them.
      *
      * @param message the message of the error, {@code null} when the options are right

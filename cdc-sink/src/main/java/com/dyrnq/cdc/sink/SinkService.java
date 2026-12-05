@@ -536,6 +536,9 @@ public class SinkService implements LifecycleBean {
                     lastLanded = pending.get(pending.size() - 1).summary();
                     lastSummary = "[SINK] " + lastLanded;
                 }
+                // the landing works: the sink is ready again
+                this.landingReady.set(true);
+                this.landingError = "";
                 return LandOutcome.LANDED;
             } catch (NonRetryableException e) {
                 boolean skipped = false;
@@ -566,6 +569,11 @@ public class SinkService implements LifecycleBean {
             attempt++;
             failures.incrementAndGet();
             lastError = String.valueOf(failure.getMessage());
+            // The landing does not work at the moment: the sink lands nothing while it waits, so
+            // it is not ready (the readiness says that the process is alive, not that it does its
+            // work).
+            this.landingReady.set(false);
+            this.landingError = String.valueOf(failure.getMessage());
             if (attempt == 1) {
                 firstFailureAt = System.currentTimeMillis();
             }
@@ -870,6 +878,43 @@ public class SinkService implements LifecycleBean {
         out.put("lastSkipped", lastSkipped);
         out.put("spi", spiStatus());
         return out;
+    }
+
+    /**
+     * The readiness of the sink: whether it can land what it polls.
+     *
+     * <p>A sink whose destination cannot be reached lands nothing: it waits for the destination
+     * (with a backoff) and consumes nothing. It is not ready then, so that the operator sees it
+     * and the orchestrator does not send it traffic.
+     *
+     * <p>The sink is not ready either while it waits for an operator (a change that cannot be
+     * landed and the policy of the landing is {@code block}): the batch waits, and the offset is
+     * not committed.
+     *
+     * @return a snapshot with the key {@code ready} and the key {@code reason}
+     */
+    public Map<String, Object> readiness() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean running = this.running.get();
+        boolean landing = this.landingReady.get();
+        boolean ready = running && landing;
+        out.put("ready", ready);
+        out.put("reason", ready ? "the sink lands what it polls" : readinessReason(running));
+        return out;
+    }
+
+    /**
+     * Why the sink is not ready.
+     *
+     * @param running whether the sink runs
+     * @return the reason
+     */
+    private String readinessReason(boolean running) {
+        if (!running) {
+            return "the sink is stopping";
+        }
+        String error = this.landingError;
+        return error.isEmpty() ? "the landing is not up" : "the landing is not up: " + error;
     }
 
     /**

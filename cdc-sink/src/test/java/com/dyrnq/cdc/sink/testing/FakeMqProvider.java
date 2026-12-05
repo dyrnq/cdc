@@ -46,6 +46,16 @@ public class FakeMqProvider implements MqProvider {
     }
 
     /**
+     * Resets the state of the fake.
+     *
+     * <p>The fakes are shared by the tests of the module: a test that leaves messages behind
+     * would break the test that runs after it.
+     */
+    public static void reset() {
+        messages = List.of();
+    }
+
+    /**
      * @return the consumer of the last creation, {@code null} when the sink was not started
      */
     public static FakeConsumer consumer() {

@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -40,11 +41,18 @@ class SinkServiceStartupTest {
      */
     @BeforeEach
     void resetTheFakes() {
-        FakeSinkProvider.failsOn(null);
-        FakeSinkProvider.failsFirstCreations(0);
-        FakeSinkProvider.wrongConfiguration(null);
-        FakeSinkProvider.wrongConfigurationAtCreation(null);
-        FakeMqProvider.messages(List.of());
+        FakeSinkProvider.reset();
+        FakeMqProvider.reset();
+    }
+
+    /**
+     * The state of the fakes does not leave this class either: a test that runs after it would
+     * find a landing that never comes up.
+     */
+    @AfterEach
+    void resetTheFakesAfterwards() {
+        FakeSinkProvider.reset();
+        FakeMqProvider.reset();
     }
 
     /**

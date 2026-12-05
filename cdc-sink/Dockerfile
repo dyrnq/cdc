@@ -31,7 +31,8 @@ ENV TZ=Asia/Shanghai \
     JAVA_OPTS="-Xms512m -Xmx1g -XX:+ExitOnOutOfMemoryError" \
     CDC_ARGS="" \
     CDC_JAR=/app/cdc-sink.jar \
-    CDC_LIB=/app/lib
+    CDC_LIB=/app/lib \
+    CDC_HEALTH_URL="http://localhost:8091/ready"
 
 WORKDIR /app
 COPY target/cdc-sink.jar /app/cdc-sink.jar
@@ -44,6 +45,12 @@ RUN useradd -r -u 10001 cdc \
 USER cdc
 
 EXPOSE 8091
+
+# The readiness of the process: /health only tells that the process is alive, /ready tells that
+# it can do its work (the destination is reachable, the sink is not stuck). A sink that lands
+# nothing is not healthy, and the operator has to see it.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "$CDC_HEALTH_URL" > /dev/null || exit 1
 
 # The launcher puts the add-ons of /app/lib on the classpath.
 ENTRYPOINT ["sh", "-c", "exec /app/bin/cdc-sink $CDC_ARGS"]

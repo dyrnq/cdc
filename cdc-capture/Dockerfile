@@ -29,7 +29,8 @@ ENV TZ=Asia/Shanghai \
     JAVA_OPTS="-Xms512m -Xmx1g -XX:+ExitOnOutOfMemoryError" \
     CDC_ARGS="" \
     CDC_JAR=/app/cdc-capture.jar \
-    CDC_LIB=/app/lib
+    CDC_LIB=/app/lib \
+    CDC_HEALTH_URL="http://localhost:8090/ready"
 
 WORKDIR /app
 COPY target/cdc-capture.jar /app/cdc-capture.jar
@@ -51,6 +52,12 @@ USER cdc
 VOLUME ["/app/data"]
 
 EXPOSE 8090
+
+# The readiness of the process: /health only tells that the process is alive, /ready tells that
+# it can do its work (the source is connected, the capture is not stuck). A capture that does
+# not capture is not healthy, and the operator has to see it.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "$CDC_HEALTH_URL" > /dev/null || exit 1
 
 # The launcher puts the backends of /app/lib on the classpath. user.timezone must match the
 # one of the source database, otherwise time columns are rendered differently.

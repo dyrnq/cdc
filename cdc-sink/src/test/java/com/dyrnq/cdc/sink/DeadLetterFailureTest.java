@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -33,6 +34,15 @@ class DeadLetterFailureTest {
      * The time the tests wait for the sink to do something (milliseconds).
      */
     private static final long TIMEOUT_MS = 10_000L;
+
+    /**
+     * The fakes are shared by the tests of the module: the state does not leave this class.
+     */
+    @AfterEach
+    void resetTheFakes() {
+        FakeSinkProvider.reset();
+        FakeMqProvider.reset();
+    }
 
     /**
      * @param key the key of the change

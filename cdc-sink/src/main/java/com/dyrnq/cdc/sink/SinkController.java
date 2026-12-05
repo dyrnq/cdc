@@ -7,6 +7,7 @@ import org.noear.solon.annotation.Get;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.annotation.Mapping;
 import org.noear.solon.annotation.Post;
+import org.noear.solon.core.handle.Context;
 import org.noear.solon.core.handle.MethodType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -15,6 +16,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * <ul>
  *     <li>{@code GET  /health} —— liveness probe</li>
+ *     <li>{@code GET  /ready} —— readiness probe (200 when the sink can land what it polls, 503
+ *     otherwise)</li>
  *     <li>{@code GET  /status} —— running status (counters, subscriptions, last message)</li>
  *     <li>{@code GET  /offsets} —— committed offsets of the consumer group</li>
  *     <li>{@code POST /pause} —— pause consumption</li>
@@ -35,6 +38,22 @@ public class SinkController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "UP");
         out.put("service", "cdc-sink");
+        return write(out);
+    }
+
+    @Get
+    @Mapping(value = "/ready", produces = "application/json")
+    public String ready() {
+        Map<String, Object> state = service.readiness();
+        boolean ready = Boolean.TRUE.equals(state.get("ready"));
+        if (!ready) {
+            // the process is alive but it cannot land what it polls: the orchestrator has to know
+            Context.current().status(503);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", ready ? "UP" : "DOWN");
+        out.put("service", "cdc-sink");
+        out.putAll(state);
         return write(out);
     }
 

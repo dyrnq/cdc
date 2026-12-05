@@ -1279,6 +1279,11 @@ The role of a replica is visible in `/status`:
 }
 ```
 
+The readiness follows the role: a **standby** waits for the leader, so it is ready (an
+orchestrator that restarts a standby would restart it for ever). A replica whose takeover keeps
+failing is not ready: it is not waiting for a leader, it is broken (see
+[the probes](#the-probes-the-liveness-and-the-readiness)).
+
 ### What the HA mode guarantees (and what it does not)
 
 - **no gap**: the new leader continues from the offset of the shared storage, no change is lost;
@@ -2195,6 +2200,7 @@ capture (default 8090):
 | Endpoint                 | Description                                                                                                                |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health`            | liveness probe                                                                                                             |
+| `GET /ready`             | readiness probe: **200** when the capture can do its work, **503** when it cannot (the reason is in `reason`)              |
 | `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, `ha.role` (leader / standby), `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
 | `POST /pause`            | pause publishing (queue full → the binlog thread blocks → the binlog piles up on the source database, **no data is lost**) |
 | `POST /resume`           | resume publishing                                                                                                          |
@@ -2206,10 +2212,44 @@ sink (default 8091):
 | Endpoint       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /health`  | liveness probe                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `GET /ready`   | readiness probe: **200** when the sink can land what it polls, **503** when it cannot (the reason is in `reason`)                                                                                                                                                                                                                                                                                                                                                                                              |
 | `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded, `decodeFailures`, the batches that waited for an operator, `skipped`, the changes that could not be landed and were put aside, and `deadLetterFailures`, the writes to the dead letter that failed), the last message, the last poison message (`lastPoison`), the last change that was put aside (`lastSkipped`), the landing in use (`sink.type`), whether the landing is up (`landingReady`) and the reason it is not (`landingError`), and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
 | `GET /offsets` | the progress of the consumer group: `committed` (the offsets of the partitions — Kafka goes through the AdminClient, the Redis Streams have no offset at all, so they return nothing instead of a number that only looks like one), `positions` (the position of the group per topic: the id of the last acknowledged entry for the Redis Streams, `partition:offset` for Kafka, `queueId:offset` for RocketMQ) and `pending` (the messages that were delivered but not acknowledged yet, the window that a crash would replay). The read waits at most 10s for the broker: when the broker does not answer, the endpoint answers with an empty map and an `error` field instead of hanging|
 | `POST /pause`  | pause consuming (nothing is polled and no offset is committed while paused; the batch that has been polled but not processed is kept and is processed after the resume). **Pausing for longer than Kafka's `max.poll.interval.ms` (10 minutes) gets you kicked out of the consumer group and triggers a rebalance**, you rejoin after the resume and duplicate consumption may occur in the meantime (it does not affect correctness, only duplicates) |
 | `POST /resume` | resume consuming                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+
+### The probes: the liveness and the readiness
+
+`/health` is the **liveness** probe: it answers `200` as long as the process is alive. It says
+nothing about the work — a process that cannot reach its source, cannot reach its destination or
+is stuck in a retry answers `200` all the same.
+
+`/ready` is the **readiness** probe: it answers `200` when the process can do the work it has to
+do, and `503` when it cannot. The body says why:
+
+```json
+{
+  "status": "DOWN",
+  "service": "cdc-sink",
+  "ready": false,
+  "reason": "the landing is not up: the destination cannot be reached"
+}
+```
+
+- **capture**: the capture is ready when the source is connected and the capture runs. A capture
+  that has not started at all is not ready (it captures nothing). A
+  **standby** in the HA mode waits for the leader: that is what it is supposed to do, so it is
+  **ready** (an orchestrator that restarts a standby would restart it for ever). It is not ready
+  when its takeover keeps failing — the source does not answer, the offset storage is broken:
+  three takeovers in a row that fail make it not ready, and the reason names the failure. The
+  role of the replica is in the answer (`role`: `leader`, `standby` or `standalone`).
+- **sink**: the sink is ready when its destination is reachable and it is not stuck. It is not
+  ready while the destination cannot be reached (the sink waits for it and lands nothing) and
+  while it waits for an operator (a change that cannot be landed and the policy of the landing
+  is `block`).
+
+The readiness answers **"can you work now?"** and nothing else: it does not tell how far behind
+the process is.
 
 ---
 
@@ -2344,7 +2384,9 @@ the database is restarting, the network is not ready yet, the connection times o
 (`cdc.sink.retry-backoff-ms`, capped at 30s) and **consumes nothing** while the destination cannot
 be reached: the offset is committed only after a successful landing, so nothing is lost and
 nothing is taken from the queue that cannot be landed. The state is visible: `/status` answers
-`landingReady: false` and the reason in `landingError`, and the progress line repeats it. A
+`landingReady: false` and the reason in `landingError`, and the progress line repeats it. The
+readiness says it too: `/ready` answers 503 while the destination cannot be reached, so the
+sink does not look healthy while it lands nothing. A
 **wrong configuration** is not a transient failure: an unknown type of landing, a missing option
 (the `url` of the JDBC landing, the `hosts` of the Elasticsearch one) or an option that cannot be
 right (a `url` that is not a JDBC URL) is refused **before the consumption starts**, and the
@@ -3200,6 +3242,14 @@ docker build -t cdc-sink:0.1.0 cdc-sink
 
 The base image is `eclipse-temurin:21-jre-noble` (Ubuntu 24.04 LTS, glibc 2.39, Temurin JRE 21).
 It ships the tzdata, so `-Duser.timezone=Asia/Shanghai` resolves inside the container.
+
+The images carry a **health check**: it asks the application whether it can do its work
+(`GET /ready`, not `GET /health`, which only tells that the process is alive). The check runs
+every 30s and the container is marked unhealthy when the application answers 503 — a sink whose
+destination cannot be reached says so instead of looking healthy and landing nothing. The
+address of the check is in `CDC_HEALTH_URL` (`http://localhost:8090/ready` for the capture,
+`http://localhost:8091/ready` for the sink): change it when the port of the application is not
+the default one.
 
 The capture image must mount `/app/data` (the offset file), otherwise a restart replays. In the
 HA mode the offset lives in a JDBC database (`offset-store=jdbc`), in ZooKeeper

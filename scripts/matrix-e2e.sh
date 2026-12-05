@@ -1012,6 +1012,19 @@ run_cell() {
     else
       fail "the election did not settle" "the roles are $role_a/$role_b"
     fi
+
+    # Both replicas are ready: the leader captures and the standby waits for the leader. A
+    # standby that is not ready would be restarted by the orchestrator for ever.
+    local ready_a ready_b
+    wait_for_ready "$CAPTURE_PORT_A" 60
+    wait_for_ready "$CAPTURE_PORT_B" 60
+    ready_a=$(ready_code "$CAPTURE_PORT_A")
+    ready_b=$(ready_code "$CAPTURE_PORT_B")
+    if [ "$ready_a" = "200" ] && [ "$ready_b" = "200" ]; then
+      pass "the leader and the standby are ready"
+    else
+      fail "a replica is not ready" "the replicas answer $ready_a and $ready_b on /ready"
+    fi
   fi
 
   # ---------------------------------------------------------------------------

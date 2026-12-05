@@ -20,6 +20,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *
  * <ul>
  *     <li>{@code GET  /health} — liveness probe</li>
+ *     <li>{@code GET  /ready} — readiness probe (200 when the capture can do its work, 503
+ *     otherwise)</li>
  *     <li>{@code GET  /status} — running status (offset, counters, queue, schema guard)</li>
  *     <li>{@code POST /pause} — pause delivery</li>
  *     <li>{@code POST /resume} — resume delivery</li>
@@ -41,6 +43,22 @@ public class CaptureController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "UP");
         out.put("service", "cdc-capture");
+        return write(out);
+    }
+
+    @Get
+    @Mapping(value = "/ready", produces = "application/json")
+    public String ready() {
+        Map<String, Object> state = service.readiness();
+        boolean ready = Boolean.TRUE.equals(state.get("ready"));
+        if (!ready) {
+            // the process is alive but it cannot do its work: the orchestrator has to know
+            Context.current().status(503);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", ready ? "UP" : "DOWN");
+        out.put("service", "cdc-capture");
+        out.putAll(state);
         return write(out);
     }
 

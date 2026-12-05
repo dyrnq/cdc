@@ -375,6 +375,24 @@ except Exception:
 PY
 }
 
+# The status of the readiness of a process: ready_code <port>
+#
+# The liveness (/health) always answers 200: it only tells that the process is alive. The
+# readiness (/ready) answers 200 when the process can do its work and 503 when it cannot.
+ready_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 3 "localhost:$1/ready" 2>/dev/null || echo "000"
+}
+
+# Waits until a process is ready: wait_for_ready <port> <timeout>
+wait_for_ready() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(ready_code "$1")" = "200" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 # The number of the messages that a sink handled: handled_count <port>
 handled_count() {
   local count
@@ -960,6 +978,23 @@ PG_RUNNING=$(json_get "localhost:$PG_SINK_PORT/status" running)
 [ "$RUNNING" = "True" ] || { fail "the sink of MySQL did not start" "the sink of MySQL is not running"; tail -20 "$WORK/sink-mysql.log" >&2; exit 1; }
 [ "$PG_RUNNING" = "True" ] || { fail "the sink of PostgreSQL did not start" "the sink of PostgreSQL is not running"; tail -20 "$WORK/sink-postgresql.log" >&2; exit 1; }
 pass "the capture and the two sinks are running" "the capture is connected to $MYSQL_HOST:$MYSQL_PORT"
+
+# the readiness of the processes: they answer 200 on /ready when they can do their work
+if wait_for_ready "$PORT" 60; then
+  pass "the capture is ready" "the capture answers 200 on /ready"
+else
+  fail "the capture is not ready" "$(json_get "localhost:$PORT/ready" reason)"
+fi
+if wait_for_ready "$SINK_PORT" 60; then
+  pass "the sink of MySQL is ready" "the sink answers 200 on /ready"
+else
+  fail "the sink of MySQL is not ready" "$(json_get "localhost:$SINK_PORT/ready" reason)"
+fi
+if wait_for_ready "$PG_SINK_PORT" 60; then
+  pass "the sink of PostgreSQL is ready" "the sink answers 200 on /ready"
+else
+  fail "the sink of PostgreSQL is not ready" "$(json_get "localhost:$PG_SINK_PORT/ready" reason)"
+fi
 
 # the type of the queue and the discovered implementations
 MQ_TYPE=$(json_get "localhost:$PORT/status" mq.type)

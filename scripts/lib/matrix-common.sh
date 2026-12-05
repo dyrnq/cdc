@@ -92,6 +92,27 @@ except Exception:
 PY
 }
 
+# The status of the readiness of a process: ready_code <port>
+#
+# The liveness (/health) always answers 200: it only tells that the process is alive. The
+# readiness (/ready) answers 200 when the process can do its work and 503 when it cannot.
+ready_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 3 "localhost:$1/ready" 2>/dev/null || echo "000"
+}
+
+# Waits until a process is ready: wait_for_ready <port> <timeout>
+#
+# The process may need a moment before it can do its work (the leader of the HA mode connects
+# to the source when it takes the lock), so the check waits instead of asking once.
+wait_for_ready() {
+  local deadline=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(ready_code "$1")" = "200" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 # Waits until a port accepts a connection: wait_for_port <host> <port> <timeout>
 wait_for_port() {
   local deadline=$(( $(date +%s) + $3 ))

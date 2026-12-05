@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -120,6 +121,15 @@ public class CaptureService implements LifecycleBean {
     private static final int ERROR_SYNTAX = 1064;
 
     /**
+     * The number of takeovers that have to fail in a row before a standby is not ready any more.
+     *
+     * <p>A takeover can fail for a short moment (the source is restarting, the network is busy):
+     * the standby is still ready, the next attempt may succeed. When the failures pile up, the
+     * standby is not waiting for a leader any more, it is broken.
+     */
+    static final int READY_TAKEOVER_FAILURES = 3;
+
+    /**
      * A binlog file of the source.
      *
      * @param name the name of the file
@@ -169,6 +179,20 @@ public class CaptureService implements LifecycleBean {
 
     private volatile boolean leader = false;
 
+    /**
+     * The takeovers that failed in a row.
+     *
+     * <p>A standby waits for the leader: that is what it is supposed to do. A standby whose
+     * takeover keeps failing is not waiting for a leader, it is broken (the source does not
+     * answer, the offset storage is not usable), and only an operator can fix it.
+     */
+    private final AtomicInteger takeoverFailures = new AtomicInteger();
+
+    /**
+     * The reason of the last takeover that failed.
+     */
+    private volatile String takeoverError = "";
+
     private volatile Env env;
 
     /**
@@ -180,6 +204,25 @@ public class CaptureService implements LifecycleBean {
     @Override
     public void setAppContext(AppContext ctx) {
         this.props = ctx == null ? null : ctx.cfg();
+    }
+
+    /**
+     * The configuration of the capture.
+     *
+     * @param config the configuration
+     */
+    void setConfig(CaptureConfig config) {
+        this.config = config;
+    }
+
+    /**
+     * Marks the capture as started.
+     *
+     * <p>The capture sets the flag itself when it starts; a test sets it, because the application
+     * is not started in a test.
+     */
+    void markStarted() {
+        this.running.set(true);
     }
 
     /**
@@ -330,6 +373,10 @@ public class CaptureService implements LifecycleBean {
                 } else if (election.tryAcquire()) {
                     becomeLeader();
                 } else {
+                    // Another leader holds the lock: this process is a standby and it waits for
+                    // the leader, which is what it is supposed to do. The takeovers that failed
+                    // before are forgotten: they are not the state of this process any more.
+                    forgetTheTakeoverFailures();
                     sleepQuietly(config.ha.retryInterval);
                 }
             } catch (Exception e) {
@@ -438,9 +485,14 @@ public class CaptureService implements LifecycleBean {
                 this.leader = false;
                 rollbackPipeline();
                 election.release();
+                // Another leader holds the lock: the takeover did not fail, it was lost.
+                forgetTheTakeoverFailures();
                 return;
             }
             this.leader = true;
+            // The takeover succeeded: the failures of the attempts before do not describe this
+            // process any more (it may become a standby again later).
+            forgetTheTakeoverFailures();
             startPipeline(sourceConfig);
             LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
                     + startOffsetDesc);
@@ -451,6 +503,8 @@ public class CaptureService implements LifecycleBean {
             this.leader = false;
             rollbackPipeline();
             election.release();
+            // Another leader holds the lock: the takeover did not fail, it was lost.
+            forgetTheTakeoverFailures();
         } catch (OffsetFencedException e) {
             // The lock of the election is not held anymore: the storage refused to take the
             // fencing token of the term, so the leader that holds the leadership keeps it. The
@@ -459,6 +513,8 @@ public class CaptureService implements LifecycleBean {
             this.leader = false;
             rollbackPipeline();
             election.release();
+            // Another leader holds the lock: the takeover did not fail, it was lost.
+            forgetTheTakeoverFailures();
         } catch (PurgedBinlogException e) {
             // The start position is not on the source any more: the window is lost, and every
             // replica of the group fails the same way (they share the offset). The capture
@@ -466,6 +522,7 @@ public class CaptureService implements LifecycleBean {
             LOG.log(Level.SEVERE, "The capture stops: " + e.getMessage(), e);
             this.leader = false;
             election.release();
+            noteTheTakeoverFailure(e);
             Solon.stop(1);
         } catch (OffsetStoreResetException e) {
             // The offset storage has been reset: the capture does not know where it is, so it
@@ -475,6 +532,7 @@ public class CaptureService implements LifecycleBean {
             this.leader = false;
             rollbackPipeline();
             election.release();
+            noteTheTakeoverFailure(e);
             sleepQuietly(config.ha.retryInterval);
         } catch (Exception e) {
             LOG.log(Level.SEVERE, "Failed to take over the capture: " + e.getMessage(), e);
@@ -483,10 +541,35 @@ public class CaptureService implements LifecycleBean {
             // leave a producer, a publisher thread or a source behind.
             rollbackPipeline();
             election.release();
+            noteTheTakeoverFailure(e);
             // The loop of the election waits before it tries again: a takeover that fails right
             // away (a storage that is not usable, a source that does not answer) must not spin.
             sleepQuietly(config.ha.retryInterval);
         }
+    }
+
+    /**
+     * Notes that a takeover failed.
+     *
+     * <p>The failures are counted: a standby whose takeover keeps failing cannot do the work it
+     * has to do, and the readiness has to say so.
+     *
+     * @param failure the reason of the failure
+     */
+    void noteTheTakeoverFailure(Exception failure) {
+        this.takeoverFailures.incrementAndGet();
+        this.takeoverError = String.valueOf(failure.getMessage());
+    }
+
+    /**
+     * Forgets the failures of the takeovers.
+     *
+     * <p>Another leader holds the lock: this process is a standby and it waits for the leader.
+     * What happened before is not its state any more.
+     */
+    void forgetTheTakeoverFailures() {
+        this.takeoverFailures.set(0);
+        this.takeoverError = "";
     }
 
     /**
@@ -1996,6 +2079,104 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
+     * The readiness of the capture: whether this process can do the work it has to do.
+     *
+     * <p>A capture that has not started at all is not ready: it captures nothing.
+     *
+     * <p>A standby in the HA mode waits for the leader: that is what it is supposed to do, so it
+     * is ready. It is not ready when its takeover keeps failing (the source does not answer, the
+     * offset storage is broken): it is not waiting for a leader, it is broken.
+     *
+     * <p>A leader (and a capture that runs without the HA mode) is ready when the source is
+     * connected and the capture runs.
+     *
+     * @return a snapshot with the key {@code ready} and the key {@code reason}
+     */
+    public Map<String, Object> readiness() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        boolean ha = config.ha.haEnabled();
+        boolean leader = this.leader;
+        boolean started = this.running.get();
+        MySqlBinlogSource s = this.source;
+        boolean running = s != null && s.isRunning();
+        boolean connected = s != null && s.isConnected();
+        int failures = takeoverFailures.get();
+        boolean ready = isReady(ha, leader, started, running, connected, failures);
+        out.put("ready", ready);
+        out.put("reason", readinessReason(ha, leader, started, running, connected, failures, takeoverError));
+        out.put("role", ha ? (leader ? "leader" : "standby") : "standalone");
+        return out;
+    }
+
+    /**
+     * Whether the capture is ready.
+     *
+     * @param haEnabled        whether the HA mode is on
+     * @param leader           whether this process holds the leadership
+     * @param started          whether the capture has started at all
+     * @param running          whether the capture runs
+     * @param connected        whether the source is connected
+     * @param takeoverFailures the takeovers that failed in a row
+     * @return whether the capture can do the work it has to do
+     */
+    static boolean isReady(
+            boolean haEnabled,
+            boolean leader,
+            boolean started,
+            boolean running,
+            boolean connected,
+            int takeoverFailures) {
+        if (!started) {
+            // The capture does not even run: it cannot be ready, whatever its role is.
+            return false;
+        }
+        if (haEnabled && !leader) {
+            // A standby waits for the leader: it is ready as long as its takeover does not keep
+            // failing.
+            return takeoverFailures < READY_TAKEOVER_FAILURES;
+        }
+        return running && connected;
+    }
+
+    /**
+     * Why the capture is ready, or why it is not.
+     *
+     * @param haEnabled        whether the HA mode is on
+     * @param leader           whether this process holds the leadership
+     * @param started          whether the capture has started at all
+     * @param running          whether the capture runs
+     * @param connected        whether the source is connected
+     * @param takeoverFailures the takeovers that failed in a row
+     * @param takeoverError    the reason of the last takeover that failed
+     * @return the reason
+     */
+    static String readinessReason(
+            boolean haEnabled,
+            boolean leader,
+            boolean started,
+            boolean running,
+            boolean connected,
+            int takeoverFailures,
+            String takeoverError) {
+        if (!started) {
+            return "the capture does not run";
+        }
+        if (haEnabled && !leader) {
+            if (takeoverFailures < READY_TAKEOVER_FAILURES) {
+                return "the capture is in standby, it waits for the leader";
+            }
+            return "the takeover of the capture keeps failing: " + takeoverError;
+        }
+        if (!running) {
+            return "the capture does not run";
+        }
+        if (!connected) {
+            return "the source is not connected";
+        }
+        return "the capture is running";
+    }
+
+    /**
      * The implementations of the extension points that are on the classpath.
      *
      * @return the types
@@ -2027,6 +2208,9 @@ public class CaptureService implements LifecycleBean {
         OffsetStore store = this.offsetStore;
         ha.put("offsetStore", store == null ? "none" : store.type());
         ha.put("epoch", store == null ? 0L : store.epoch());
+        // the takeovers that failed in a row: they are the reason why a standby is not ready
+        ha.put("takeoverFailures", takeoverFailures.get());
+        ha.put("takeoverError", takeoverError);
         return ha;
     }
 
