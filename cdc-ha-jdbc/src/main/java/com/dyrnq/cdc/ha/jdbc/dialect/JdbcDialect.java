@@ -156,4 +156,23 @@ public interface JdbcDialect {
      * @throws SQLException when the database cannot be reached
      */
     boolean lockHeldBy(Connection connection, String lockName, String sessionId) throws SQLException;
+
+    /**
+     * The statement that asks the database to close the session when it is not used any more.
+     *
+     * <p>The lock of the election is scoped to the session: it is released when the session ends.
+     * That covers the leader that dies, but not the leader that is <b>frozen</b> (a process that
+     * is suspended, a long garbage collection, a machine that hangs): its session is alive, and the
+     * lock is never released. The database closes the session of a client that does not talk to it
+     * any more, and the lock is gone with it.
+     *
+     * <p>The statement is applied to the connection of the lock only: the connections of the
+     * capture (the source, the offset) have their own life.
+     *
+     * @param timeoutMs how long the session may stay idle
+     * @return the statement, or {@code null} when the database does not know such a setting
+     */
+    default String sessionTimeoutSql(long timeoutMs) {
+        return null;
+    }
 }

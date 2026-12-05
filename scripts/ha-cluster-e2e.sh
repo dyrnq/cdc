@@ -393,6 +393,10 @@ start_replica() {
     --cdc.capture.ha.options.url="$lock_url"
     --cdc.capture.ha.options.username="$CDC_USER"
     --cdc.capture.ha.options.password="$CDC_PASSWORD"
+    # the lease of the leadership (the timeout of the idle session of the lock) has to be longer
+    # than the intervals of the capture below: a lease that expires before it is renewed costs
+    # the leadership over and over again, and the capture refuses such a combination
+    --cdc.capture.ha.options.lease-ms=30000
   )
   CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${args[@]}" > "$log" 2>&1 &
   local pid=$!

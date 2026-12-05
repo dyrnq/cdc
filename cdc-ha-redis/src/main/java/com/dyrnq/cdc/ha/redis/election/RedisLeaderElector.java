@@ -223,6 +223,7 @@ public class RedisLeaderElector implements LeaderElector {
     /**
      * @return the lease of the lock (ms)
      */
+    @Override
     public long leaseMs() {
         return leaseMs;
     }

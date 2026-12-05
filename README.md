@@ -863,6 +863,14 @@ The leader verifies the lock periodically (`IS_USED_LOCK()` vs `CONNECTION_ID()`
 held **by that very connection**. A broken connection means the lock is gone → the leadership is
 considered lost.
 
+The lock is scoped to the **session** that took it, and a session that does not talk to the
+database any more is closed by the database (`wait_timeout` in MySQL, `idle_session_timeout` in
+PostgreSQL 14 and newer). That is what releases the lock of a leader that is **frozen** — a
+suspended process, a long garbage collection, a hanging machine: its session is alive, and without
+that timeout the standby would wait for ever. The timeout is the **lease** of the backend
+(`ha.options.lease-ms`, 10 seconds by default) and it is applied to the connection of the lock
+only, not to the connections of the capture.
+
 **The backend is not tied to MySQL.** The same jar works with any JDBC database that offers a
 session scoped advisory lock, and **the JDBC URL decides which one is used** — there is no
 `dialect=` option to set:
@@ -884,6 +892,41 @@ by default: the options of both name the same URL, so the lock and the offset li
 A ZooKeeper ensemble can be used instead (see [the ZooKeeper alternative](#the-zookeeper-alternative)):
 it is the right choice when the deployment already runs one, or when the source MySQL must not carry
 the coordination.
+
+### The lease of the leadership
+
+Every backend has a **lease**: the leadership does not last for ever without a renewal, the leader
+renews it, and it expires when the renewal does not come. That is what bounds the failover.
+
+| the backend | the lease                                                            | when the leader stops renewing it              |
+| ----------- | -------------------------------------------------------------------- | ----------------------------------------------- |
+| jdbc        | the timeout of the idle session of the lock (`lease-ms`, 10 s)         | the database closes the session, the lock is gone |
+| redis       | the expiry of the key of the lock (`lease-ms`, 10 s)                   | the key disappears, the lock is free             |
+| zookeeper   | the timeout of the session of the ensemble (`session-timeout-ms`, 10 s) | the ephemeral node disappears, the lock is free  |
+
+The failover of a **dead** leader is immediate: the session of the lock ends with the process, and
+the lock is released with it. The failover of a **frozen** leader (a suspended process, a long
+garbage collection, a hanging machine) takes the lease and the interval between two attempts of the
+standby: the frozen leader does not renew the lease, and the standby takes over when it expires.
+Without a lease, the standby of a frozen leader would wait for ever.
+
+The lease is renewed by the capture, and **on a thread of its own**: the election loop is blocked
+while a takeover lasts (it reads the offset, it asks the source for its position, it connects to
+the broker), and a takeover that lasts longer than the lease would let a standby in while the
+candidate is still taking over — the two would capture the same stream.
+
+**The lease has to be longer than the interval of the capture** — the interval of the check
+(`ha.lease-check-interval`, 5 seconds by default) and the interval of a standby
+(`ha.retry-interval`, 5 seconds by default): a lease that expires before it is renewed costs the
+leadership over and over again, and the stream is interrupted every time. The capture refuses such
+a combination at startup instead of losing the leadership every few seconds:
+
+```
+The lease of the leadership (5000ms) is not longer than the interval of the capture (5000ms): the
+lease expires before it is renewed, and the leadership is lost over and over again. Set
+cdc.capture.ha.lease-check-interval and cdc.capture.ha.retry-interval to values that are clearly
+shorter than the lease of the backend (cdc.capture.ha.options.lease-ms).
+```
 
 ### The shared offset
 
@@ -1123,6 +1166,9 @@ cdc:
         # url: jdbc:postgresql://10.0.0.9:5432/cdc
         # username: cdc
         # password: cdc123
+        # the lease of the leadership (the jdbc and the redis backends): it has to be clearly
+        # longer than lease-check-interval, otherwise the capture refuses to start
+        # lease-ms: 10000
     offset-store: jdbc
     offset-options:
       schema: cdc

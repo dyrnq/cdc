@@ -157,6 +157,8 @@ public class CaptureService implements LifecycleBean {
 
     private volatile Thread haThread;
 
+    private volatile Thread haHeartbeatThread;
+
     private volatile BinlogOffset lastOffset;
 
     private volatile String startOffsetDesc = "";
@@ -267,6 +269,10 @@ public class CaptureService implements LifecycleBean {
                         sourceConfig.getUsername(),
                         sourceConfig.getPassword(),
                         SpiOptions.namespace(props, HA_OPTIONS)));
+        // The lease of the leadership has to be renewed in time: a lease that is shorter than the
+        // interval of the capture expires before it is renewed, and the capture loses the
+        // leadership over and over again.
+        checkTheLeaseIsRenewable(this.election.leaseMs(), config.ha.leaseCheckInterval, config.ha.retryInterval);
         if (sourceConfig.getBinlogFilename() != null
                 && !sourceConfig.getBinlogFilename().isBlank()) {
             LOG.warning("The binlog-filename is configured (" + sourceConfig.getBinlogFilename()
@@ -284,17 +290,29 @@ public class CaptureService implements LifecycleBean {
         t.setDaemon(true);
         this.haThread = t;
         t.start();
+        // The heartbeat renews the lease of the leadership on a thread of its own: the election
+        // loop is blocked while the capture takes over, and the lease of a busy leader would
+        // expire.
+        Thread h = new Thread(this::haHeartbeat, "cdc-ha-heartbeat");
+        h.setDaemon(true);
+        this.haHeartbeatThread = h;
+        h.start();
         LOG.info("capture started in HA mode: lock=" + lockName + " stream=" + sourceId + " offsetStore="
                 + this.offsetStore.type() + " elector=" + config.ha.effectiveElector());
     }
 
     /**
      * The election loop: take the lock, capture, verify the lock, repeat.
+     *
+     * <p>The loop follows the role of the capture ({@link #leader}), and not the flag of the
+     * election: the heartbeat can find out that the leadership was lost (the lease was taken over)
+     * while the loop is busy, and the pipeline has to be torn down in that case. The role of the
+     * capture is the one that says whether the pipeline runs.
      */
     private void haLoop() {
         while (running.get()) {
             try {
-                if (election.isLeader()) {
+                if (this.leader) {
                     CapturePublisher p = this.publisher;
                     if (p != null && p.isFenced()) {
                         Throwable reason = p.lastError();
@@ -321,6 +339,69 @@ public class CaptureService implements LifecycleBean {
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
+        }
+    }
+
+    /**
+     * The heartbeat of the leadership: it renews the lease of the leader.
+     *
+     * <p>The election loop renews the lease as well, but it is blocked while the capture takes
+     * over: it reads the offset, it asks the source for its position, it connects to the broker.
+     * A takeover that lasts longer than the lease would let a standby in while the candidate is
+     * still taking over, and the two would capture the same stream.
+     *
+     * <p>The heartbeat runs on a thread of its own, so that the lease of a leader that is busy is
+     * renewed all the same. It renews the lease of the backend (the key of redis, the session of
+     * the database, the node of zookeeper) and it checks that the leadership is still held: a
+     * leadership that was lost is noticed here first, and the election loop goes back to standby.
+     */
+    private void haHeartbeat() {
+        while (running.get()) {
+            LeaderElector e = this.election;
+            if (e != null && e.isLeader()) {
+                try {
+                    e.verify();
+                } catch (Exception ex) {
+                    LOG.log(Level.FINE, "The heartbeat of the leadership failed: " + ex.getMessage(), ex);
+                }
+            }
+            sleepQuietly(config.ha.leaseCheckInterval);
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Checks that the lease of the leadership is renewed in time.
+     *
+     * <p>The lease of the backend (the key of redis, the session of the database, the node of
+     * zookeeper) is renewed every time the capture verifies its leadership, and the connection of
+     * a standby is used every time it tries to take the lock. When the lease is not longer than
+     * those intervals, it expires before it is renewed: the leadership is lost over and over
+     * again, and the stream is interrupted every time.
+     *
+     * @param leaseMs         the lease of the backend ({@code 0} when it has none)
+     * @param checkIntervalMs how often the capture verifies its leadership
+     * @param retryIntervalMs how often a standby tries to take the lock
+     * @throws IllegalStateException when the lease cannot be renewed in time
+     */
+    static void checkTheLeaseIsRenewable(long leaseMs, long checkIntervalMs, long retryIntervalMs) {
+        if (leaseMs <= 0) {
+            return;
+        }
+        long interval = Math.max(checkIntervalMs, retryIntervalMs);
+        if (leaseMs <= interval) {
+            throw new IllegalStateException("The lease of the leadership (" + leaseMs + "ms) is not longer than the"
+                    + " interval of the capture (" + interval + "ms): the lease expires before it is renewed,"
+                    + " and the leadership is lost over and over again. Set cdc.capture.ha.lease-check-interval and"
+                    + " cdc.capture.ha.retry-interval to values that are clearly shorter than the lease of the"
+                    + " backend (cdc.capture.ha.options.lease-ms).");
+        }
+        if (leaseMs < 2 * interval) {
+            LOG.warning("The lease of the leadership (" + leaseMs + "ms) is not twice the interval of the capture ("
+                    + interval + "ms): a pause of the process (a long garbage collection, a suspended"
+                    + " machine) would cost the leadership");
         }
     }
 
@@ -649,6 +730,16 @@ public class CaptureService implements LifecycleBean {
             t.interrupt();
             try {
                 t.join(10_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        Thread h = this.haHeartbeatThread;
+        if (h != null) {
+            this.haHeartbeatThread = null;
+            h.interrupt();
+            try {
+                h.join(10_000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

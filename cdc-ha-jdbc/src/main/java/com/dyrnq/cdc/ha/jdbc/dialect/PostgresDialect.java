@@ -170,4 +170,20 @@ public class PostgresDialect implements JdbcDialect {
             }
         }
     }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The timeout of an idle session is a setting of PostgreSQL 14 and of the versions after it.
+     * An older database does not know it: the statement fails, and the election says so - the
+     * session of a frozen leader is then released when the database gives up on it, which takes
+     * longer.
+     */
+    @Override
+    public String sessionTimeoutSql(long timeoutMs) {
+        if (timeoutMs <= 0L) {
+            return null;
+        }
+        return "SET SESSION idle_session_timeout = '" + timeoutMs + "ms'";
+    }
 }

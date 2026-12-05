@@ -149,4 +149,19 @@ public class MysqlDialect implements JdbcDialect {
             }
         }
     }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The timeout of MySQL is a number of seconds: the smallest one that is longer than the
+     * timeout is used, so that the session of a frozen leader is never cut too early.
+     */
+    @Override
+    public String sessionTimeoutSql(long timeoutMs) {
+        long seconds = (timeoutMs + 999L) / 1000L;
+        if (seconds < 1L) {
+            seconds = 1L;
+        }
+        return "SET SESSION wait_timeout = " + seconds;
+    }
 }

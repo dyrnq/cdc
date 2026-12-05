@@ -3,6 +3,7 @@ package com.dyrnq.cdc.ha.jdbc.election;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialect;
@@ -34,12 +35,25 @@ import com.dyrnq.cdc.spi.ha.LeadershipLock;
  *     <li>on a shutdown {@link #release()} gives the lock back, so the standby takes over at once.</li>
  * </ol>
  *
+ * <p><b>The lease of the lock</b>: the session of the lock is alive as long as the leader talks to
+ * the database. A leader that is frozen (a suspended process, a long garbage collection, a hanging
+ * machine) does not talk to it any more, but its session stays alive — and the lock with it: the
+ * standby would wait for ever. The database closes the session of a client that does not talk to it
+ * (the timeout of an idle session), and the lock is released with it: the failover of a frozen
+ * leader takes the timeout of the session and the interval between two attempts of the standby.
+ *
  * <p>The lock is held on a <b>dedicated connection</b>: the binlog stream and the lock must not
  * share a connection, and the lock connection must stay open for the whole leadership term.
  */
 public class JdbcLeaderElector implements LeaderElector {
 
     private static final Logger LOG = Logger.getLogger(JdbcLeaderElector.class.getName());
+
+    /**
+     * The lease of the leadership: how long the session of the lock may stay idle before the
+     * database closes it (and releases the lock with it).
+     */
+    public static final long DEFAULT_LEASE_MS = 10_000L;
 
     private final String jdbcUrl;
 
@@ -48,6 +62,11 @@ public class JdbcLeaderElector implements LeaderElector {
     private final String password;
 
     private final String lockName;
+
+    /**
+     * The lease of the leadership (milliseconds): the timeout of the idle session of the lock.
+     */
+    private final long leaseMs;
 
     /**
      * The id of the session that holds the lock. The lock of a JDBC database is scoped to the
@@ -63,10 +82,22 @@ public class JdbcLeaderElector implements LeaderElector {
     private volatile boolean leader;
 
     public JdbcLeaderElector(String jdbcUrl, String username, String password, String lockName) {
+        this(jdbcUrl, username, password, lockName, DEFAULT_LEASE_MS);
+    }
+
+    /**
+     * @param jdbcUrl  the JDBC URL of the database that holds the lock
+     * @param username the account
+     * @param password the password of the account
+     * @param lockName the name of the lock
+     * @param leaseMs  the lease of the leadership: the timeout of the idle session of the lock
+     */
+    public JdbcLeaderElector(String jdbcUrl, String username, String password, String lockName, long leaseMs) {
         this.jdbcUrl = jdbcUrl;
         this.username = username;
         this.password = password;
         this.lockName = lockName;
+        this.leaseMs = leaseMs;
     }
 
     /**
@@ -169,6 +200,19 @@ public class JdbcLeaderElector implements LeaderElector {
     }
 
     /**
+     * The lease of the leadership: the timeout of the idle session of the lock.
+     *
+     * <p>The session of the lock is closed by the database when the leader does not renew it, and
+     * the lock is released with it. That is what bounds the failover of a frozen leader.
+     *
+     * @return the lease of the leadership (ms)
+     */
+    @Override
+    public long leaseMs() {
+        return this.leaseMs;
+    }
+
+    /**
      * The lock of this election: the named lock of MySQL (or the advisory lock of PostgreSQL) is
      * scoped to the session that took it, so the lock is identified by the name of the lock and by
      * the id of that session. The storage of the offset checks it in the same transaction that
@@ -205,8 +249,49 @@ public class JdbcLeaderElector implements LeaderElector {
         }
         c = DriverManager.getConnection(JdbcUrls.withTimeouts(jdbcUrl), username, password);
         c.setAutoCommit(true);
+        // The connection is published before the dialect is asked for it: the detection of the
+        // dialect uses the connection that was just opened.
         this.connection = c;
+        JdbcDialect d = dialect();
+        applySessionTimeout(c, d);
         return c;
+    }
+
+    /**
+     * Asks the database to close the session of the lock when it is not used any more.
+     *
+     * <p>The lock is scoped to the session: a leader that is frozen (a suspended process, a long
+     * garbage collection, a hanging machine) does not talk to the database any more, and the
+     * session of a client that stays silent is closed by the database. The lock is released with
+     * the session, and the standby takes over: the failover of a frozen leader is bounded by the
+     * timeout of the session.
+     *
+     * <p>The leader renews the session every time it verifies its leadership (the heartbeat of the
+     * capture does it on a thread of its own), so the session of a healthy leader never times out.
+     *
+     * @param c the connection of the lock
+     * @param d the dialect of the database
+     */
+    private void applySessionTimeout(Connection c, JdbcDialect d) {
+        if (this.leaseMs <= 0L) {
+            return;
+        }
+        String sql = d.sessionTimeoutSql(this.leaseMs);
+        if (sql == null) {
+            LOG.warning("The database does not know a timeout of the idle session: the leadership of a frozen"
+                    + " process is only released when the session of the database dies");
+            return;
+        }
+        try (Statement st = c.createStatement()) {
+            st.execute(sql);
+        } catch (SQLException e) {
+            // An older database does not know the setting (the timeout of an idle session is a
+            // setting of PostgreSQL 14 and of the versions after it). The election goes on, and the
+            // failover of a frozen leader takes longer.
+            LOG.warning("The database did not accept the timeout of the idle session (" + sql + "): the"
+                    + " leadership of a frozen process is only released when the session of the database dies: "
+                    + e.getMessage());
+        }
     }
 
     /**

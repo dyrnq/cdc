@@ -78,6 +78,13 @@ public class ZkLeaderElector implements LeaderElector {
     private final List<ACL> acl;
 
     /**
+     * The lease of the leadership: the timeout of the session of the ensemble. The node of the
+     * candidate is ephemeral, so it disappears with the session: that is what bounds the failover
+     * of a frozen leader.
+     */
+    private final long leaseMs;
+
+    /**
      * The full path of the candidate node of this process ({@code null} when there is none).
      */
     private volatile String myNode;
@@ -90,11 +97,30 @@ public class ZkLeaderElector implements LeaderElector {
 
     public ZkLeaderElector(
             CuratorFramework client, String electionPath, String sourceId, List<ACL> acl, String instance) {
+        this(client, electionPath, sourceId, acl, instance, 0L);
+    }
+
+    /**
+     * @param client        the client of the ensemble
+     * @param electionPath  the path of the election
+     * @param sourceId      the identity of the stream
+     * @param acl           the ACL of the nodes
+     * @param instance      the identity of the place where the lock lives
+     * @param leaseMs       the lease of the leadership: the timeout of the session of the ensemble
+     */
+    public ZkLeaderElector(
+            CuratorFramework client,
+            String electionPath,
+            String sourceId,
+            List<ACL> acl,
+            String instance,
+            long leaseMs) {
         this.client = client;
         this.electionPath = electionPath;
         this.sourceId = sourceId;
         this.acl = acl == null || acl.isEmpty() ? ZooDefs.Ids.OPEN_ACL_UNSAFE : acl;
         this.instance = instance;
+        this.leaseMs = leaseMs;
     }
 
     /**
@@ -200,6 +226,20 @@ public class ZkLeaderElector implements LeaderElector {
     @Override
     public String type() {
         return "zookeeper";
+    }
+
+    /**
+     * The lease of the leadership: the timeout of the session of the ensemble.
+     *
+     * <p>The node of the candidate is ephemeral: it disappears with the session of the client, and
+     * the session of a client that does not talk to the ensemble expires. That is what bounds the
+     * failover of a frozen leader.
+     *
+     * @return the lease of the leadership (ms)
+     */
+    @Override
+    public long leaseMs() {
+        return this.leaseMs;
     }
 
     /**

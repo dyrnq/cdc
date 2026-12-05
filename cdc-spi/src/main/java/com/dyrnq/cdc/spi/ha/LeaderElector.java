@@ -57,6 +57,24 @@ public interface LeaderElector extends Closeable {
     String type();
 
     /**
+     * The lease of the leadership: how long the leadership of this backend survives without a
+     * renewal.
+     *
+     * <p>Every backend that has a lease says how long it is, so that the capture can check that the
+     * lease is renewed in time: a lease that is not longer than the interval of the check expires
+     * before it is renewed, and the leadership is lost over and over again.
+     *
+     * <p>The renewal is made by {@link #verify()}: the implementations that have a lease renew it
+     * there (the key of redis, the session of the database, the node of zookeeper).
+     *
+     * @return the lease of the leadership in milliseconds; {@code 0} when the backend has no lease
+     *         (or does not tell)
+     */
+    default long leaseMs() {
+        return 0;
+    }
+
+    /**
      * The lock of this election, described the way the storage of the offset can check it.
      *
      * <p>The storage of the offset uses it to take the fencing token of a term only while this

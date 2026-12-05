@@ -18,8 +18,13 @@
 #   2. the leader writes its offset into the shared storage;
 #   3. when the leader dies (SIGKILL, i.e. without any cleanup) the standby takes over, resumes
 #      from the shared offset and continues the stream;
-#   4. when the leader is stopped gracefully (SIGTERM) the standby takes over within a second;
-#   5. no row is lost and no row is delivered out of order across the failover.
+#   4. when the leader is frozen (SIGSTOP, i.e. its session stays alive but it does not talk to
+#      the backend any more) the standby takes over as well: the lease of the backend bounds the
+#      wait;
+#   5. when the leader is stopped gracefully (SIGTERM) the standby takes over within a second;
+#   6. no row is lost and no row is delivered out of order across the failover;
+#   7. the offset of a stream is stored under its identity, and not under the address of the
+#      source.
 #
 # The combination of the offset storage and of the leader election is chosen with the environment:
 #   OFFSET_STORE  jdbc | zookeeper | redis   (the storage of the offset, default jdbc)
@@ -842,8 +847,12 @@ if [ "$ACTUAL" != "$UNIQUE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 7. a graceful stop hands the lock over immediately
+# 7. the restarted replica comes back, and a frozen leader does not hold the
+#    leadership for ever
 # ---------------------------------------------------------------------------
+# A leader that is frozen (SIGSTOP) does not talk to the backend any more: its session, its lease
+# or its node has to expire, otherwise the standby waits for ever. The lease of the backend bounds
+# that wait.
 log "restarting the killed replica"
 if [ "$LEADER_PORT" = "$PORT_A" ]; then
   start_capture "$PORT_A" "$SERVER_ID_A" "$WORK/a2.log"
@@ -852,26 +861,52 @@ else
   start_capture "$PORT_B" "$SERVER_ID_B" "$WORK/b2.log"
   RESTARTED_PORT=$PORT_B
 fi
+RESTARTED_PID=${PIDS[${#PIDS[@]}-1]}
 if wait_for_role "$RESTARTED_PORT" standby 30; then
   pass "the restarted replica came back as a standby"
 else
   fail "the restarted replica did not come back as a standby"
 fi
 
-log "stopping the leader gracefully (SIGTERM)"
-# the leader of the previous phase is the one that took over
-if [ "$STANDBY_PORT" = "$PORT_A" ]; then
-  CURRENT_LEADER_PID=$PID_A
+log "freezing the leader (SIGSTOP)"
+# the leader is the replica that is not the restarted one
+if [ "$RESTARTED_PORT" = "$PORT_A" ]; then
+  FROZEN_PORT=$PORT_B; FROZEN_PID=$PID_B
 else
-  CURRENT_LEADER_PID=$PID_B
+  FROZEN_PORT=$PORT_A; FROZEN_PID=$PID_A
 fi
+kill -STOP "$FROZEN_PID"
+
+FREEZE_START=$(date +%s)
+if wait_for_role "$RESTARTED_PORT" leader 90; then
+  pass "the standby took over from the frozen leader after $(( $(date +%s) - FREEZE_START ))s"
+else
+  fail "the standby did not take over from the frozen leader"
+  kill -CONT "$FROZEN_PID" 2>/dev/null || true
+  exit 1
+fi
+
+log "waking the frozen leader up (SIGCONT)"
+kill -CONT "$FROZEN_PID"
+if wait_for_role "$FROZEN_PORT" standby 60; then
+  pass "the frozen leader went back to standby"
+else
+  fail "the frozen leader did not go back to standby"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. a graceful stop hands the lock over immediately
+# ---------------------------------------------------------------------------
+log "stopping the leader gracefully (SIGTERM)"
+# the leader is the replica that took over from the frozen one
+CURRENT_LEADER_PID=$RESTARTED_PID
 START=$(date +%s)
 kill -TERM "$CURRENT_LEADER_PID"
 
 DEADLINE=$(( START + 30 ))
 TOOK=""
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  if [ "$(role_of "$RESTARTED_PORT")" = "leader" ]; then
+  if [ "$(role_of "$FROZEN_PORT")" = "leader" ]; then
     TOOK=$(( $(date +%s) - START ))
     break
   fi
@@ -884,7 +919,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. the identity of the stream
+# 9. the identity of the stream
 # ---------------------------------------------------------------------------
 # The offset of a stream is stored under its identity, and not under the address of the source:
 # a source that moves keeps its offset, and another identity does not find it.
