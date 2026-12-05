@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.CdcHeaders;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import redis.clients.jedis.Jedis;
@@ -526,6 +527,125 @@ class RedisMqIntegrationTest {
             assertEquals(1, entries.size(), "the entry that was too old was not trimmed: " + entries);
             assertEquals("{\"op\":0}", entries.get(0).getFields().get("body"));
         }
+    }
+
+    @Test
+    @DisplayName("the entries that were delivered but not acknowledged are not trimmed")
+    void thePendingEntriesAreNotTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // a cap of one entry: the stream is over its cap as soon as the second entry is written
+        RedisOptions options = options(Map.of("maxlen", "1"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("pending", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        // the entry is delivered but not acknowledged: it is pending
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty(), "the message was not delivered");
+            // the batch is not committed: the entry stays in the pending list of the group
+        }
+
+        // the producer writes again: the stream is over its cap and has to be trimmed
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("second", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(2, entries.size(), "the entry that was not acknowledged was trimmed: " + entries);
+            assertEquals("{\"op\":0}", entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY));
+        }
+    }
+
+    @Test
+    @DisplayName("an entry that no consumer group has read yet is not trimmed by age")
+    void anUnreadEntryIsNotTrimmedByAge() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // an entry of two hours ago, written by hand: the producer never writes an old entry
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xadd(
+                    prefix + TOPIC,
+                    new StreamEntryID(System.currentTimeMillis() - 7_200_000L, 0),
+                    Map.of(RedisMqProducer.FIELD_BODY, "old"));
+        }
+
+        // a consumer subscribes: its group has read nothing yet, the old entry is still to be read
+        RedisOptions options = options(Map.of("maxlen-age-seconds", "3600"));
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+        }
+
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("new", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(2, entries.size(), "the entry that was not read yet was trimmed: " + entries);
+            assertEquals("old", entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY));
+        }
+    }
+
+    @Test
+    @DisplayName("an entry whose content is gone does not block the partition")
+    void anEntryWithoutContentDoesNotBlockThePartition() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of());
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("gone", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty(), "the message was not delivered");
+
+            // the entry is deleted from the stream: it is still pending, but its content is gone
+            try (JedisPool pool = pool();
+                    Jedis jedis = pool.getResource()) {
+                List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+                jedis.xdel(prefix + TOPIC, entries.get(0).getID());
+            }
+
+            // the consumer reads the entry again: it must not fail on it, and it must
+            // acknowledge it, or the partition is blocked for ever
+            List<MqMessage> batch = consumer.poll(Duration.ofMillis(2000));
+            assertEquals(1, batch.size(), "the entry that was not acknowledged was not delivered again");
+            MqMessage delivered = batch.get(0);
+            assertNotNull(
+                    delivered.header(CdcHeaders.UNREADABLE),
+                    "the loss of the content was not reported: " + delivered.getHeaders());
+
+            consumer.commit();
+            assertEquals(
+                    0L,
+                    consumer.pendingMessages().getOrDefault(TOPIC, 0L),
+                    "the entry was not acknowledged: the partition is blocked");
+        }
+    }
+
+    /**
+     * @param key  the key of the message
+     * @param body the body of the message
+     * @return a message of the topic of the test
+     */
+    private static MqMessage message(String key, String body) {
+        MqMessage message = new MqMessage();
+        message.setTopic(TOPIC);
+        message.setKey(key);
+        message.setValue(body.getBytes(StandardCharsets.UTF_8));
+        message.setHeaders(Map.of("cdc.db", "demo", "cdc.table", "t_order"));
+        return message;
     }
 
     private static RedisOptions options(Map<String, String> extra) {

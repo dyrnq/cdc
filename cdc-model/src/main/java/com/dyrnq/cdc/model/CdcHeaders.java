@@ -56,5 +56,16 @@ public final class CdcHeaders {
      */
     public static final String SCHEMA = "cdc.schema";
 
+    /**
+     * The content of the message is gone: the entry of the queue was trimmed before it could be
+     * read.
+     *
+     * <p>The Redis Streams are trimmed by the producer, and their trimming does not know the
+     * pending list of the consumer groups: an entry that was delivered but not acknowledged can
+     * be dropped. The consumer then reads an entry whose content is not there any more, and it
+     * says so with this header: the message cannot be landed, and retrying it never succeeds.
+     */
+    public static final String UNREADABLE = "cdc.unreadable";
+
     private CdcHeaders() {}
 }

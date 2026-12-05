@@ -37,6 +37,10 @@ import com.dyrnq.cdc.spi.sink.SinkRecord;
  *
  * <p>An empty message (a Kafka tombstone and the like) has no content to land, so it is skipped
  * as well — it is not retried, so it cannot block the partition either.
+ *
+ * <p>A message whose content is gone (the entry of the queue was trimmed before it could be
+ * read, which only the Redis Streams do) is skipped as well, and it is written to the dead
+ * letter: retrying it can never succeed, so it must not block the partition.
  */
 class MessageDecoder {
 
@@ -92,6 +96,14 @@ class MessageDecoder {
     List<SinkRecord> decode(List<MqMessage> batch) throws IOException {
         List<SinkRecord> records = new ArrayList<>(batch.size());
         for (MqMessage message : batch) {
+            String unreadable = message.header(CdcHeaders.UNREADABLE);
+            if (unreadable != null && !unreadable.isBlank()) {
+                // The content of the message is gone (the entry of the queue was trimmed before
+                // it could be read): the change cannot be landed, and retrying it never
+                // succeeds. It must not block the partition either.
+                poison(message, unreadable, true);
+                continue;
+            }
             byte[] value = message.getValue();
             if (value == null || value.length == 0) {
                 LOG.warning("Skipping empty message: topic=" + message.getTopic() + " key=" + message.getKey());
@@ -178,33 +190,56 @@ class MessageDecoder {
      *         in place
      */
     private void poison(MqMessage message, String reason) throws PoisonMessageException {
+        poison(message, reason, false);
+    }
+
+    /**
+     * Handles a message that cannot be decoded.
+     *
+     * @param message      the message
+     * @param reason       the reason why it cannot be decoded
+     * @param unrecoverable whether the content of the message is gone for good: the message is
+     *                      then skipped whatever the policy is, because retrying it can never
+     *                      succeed and blocking the partition would not bring it back
+     * @throws PoisonMessageException when the policy is {@code block}: the batch is then retried
+     *         in place
+     */
+    private void poison(MqMessage message, String reason, boolean unrecoverable) throws PoisonMessageException {
         String detail = "topic=" + message.getTopic() + " key=" + message.getKey() + ": " + reason;
         boolean first = !detail.equals(lastPoison);
         lastPoison = detail;
-        if ("skip".equals(policy)) {
+        if ("skip".equals(policy) || unrecoverable) {
             try {
                 deadLetter.write(message, reason);
             } catch (DeadLetterWriteException e) {
-                // The dead letter is the last copy of the message: if it cannot be written, the
-                // message must not be skipped either, or it is lost without a trace. The batch
-                // waits instead: the offset is not committed and the partition waits for an
-                // operator (or for the directory to become writable again).
+                if (!unrecoverable) {
+                    // The dead letter is the last copy of the message: if it cannot be written,
+                    // the message must not be skipped either, or it is lost without a trace. The
+                    // batch waits instead: the offset is not committed and the partition waits for
+                    // an operator (or for the directory to become writable again).
+                    LOG.log(
+                            Level.SEVERE,
+                            "The message cannot be decoded and it cannot be written to the dead letter, the batch is"
+                                    + " blocked: " + detail,
+                            e);
+                    throw new PoisonMessageException(
+                            message.getTopic(),
+                            message.getKey(),
+                            reason + " (the dead letter cannot be written: " + e.getMessage() + ")",
+                            true);
+                }
+                // The content of the message is gone for good: the dead letter cannot bring it
+                // back. Blocking the partition would not help, so the message is skipped and
+                // the failure of the dead letter is loud.
                 LOG.log(
                         Level.SEVERE,
-                        "The message cannot be decoded and it cannot be written to the dead letter, the batch is"
-                                + " blocked: " + detail,
+                        "The content of the message is gone and it cannot be written to the dead letter, it is skipped"
+                                + " anyway: " + detail,
                         e);
-                throw new PoisonMessageException(
-                        message.getTopic(),
-                        message.getKey(),
-                        reason + " (the dead letter cannot be written: " + e.getMessage() + ")",
-                        true);
             }
             poisoned.incrementAndGet();
-            LOG.log(
-                    Level.SEVERE,
-                    "The message cannot be decoded, it is skipped: " + detail + " payload="
-                            + preview(message.getValue()));
+            String what = unrecoverable ? "The content of the message is gone" : "The message cannot be decoded";
+            LOG.log(Level.SEVERE, what + ", it is skipped: " + detail + " payload=" + preview(message.getValue()));
             return;
         }
         if (first) {

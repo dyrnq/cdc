@@ -254,11 +254,15 @@ cleaned up (see `registry-ttl-seconds`).
 
 The entries of a stream are **not trimmed by default**: the producer writes them, it never deletes
 them. A deployment that cannot let the streams grow has to set `maxlen` (the length of a stream at
-most) or `maxlen-age-seconds` (how long an entry is kept). The second one is the safer one: it drops
-the entries of a window that is old enough, not the ones of a sink that is catching up. The producer
-reads the length of the streams (`XLEN`) and warns when they come close to `maxlen`, because the
-trimming of Redis also drops the entries that were not consumed yet, without a trace (see
-[the known limitations](#known-limitations)).
+most) or `maxlen-age-seconds` (how long an entry is kept). The trimming of Redis does not know the
+pending list of the consumer groups, so the producer bounds it: **the entries that a group has not
+read yet are never dropped** — neither the ones that were delivered but not acknowledged, nor the
+ones that were never delivered. The bound is the oldest entry that a group has not consumed, and
+it never goes backwards. A sink that is behind therefore holds the stream above its cap: the
+producer warns about it instead of dropping the messages it had not consumed yet (see
+[the known limitations](#known-limitations)). An entry whose content was trimmed before it could be
+read is acknowledged by the consumer and reported as a loss: it goes to the dead letter of the
+sink, and the partition moves on.
 
 ### 5. Switch to Kafka
 
@@ -1586,8 +1590,8 @@ The options of the message queue implementations:
 | `redis`        | `auto-offset-reset`     | `earliest`         | where the consumer group starts (`earliest` / `latest`)                      |
 | `redis`        | `max-poll-records`      | `500`              | the entries of a single read                                                 |
 | `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer |
-| `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XADD ... MAXLEN ~ N`); `0` does not trim the stream at all; the trimming is approximate and may drop the entries that are still pending |
-| `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only them (Redis 6.2 or newer) |
+| `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XTRIM ... MAXLEN`); `0` does not trim the stream at all; the entries that a consumer group has not read yet are kept, so the cap cannot be honored while a sink is behind |
+| `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only the ones that every group has read (Redis 6.2 or newer) |
 | `redis`        | `registry-ttl-seconds`  | `604800`           | how long a topic stays in the registry of the topics after its last message (seven days); 0 keeps it forever |
 | `redis`        | `tls`                   | `false`            | whether the connection to the Redis is encrypted                             |
 | `redis`        | `tls-ca-file`           | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
@@ -2066,12 +2070,19 @@ The `cdc.sink.poison-policy` decides what happens to it:
 The dead letter holds the topic, the key, the headers, the reason and the payload of the message
 (base64 when the payload is not text), so that a message can be looked at and replayed by hand.
 
+A message whose **content is gone** is a poison message of the same kind: the entry of the queue was
+trimmed before it could be read (the trimming of the Redis Streams does not always know what a
+consumer group has read), so there is nothing to land and retrying it can never succeed. It is
+skipped whatever the policy is — the partition must not be stuck for ever on a message that will
+never be readable — and it is written to the dead letter with the reason of the loss.
+
 **When the dead letter cannot be written, nothing is skipped.** The dead letter is the last copy of
 a change that the sink drops: it is the reason why the sink is allowed to drop it. When the write
 fails (the directory is not writable, the disk is full), the change is **not** dropped: the batch
 waits in place, the offset is not committed and the failure is counted
 (`counters.deadLetterFailures` of `/status`). The directory that cannot be written is named in the
-log.
+log. The only exception is a message whose content is gone: it cannot be landed at all, so it is
+skipped and the failure of the dead letter is logged as SEVERE instead of blocking the partition.
 
 **A landing that fails is not a poison message**: it is retried in place, because the failure may
 be transient (the destination is down) and the data must not be lost. A failure that is permanent
@@ -2497,18 +2508,25 @@ log of the `log` landing, which the end-to-end test parses.
    `caching_sha2_password` without TLS, you have to confirm that the RSA public key exchange works.
 5. **The Redis Streams grow until they are trimmed**: the implementation does not delete the
    acknowledged entries, it only writes them (`XADD`). The `maxlen` option caps the length of a
-   stream (`XADD ... MAXLEN ~ N`), and it is **0 by default: the streams are not trimmed at
-   all**. The cap is not a retention: a deployment that needs one has to set `maxlen` to the
-   length it wants to keep. The trimming is **approximate** (Redis trims in whole macro nodes),
-   so it can drop the entries that a consumer has not acknowledged yet — those messages are
-   gone, not replayed. The producer watches the length of the streams (`XLEN`) and warns when
-   they reach 80 % of the cap, and it shouts when they are over it. The **safe** bound is
-   `maxlen-age-seconds` (the retention by age, `XTRIM ... MINID`, Redis 6.2 or newer): it drops
-   the entries of a window that is old enough, not the ones of a sink that is catching up. It is
-   **0 by default too** (the entries are kept for ever), because a stream that grows until Redis
-   runs out of memory fails **loudly** (`XADD` is refused), while a stream that is trimmed too
-   early loses messages **silently**. Set one of the two according to what the deployment can
-   afford.
+   stream, and it is **0 by default: the streams are not trimmed at all**. The cap is not a
+   retention: a deployment that needs one has to set `maxlen` to the length it wants to keep.
+   The trimming is done by the producer, after the write, and it **never drops an entry that a
+   consumer group has not read yet**: neither the ones that were delivered but not acknowledged
+   (the pending list of the group), nor the ones that were never delivered. The bound of the
+   trimming is the oldest entry that a group has not consumed, so a sink that is catching up
+   **holds the stream above its cap** — the producer warns about it (the cap cannot be honored
+   until the sink catches up) instead of dropping the messages it had not consumed yet. The
+   producer watches the length of the streams (`XLEN`) and warns when they reach 80 % of the cap,
+   and it shouts when they are over it. The other bound is `maxlen-age-seconds` (the retention by
+   age, `XTRIM ... MINID`, Redis 6.2 or newer): it drops the entries of a window that is old
+   enough, and only the ones that every group has read. It is **0 by default too** (the entries
+   are kept for ever), because a stream that grows until Redis runs out of memory fails
+   **loudly** (`XADD` is refused), while a stream that is trimmed too early loses messages
+   **silently**. Set one of the two according to what the deployment can afford.
+   An entry whose content was trimmed before it could be read (a stream that was trimmed by
+   something else, or a group that was created after the entry was written) is not lost
+   silently: the consumer acknowledges it, reports it as a loss, and the sink writes it to the
+   dead letter; the partition moves on instead of being stuck for ever.
    The registry of the topics (`cdc:topics`) is a sorted set whose score is the time of the last
    message of the topic; the topics that have not been published for `registry-ttl-seconds`
    (seven days by default) are dropped from it, and a subscription that only followed the pattern

@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
+import com.dyrnq.cdc.model.CdcHeaders;
 import com.dyrnq.cdc.spi.mq.MqConsumer;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import redis.clients.jedis.Jedis;
@@ -43,6 +44,9 @@ import redis.clients.jedis.resps.StreamPendingSummary;
  *         the subscription is refreshed;</li>
  *     <li>the pending entries of the consumer itself are read first, so that the messages that
  *         were not processed keep their place in front of the new ones.</li>
+ *     <li>an entry whose content is gone (it was trimmed in the stream before it could be read)
+ *         is acknowledged and reported as unreadable, so that it does not block the partition for
+ *         ever.</li>
  * </ul>
  *
  * <p>Redis has no server side subscription by a pattern, so the topics of the pattern are
@@ -338,6 +342,14 @@ public class RedisMqConsumer implements MqConsumer {
             String topic = options.topicOf(streamKey);
             for (StreamEntry entry : e.getValue()) {
                 Map<String, String> fields = entry.getFields();
+                if (fields == null || fields.isEmpty()) {
+                    // The content of the entry is gone: it was trimmed in the stream before it
+                    // could be read. The entry is acknowledged (it must not block the partition
+                    // for ever) and the loss is reported to the sink, which writes it to the
+                    // dead letter.
+                    unreadable(out, streamKey, topic, entry);
+                    continue;
+                }
                 MqMessage message = new MqMessage();
                 message.setTopic(topic);
                 String body = fields.get(RedisMqProducer.FIELD_BODY);
@@ -358,6 +370,42 @@ public class RedisMqConsumer implements MqConsumer {
                 }
             }
         }
+    }
+
+    /**
+     * Reports an entry whose content is gone.
+     *
+     * <p>The entry was delivered to the consumer but it is not in the stream any more: it was
+     * trimmed before it could be read (the trimming of the producer does not know the pending
+     * list of the groups, it is bounded by the entries that were not read yet, but a group that
+     * reads late can still be too late). The change cannot be landed, and retrying it never
+     * succeeds: the entry is acknowledged and the loss is reported, so that the partition moves
+     * on and the sink writes the loss to its dead letter.
+     *
+     * @param out       the messages
+     * @param streamKey the stream the entry belongs to
+     * @param topic     the CDC topic of the stream
+     * @param entry     the entry
+     */
+    private void unreadable(List<MqMessage> out, String streamKey, String topic, StreamEntry entry) {
+        MqMessage message = new MqMessage();
+        message.setTopic(topic);
+        message.setValue(new byte[0]);
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put(
+                CdcHeaders.UNREADABLE,
+                "the content of the entry " + entryId(entry.getID()) + " was trimmed in the stream before it could be"
+                        + " read");
+        message.setHeaders(headers);
+        out.add(message);
+
+        synchronized (lock) {
+            toAck.computeIfAbsent(streamKey, k -> new ArrayList<>()).add(entry.getID());
+        }
+        LOG.log(
+                Level.WARNING,
+                "the content of the entry " + entryId(entry.getID()) + " of " + topic
+                        + " is gone: it was trimmed in the stream before it could be read");
     }
 
     /**

@@ -295,6 +295,55 @@ class MessageDecoderTest {
     }
 
     @Test
+    @DisplayName("a message whose content is gone is skipped and counted")
+    void aMessageWhoseContentIsGoneIsSkipped() throws Exception {
+        MessageDecoder decoder = decoder(null);
+
+        List<SinkRecord> records = decoder.decode(List.of(unreadable()));
+
+        assertTrue(records.isEmpty(), "the message that cannot be landed was not skipped: " + records.size());
+        assertEquals(1, decoder.poisoned(), "the loss of the content was not counted");
+    }
+
+    @Test
+    @DisplayName("a message whose content is gone does not block the partition")
+    void aMessageWhoseContentIsGoneDoesNotBlock() throws Exception {
+        // The content of the message is gone for good: retrying it can never succeed, so it
+        // must not block the partition, whatever the policy of the poison messages is.
+        MessageDecoder decoder = decoder("block", null);
+
+        List<SinkRecord> records = decoder.decode(List.of(unreadable()));
+
+        assertTrue(records.isEmpty(), "the message that cannot be landed was not skipped: " + records.size());
+        assertEquals(1, decoder.poisoned(), "the loss of the content was not counted");
+    }
+
+    @Test
+    @DisplayName("a message whose content is gone is written to the dead letter")
+    void aMessageWhoseContentIsGoneIsWrittenToTheDeadLetter(@TempDir Path dir) throws Exception {
+        MessageDecoder decoder = decoder(dir);
+
+        decoder.decode(List.of(unreadable()));
+
+        List<String> files = deadLetters(dir);
+        assertEquals(1, files.size(), "the dead letter holds " + files.size() + " files");
+        String content = Files.readString(dir.resolve(files.get(0)), StandardCharsets.UTF_8);
+        assertTrue(content.contains("flink.demo.t_order"), "the topic is missing: " + content);
+        assertTrue(content.contains("trimmed"), "the reason of the loss is missing: " + content);
+    }
+
+    /**
+     * @return a message whose content was trimmed in the queue before it could be read
+     */
+    private static MqMessage unreadable() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put(CdcHeaders.DB, "demo");
+        headers.put(CdcHeaders.TABLE, "t_order");
+        headers.put(CdcHeaders.UNREADABLE, "the content of the entry 1700000000000-0 was trimmed in the stream");
+        return new MqMessage("flink.demo.t_order", "42", new byte[0], headers);
+    }
+
+    @Test
     @DisplayName("a payload that is not text is written to the dead letter as base64")
     void aBinaryPayloadIsWrittenAsBase64(@TempDir Path dir) throws Exception {
         MessageDecoder decoder = decoder(dir);
