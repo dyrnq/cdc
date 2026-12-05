@@ -182,4 +182,48 @@ class SinkReadinessTest {
             service.stop();
         }
     }
+
+    /**
+     * A message whose body cannot be decoded.
+     *
+     * @return a message that is broken for good
+     */
+    private static MqMessage brokenMessage() {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put(CdcHeaders.DB, "demo");
+        headers.put(CdcHeaders.TABLE, "t_order");
+        headers.put(CdcHeaders.TS, "1700000000000");
+        return new MqMessage("flink.demo.t_order", "1", "{not a change".getBytes(StandardCharsets.UTF_8), headers);
+    }
+
+    @Test
+    @DisplayName("the sink is not ready while a message cannot be decoded")
+    void theSinkIsNotReadyWhileAMessageCannotBeDecoded(@TempDir Path dir) throws Exception {
+        // The message is broken for good and the policy of the poison messages is 'block': the
+        // batch waits for an operator and the sink lands nothing.
+        FakeMqProvider.messages(List.of(brokenMessage()));
+        SinkService service = service(dir);
+        service.config().poisonPolicy = "block";
+        try {
+            service.startConsuming();
+
+            // The wait is on the failure itself and not on the readiness: a sink that is starting
+            // up is not ready either, and its reason is the one of the start.
+            await(() -> String.valueOf(service.status().get("landingError")).contains("cannot be decoded"));
+
+            Map<String, Object> state = service.readiness();
+            assertFalse((Boolean) state.get("ready"), "the sink is ready although it lands nothing");
+            assertTrue(
+                    String.valueOf(state.get("reason")).contains("cannot be decoded"),
+                    "the reason does not say what is wrong: " + state.get("reason"));
+
+            Map<String, Object> status = service.status();
+            assertFalse((Boolean) status.get("landingReady"), "the status says that the landing is up");
+            assertFalse(
+                    String.valueOf(status.get("landingError")).isEmpty(),
+                    "the status does not say what is wrong: " + status.get("landingError"));
+        } finally {
+            service.stop();
+        }
+    }
 }

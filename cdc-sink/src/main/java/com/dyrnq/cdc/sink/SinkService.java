@@ -518,6 +518,10 @@ public class SinkService implements LifecycleBean {
                     : "it waits (poison-policy=block)";
             String message = "The batch cannot be decoded, " + reason + " topic=" + topicOf(batch) + " messages="
                     + batch.size() + ": " + e.getMessage();
+            // The sink lands nothing while it waits, so it is not ready: the readiness says that
+            // the process is alive, not that it does its work.
+            this.landingReady.set(false);
+            this.landingError = "the batch cannot be decoded: " + e.getMessage();
             if (message.equals(lastDecodeError)) {
                 // the same failure again: the stack trace is of no use any more
                 LOG.log(Level.WARNING, message);
@@ -527,6 +531,10 @@ public class SinkService implements LifecycleBean {
             }
             return LandOutcome.RETRY;
         }
+        // The batch is decoded: the sink can land it, so it is ready again (the landing itself
+        // says so when it fails).
+        this.landingReady.set(true);
+        this.landingError = "";
         if (records.isEmpty()) {
             return LandOutcome.LANDED;
         }

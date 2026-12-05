@@ -2398,9 +2398,10 @@ do, and `503` when it cannot. The body says why:
   three takeovers in a row that fail make it not ready, and the reason names the failure. The
   role of the replica is in the answer (`role`: `leader`, `standby` or `standalone`).
 - **sink**: the sink is ready when its destination is reachable and it is not stuck. It is not
-  ready while the destination cannot be reached (the sink waits for it and lands nothing) and
-  while it waits for an operator (a change that cannot be landed and the policy of the landing
-  is `block`).
+  ready while the destination cannot be reached (the sink waits for it and lands nothing), while
+  it waits for an operator (a change that cannot be landed and the policy of the landing
+  is `block`) and while a message cannot be decoded (the policy of the poison messages is
+  `block`): the sink lands nothing then either.
 
 The readiness answers **"can you work now?"** and nothing else: it does not tell how far behind
 the process is.
