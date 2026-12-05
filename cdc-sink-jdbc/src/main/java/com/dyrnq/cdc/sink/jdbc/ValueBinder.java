@@ -56,9 +56,17 @@ public class ValueBinder {
         switch (column.type()) {
             case ColumnSchema.TINYINT:
             case ColumnSchema.SMALLINT:
-            case ColumnSchema.INT:
             case ColumnSchema.YEAR:
                 statement.setObject(index, toLong(value).intValue());
+                break;
+            case ColumnSchema.INT:
+                // An unsigned INT holds 4294967295: the value does not fit into a signed 32
+                // bit integer, and the truncation would write a negative number (or a zero,
+                // when the database clamps the value instead of refusing it). The value is
+                // bound as a long, so that the database writes it (the column of the
+                // destination is unsigned) or refuses it (it is not), instead of the value
+                // being changed on the way.
+                statement.setObject(index, toLong(value).longValue());
                 break;
             case ColumnSchema.BIGINT:
                 statement.setObject(index, toBigInteger(value));

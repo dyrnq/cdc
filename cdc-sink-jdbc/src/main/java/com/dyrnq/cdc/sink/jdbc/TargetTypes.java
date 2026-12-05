@@ -23,7 +23,7 @@ public final class TargetTypes {
      * @return the family, {@link ColumnSchema#UNKNOWN} when it cannot be determined
      */
     public static String family(String typeName, int jdbcType) {
-        String name = typeName == null ? "" : typeName.trim().toLowerCase(Locale.ROOT);
+        String name = normalize(typeName);
         switch (name) {
             case "tinyint":
                 return ColumnSchema.TINYINT;
@@ -87,6 +87,29 @@ public final class TargetTypes {
             default:
                 return familyByJdbcType(jdbcType);
         }
+    }
+
+    /**
+     * Normalizes the name of a type: lower case, without the {@code unsigned} suffix.
+     *
+     * <p>An unsigned column has the family of its signed counterpart (the capture does the same,
+     * see {@code cdc-mysql/.../ColumnTypes.java}): the family says how wide the column is, not
+     * whether it is signed. The sign is carried by the {@code unsigned} flag of the column, and
+     * the value of an unsigned column can be bigger than the biggest signed one.
+     *
+     * @param typeName the name of the type, as the database reports it
+     * @return the normalized name
+     */
+    private static String normalize(String typeName) {
+        if (typeName == null) {
+            return "";
+        }
+        String lower = typeName.trim().toLowerCase(Locale.ROOT);
+        int index = lower.indexOf(" unsigned");
+        if (index > 0) {
+            lower = lower.substring(0, index);
+        }
+        return lower.trim();
     }
 
     /**

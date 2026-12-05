@@ -63,6 +63,15 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id", "name"));
 
+    /**
+     * The schema of a table whose counter is an unsigned INT.
+     */
+    private static final TableSchemaInfo UNSIGNED = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("counter", ColumnSchema.INT, 0, 0, 0, 0, true, false, true)),
+            List.of("id"));
+
     static Stream<TestDatabases.Database> databases() {
         return TestDatabases.all().stream();
     }
@@ -178,6 +187,25 @@ class JdbcSinkLandingTest {
         assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
         assertEquals("first", query(database, "SELECT name FROM " + table(database, "t_order")));
         assertEquals("10.50", String.valueOf(query(database, "SELECT amount FROM " + table(database, "t_order"))));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an unsigned int keeps every digit when it lands")
+    void anUnsignedIntKeepsEveryDigit(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // An unsigned INT holds 4294967295: the value does not fit into a signed 32 bit
+        // integer, and it has to reach the destination as it is.
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1L);
+        row.put("counter", 4294967295L);
+        row.put("f_ts", 1700000000000L);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(OpType.INSERT, "t_unsigned", row, UNSIGNED, "1")));
+        }
+        Object value = query(database, "SELECT counter FROM " + table(database, "t_unsigned"));
+        assertNotNull(value, "the row is not in the destination");
+        assertEquals(4294967295L, ((Number) value).longValue(), "the value of the unsigned int changed on the way");
     }
 
     @ParameterizedTest(name = "{0}")

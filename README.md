@@ -1455,6 +1455,12 @@ is too narrow is **widened** when that can be done without losing anything:
 | a narrower column         | the column is wider         | nothing: the value fits                                                                                        |
 | a column that was dropped | the column is still there   | with `apply-ddl=true` the DDL of the source is executed, otherwise the column is kept and is no longer written |
 
+**An unsigned integer keeps every digit.** The values of the family of the `INT` are bound as 64 bit
+numbers: the biggest unsigned `INT` is 4294967295, it does not fit into a signed 32 bit integer,
+and a value that is truncated on the way becomes a negative number. The database then either writes
+the value (the column of the destination is wide enough) or refuses it (it is not) — the refusal is
+visible, a wrong value is not.
+
 A **primary key that changes** is applied the same way: with `apply-ddl=true` the DDL of the source
 is executed, otherwise the landing rewrites the constraint of the destination (a `DROP` and an
 `ADD`); when the duplicates of the table prevent the new constraint, the batch fails.

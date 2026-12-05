@@ -110,7 +110,16 @@ class ValueBinderTest {
     @DisplayName("a number that is written as text is bound as a number")
     void aNumberThatIsWrittenAsText() throws Exception {
         new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.INT), null, "42");
-        assertEquals(42, recorder.value(1));
+        assertEquals(42L, recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("an unsigned int keeps every digit")
+    void anUnsignedIntKeepsEveryDigit() throws Exception {
+        // An unsigned INT holds 4294967295: the value does not fit into a signed 32 bit
+        // integer, and the truncation would write a negative number.
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.INT), null, 4294967295L);
+        assertEquals(4294967295L, recorder.value(1));
     }
 
     @Test
