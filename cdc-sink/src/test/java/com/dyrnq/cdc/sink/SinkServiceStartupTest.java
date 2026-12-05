@@ -154,6 +154,28 @@ class SinkServiceStartupTest {
     }
 
     @Test
+    @DisplayName("the sink maintains its subscription even when the topics are explicit")
+    void theSinkMaintainsItsSubscription(@TempDir Path dir) throws Exception {
+        // The topics of the service are explicit: the sink has no topic to discover, but the
+        // messages that a consumer that died left behind still have to be handed over to
+        // somebody, whatever the way the topics were subscribed.
+        FakeMqProvider.messages(batch());
+        SinkService service = service(dir);
+        try {
+            service.startConsuming();
+
+            await(() -> FakeMqProvider.consumer() != null
+                    && FakeMqProvider.consumer().maintains() > 0);
+
+            assertTrue(
+                    FakeMqProvider.consumer().maintains() > 0,
+                    "the subscription was not maintained: the messages of a consumer that died would stay pending");
+        } finally {
+            service.stop();
+        }
+    }
+
+    @Test
     @DisplayName("the options of the landing are checked before the sink consumes anything")
     void theOptionsOfTheLandingAreChecked(@TempDir Path dir) {
         // the options of the landing are wrong

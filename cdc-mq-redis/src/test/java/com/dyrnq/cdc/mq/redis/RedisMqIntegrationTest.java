@@ -32,7 +32,10 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
 import redis.clients.jedis.StreamEntryID;
+import redis.clients.jedis.params.XPendingParams;
+import redis.clients.jedis.resps.StreamConsumerInfo;
 import redis.clients.jedis.resps.StreamEntry;
+import redis.clients.jedis.resps.StreamPendingEntry;
 
 /**
  * Tests of the Redis Streams implementation against a real Redis.
@@ -631,6 +634,131 @@ class RedisMqIntegrationTest {
                     0L,
                     consumer.pendingMessages().getOrDefault(TOPIC, 0L),
                     "the entry was not acknowledged: the partition is blocked");
+        }
+    }
+
+    @Test
+    @DisplayName("the messages of a consumer that died are taken over by another one")
+    void theMessagesOfAConsumerThatDiedAreTakenOver() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of("claim-min-idle-ms", "50"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("42", "{\"op\":0,\"order_no\":\"A-1\"}"));
+            producer.flush();
+        }
+
+        String group = "test-group-claim";
+        // the first consumer takes the message and does not acknowledge it: it is the state of a
+        // consumer that died
+        try (RedisMqConsumer first = new RedisMqConsumer(options, group, "consumer-1")) {
+            first.subscribe(List.of(TOPIC));
+            assertEquals(1, first.poll(Duration.ofMillis(2000)).size(), "the message was not delivered");
+        }
+
+        // the entry waits for longer than the idle time of the claim
+        sleep(150L);
+
+        try (RedisMqConsumer second = new RedisMqConsumer(options, group, "consumer-2")) {
+            second.subscribe(List.of(TOPIC));
+            second.maintain();
+
+            List<MqMessage> batch = second.poll(Duration.ofMillis(2000));
+            assertEquals(1, batch.size(), "the message of the consumer that died was not taken over");
+            assertEquals("42", batch.get(0).getKey(), "the message that was taken over is not the right one");
+            second.commit();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            assertEquals(
+                    0L,
+                    jedis.xpending(prefix + TOPIC, group).getTotal(),
+                    "the message that was taken over was not acknowledged");
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer does not take the messages it is processing away")
+    void aConsumerDoesNotTakeItsOwnMessagesAway() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of("claim-min-idle-ms", "50"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("42", "{\"op\":0,\"order_no\":\"A-1\"}"));
+            producer.flush();
+        }
+
+        String group = "test-group-own";
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, group, "consumer-1")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertEquals(1, consumer.poll(Duration.ofMillis(2000)).size(), "the message was not delivered");
+
+            // the message is being processed: it waits for longer than the idle time of the claim
+            sleep(150L);
+            consumer.maintain();
+
+            try (JedisPool pool = pool();
+                    Jedis jedis = pool.getResource()) {
+                List<StreamPendingEntry> pending =
+                        jedis.xpending(prefix + TOPIC, group, XPendingParams.xPendingParams("-", "+", 10));
+                assertEquals(1, pending.size(), "the entry that is being processed is not pending any more");
+                assertEquals(
+                        "consumer-1",
+                        pending.get(0).getConsumerName(),
+                        "the entry that is being processed was taken away");
+                assertTrue(
+                        pending.get(0).getIdleTime() >= 50L,
+                        "the idle time of the entry was reset: the consumer took its own entry away");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer that is gone is dropped from the group")
+    void aConsumerThatIsGoneIsDroppedFromTheGroup() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of("claim-min-idle-ms", "50"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("42", "{\"op\":0,\"order_no\":\"A-1\"}"));
+            producer.flush();
+        }
+
+        String group = "test-group-dead";
+        try (RedisMqConsumer first = new RedisMqConsumer(options, group, "consumer-1")) {
+            first.subscribe(List.of(TOPIC));
+            assertEquals(1, first.poll(Duration.ofMillis(2000)).size(), "the message was not delivered");
+        }
+
+        sleep(150L);
+
+        try (RedisMqConsumer second = new RedisMqConsumer(options, group, "consumer-2")) {
+            second.subscribe(List.of(TOPIC));
+            second.maintain();
+
+            try (JedisPool pool = pool();
+                    Jedis jedis = pool.getResource()) {
+                List<String> names = new ArrayList<>();
+                for (StreamConsumerInfo consumer : jedis.xinfoConsumers(prefix + TOPIC, group)) {
+                    names.add(consumer.getName());
+                }
+                assertFalse(names.contains("consumer-1"), "the consumer that is gone is still in the group: " + names);
+                assertTrue(names.contains("consumer-2"), "the consumer that took over is not in the group: " + names);
+            }
+        }
+    }
+
+    /**
+     * Waits a little.
+     *
+     * @param millis the time to wait (milliseconds)
+     */
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

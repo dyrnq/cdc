@@ -89,6 +89,11 @@ public class FakeMqProvider implements MqProvider {
          */
         private final AtomicInteger commits = new AtomicInteger();
 
+        /**
+         * The number of the maintenances of the subscription.
+         */
+        private final AtomicInteger maintains = new AtomicInteger();
+
         FakeConsumer(List<MqMessage> batch) {
             this.pending = new ArrayList<>(batch);
         }
@@ -105,6 +110,13 @@ public class FakeMqProvider implements MqProvider {
          */
         public int commits() {
             return commits.get();
+        }
+
+        /**
+         * @return the number of the maintenances of the subscription
+         */
+        public int maintains() {
+            return maintains.get();
         }
 
         @Override
@@ -131,6 +143,11 @@ public class FakeMqProvider implements MqProvider {
         @Override
         public void commit() {
             commits.incrementAndGet();
+        }
+
+        @Override
+        public void maintain() {
+            maintains.incrementAndGet();
         }
 
         @Override

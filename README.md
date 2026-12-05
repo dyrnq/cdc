@@ -1589,7 +1589,7 @@ The options of the message queue implementations:
 | `redis`        | `consumer-name`         | `<group>:<host>:<pid>` | the name of the consumer inside the group                                |
 | `redis`        | `auto-offset-reset`     | `earliest`         | where the consumer group starts (`earliest` / `latest`)                      |
 | `redis`        | `max-poll-records`      | `500`              | the entries of a single read                                                 |
-| `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer |
+| `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer; it must be larger than the time the landing of a batch takes, or the same change is landed twice |
 | `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XTRIM ... MAXLEN`); `0` does not trim the stream at all; the entries that a consumer group has not read yet are kept, so the cap cannot be honored while a sink is behind |
 | `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only the ones that every group has read (Redis 6.2 or newer) |
 | `redis`        | `registry-ttl-seconds`  | `604800`           | how long a topic stays in the registry of the topics after its last message (seven days); 0 keeps it forever |
@@ -2040,8 +2040,21 @@ sink (default 8091):
 group**: a read (`XREADGROUP`) delivers the entries and puts them into the pending list of the
 group, an entry is acknowledged (`XACK`) only when the batch has been processed, so a batch that was
 not processed is delivered again after a restart. The entries of a consumer that died belong to it,
-so they are handed over to another consumer by a claim (`XAUTOCLAIM`) once they have been
-unacknowledged for `claim-min-idle-ms` (30s by default). A stream is a single partition, so the
+so they are handed over to another consumer by a claim (`XCLAIM`) once they have been
+unacknowledged for `claim-min-idle-ms` (30s by default). The claim is part of the **maintenance of
+the subscription**, which the sink runs on its own timer: it does not depend on the way the topics
+were subscribed, so a deployment that lists its topics explicitly (`cdc.sink.mq.topics`) hands the
+messages of a consumer that died over as well. The entries that the consumer itself is processing
+are never claimed: they are the ones that are being landed, and taking them would land them twice.
+A consumer that is gone is dropped from the group once it holds nothing any more (the name of a
+consumer holds the pid of the process that created it, so the group would grow with every
+restart).
+
+`claim-min-idle-ms` must be **larger than the time the landing of a batch takes**: when it is
+smaller, the entries of a consumer that is busy are taken over by another one and the same change
+is landed twice. The landing has to be idempotent in any case (the semantics are at-least-once).
+
+A stream is a single partition, so the
 changes of one row keep their order — a stronger guarantee than the per-partition order of Kafka.
 
 **The Redis Streams have no offset**: a stream is a single partition without an offset, its position

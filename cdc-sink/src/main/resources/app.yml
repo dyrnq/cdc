@@ -46,7 +46,9 @@ cdc:
       #           consumer-name      (the name of the consumer inside the group)
       #           auto-offset-reset  (earliest or latest, default earliest)
       #           max-poll-records   (the entries of a single read, default 500)
-      #           claim-min-idle-ms  (how long an unacknowledged entry waits for its claim)
+      #           claim-min-idle-ms  (how long an unacknowledged entry waits for its claim; it
+      #                             must be larger than the time the landing of a batch takes,
+      #                             or the same change is landed twice)
       #           maxlen             (the length of a stream at most, default 0: the stream is
       #                             not trimmed; the entries that a consumer group has not read
       #                             yet are kept, so the cap cannot be honored while a sink is

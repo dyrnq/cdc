@@ -73,6 +73,12 @@ public class SinkService implements LifecycleBean {
     private static final long REFRESH_INTERVAL_MS = 10_000L;
 
     /**
+     * Interval for the maintenance of the subscription: the messages that a consumer that died
+     * left behind are handed over to the other consumers (milliseconds).
+     */
+    private static final long MAINTAIN_INTERVAL_MS = 10_000L;
+
+    /**
      * The namespace of the options of the message queue.
      */
     private static final String MQ_OPTIONS = "cdc.sink.mq.options";
@@ -192,6 +198,11 @@ public class SinkService implements LifecycleBean {
     private volatile String lastTopic = "";
 
     private volatile long lastRescanTs;
+
+    /**
+     * The moment of the last maintenance of the subscription (epoch millis).
+     */
+    private volatile long lastMaintainTs;
 
     /**
      * The moment the last progress line was written (epoch millis).
@@ -424,6 +435,7 @@ public class SinkService implements LifecycleBean {
 
                 if (pending.isEmpty()) {
                     refreshTopics();
+                    maintain();
                     List<MqMessage> batch = consumer.poll(Duration.ofMillis(config.pollTimeoutMs));
                     if (batch == null || batch.isEmpty()) {
                         continue;
@@ -752,6 +764,28 @@ public class SinkService implements LifecycleBean {
             consumer.refresh();
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to refresh the topics: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Maintains the subscription: the messages that a consumer that died left behind are handed
+     * over to the consumers that are alive.
+     *
+     * <p>It is done whatever the way the topics were subscribed: a deployment that lists its
+     * topics explicitly has no topic to discover, but the messages of a consumer that died still
+     * have to be handed over. Otherwise they stay in the pending list of the group for ever, and
+     * nobody ever reads them again.
+     */
+    private void maintain() {
+        long now = System.currentTimeMillis();
+        if (now - lastMaintainTs < MAINTAIN_INTERVAL_MS) {
+            return;
+        }
+        lastMaintainTs = now;
+        try {
+            consumer.maintain();
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to maintain the subscription: " + e.getMessage());
         }
     }
 

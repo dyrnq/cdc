@@ -19,10 +19,13 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.StreamEntryID;
 import redis.clients.jedis.exceptions.JedisDataException;
-import redis.clients.jedis.params.XAutoClaimParams;
+import redis.clients.jedis.params.XClaimParams;
+import redis.clients.jedis.params.XPendingParams;
 import redis.clients.jedis.params.XReadGroupParams;
+import redis.clients.jedis.resps.StreamConsumerInfo;
 import redis.clients.jedis.resps.StreamEntry;
 import redis.clients.jedis.resps.StreamGroupInfo;
+import redis.clients.jedis.resps.StreamPendingEntry;
 import redis.clients.jedis.resps.StreamPendingSummary;
 
 /**
@@ -40,8 +43,8 @@ import redis.clients.jedis.resps.StreamPendingSummary;
  *     <li>the entry is acknowledged ({@code XACK}) when the batch has been processed, so an
  *         entry that is still pending after a crash is delivered again;</li>
  *     <li>the pending entries of a consumer that died belong to it, so they are only delivered
- *         again when another consumer claims them ({@code XAUTOCLAIM}) - the claim happens when
- *         the subscription is refreshed;</li>
+ *         again when another consumer claims them ({@code XCLAIM}) - the claim happens during the
+ *         maintenance of the subscription, whatever the way the topics were subscribed;</li>
  *     <li>the pending entries of the consumer itself are read first, so that the messages that
  *         were not processed keep their place in front of the new ones.</li>
  *     <li>an entry whose content is gone (it was trimmed in the stream before it could be read)
@@ -223,8 +226,26 @@ public class RedisMqConsumer implements MqConsumer {
                 resolve(jedis);
             }
             cleanup(jedis);
-            claim(jedis);
+            maintain(jedis);
         }
+    }
+
+    @Override
+    public void maintain() {
+        try (Jedis jedis = pool.getResource()) {
+            maintain(jedis);
+        }
+    }
+
+    /**
+     * Hand over the messages that a consumer that died left behind and drop the consumers that
+     * are gone.
+     *
+     * @param jedis the connection
+     */
+    private void maintain(Jedis jedis) {
+        claim(jedis);
+        dropDeadConsumers(jedis);
     }
 
     /**
@@ -602,6 +623,10 @@ public class RedisMqConsumer implements MqConsumer {
      * Claim the entries that were delivered to a consumer that died, so that they are delivered
      * again instead of staying in the pending list forever.
      *
+     * <p>The entries of this consumer are never claimed: they are the ones that are being
+     * processed, and taking them would deliver them a second time (the pending entries of a
+     * consumer are read first, so the same change would be landed twice).
+     *
      * @param jedis the connection
      */
     private void claim(Jedis jedis) {
@@ -612,15 +637,92 @@ public class RedisMqConsumer implements MqConsumer {
         for (String topic : subscribedTopics()) {
             String streamKey = options.streamKey(topic);
             try {
-                jedis.xautoclaim(
-                        streamKey,
-                        groupId,
-                        consumerName,
-                        minIdle,
-                        PENDING_ID,
-                        XAutoClaimParams.xAutoClaimParams().count(options.maxPollRecords()));
+                for (StreamConsumerInfo consumer : jedis.xinfoConsumers(streamKey, groupId)) {
+                    if (consumerName.equals(consumer.getName())) {
+                        continue;
+                    }
+                    List<StreamEntryID> ids = idleEntries(jedis, streamKey, consumer.getName(), minIdle);
+                    if (ids.isEmpty()) {
+                        continue;
+                    }
+                    jedis.xclaim(
+                            streamKey,
+                            groupId,
+                            consumerName,
+                            minIdle,
+                            XClaimParams.xClaimParams(),
+                            ids.toArray(new StreamEntryID[0]));
+                    LOG.log(
+                            Level.INFO,
+                            "claimed " + ids.size() + " pending entries of " + topic + " from the consumer "
+                                    + consumer.getName());
+                }
             } catch (Exception e) {
                 LOG.log(Level.WARNING, "failed to claim the pending entries of " + topic + ": " + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * The entries of a consumer that have been waiting for too long.
+     *
+     * @param jedis     the connection
+     * @param streamKey the key of the stream
+     * @param consumer  the name of the consumer
+     * @param minIdle   how long an entry has to be unacknowledged (milliseconds)
+     * @return the ids of the entries
+     */
+    private List<StreamEntryID> idleEntries(Jedis jedis, String streamKey, String consumer, long minIdle) {
+        List<StreamPendingEntry> pending = jedis.xpending(
+                streamKey,
+                groupId,
+                XPendingParams.xPendingParams("-", "+", options.maxPollRecords())
+                        .idle(minIdle)
+                        .consumer(consumer));
+        List<StreamEntryID> ids = new ArrayList<>();
+        for (StreamPendingEntry entry : pending) {
+            ids.add(entry.getID());
+        }
+        return ids;
+    }
+
+    /**
+     * Drop the consumers of the group that are gone.
+     *
+     * <p>A consumer that died stays in the group until it is dropped, and the name of a consumer
+     * holds the pid of the process that created it, so the group grows with every restart of the
+     * sink. A consumer that holds nothing is dropped: {@code XGROUP DELCONSUMER} deletes the
+     * pending entries of the consumer it removes, so a consumer that still holds entries is kept
+     * (its entries are not lost, they are claimed).
+     *
+     * @param jedis the connection
+     */
+    private void dropDeadConsumers(Jedis jedis) {
+        long minIdle = options.claimMinIdleMs();
+        for (String topic : subscribedTopics()) {
+            String streamKey = options.streamKey(topic);
+            try {
+                for (StreamConsumerInfo consumer : jedis.xinfoConsumers(streamKey, groupId)) {
+                    if (consumerName.equals(consumer.getName())) {
+                        continue;
+                    }
+                    if (consumer.getPending() > 0) {
+                        // the entries of the consumer are not lost, but they cannot be dropped
+                        // with it either
+                        continue;
+                    }
+                    if (minIdle > 0 && consumer.getIdle() < minIdle) {
+                        // the consumer is not gone yet, it may only be idle for a moment
+                        continue;
+                    }
+                    jedis.xgroupDelConsumer(streamKey, groupId, consumer.getName());
+                    LOG.log(
+                            Level.INFO,
+                            "the consumer " + consumer.getName() + " of " + topic
+                                    + " is gone, it is dropped from the group");
+                }
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "failed to drop the dead consumers of " + topic + ": " + e.getMessage());
             }
         }
     }

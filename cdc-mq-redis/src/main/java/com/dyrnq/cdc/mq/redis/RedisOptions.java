@@ -176,6 +176,14 @@ public class RedisOptions {
 
     /**
      * @return how long an entry has to be unacknowledged before it is claimed (milliseconds)
+     *
+     *     <p>An entry that is still pending belongs to the consumer that took it. When it has
+     *     been waiting for longer than this time, another consumer claims it, so that the
+     *     messages of a consumer that died are not stuck in the pending list for ever. The time
+     *     has to be larger than the time the landing of a batch takes: a consumer that is busy
+     *     landing its batch holds entries that are waiting, and they are taken over when the
+     *     threshold is too small (the same change is then landed twice, the semantics are
+     *     at-least-once).
      */
     public long claimMinIdleMs() {
         return options.getLong("claim-min-idle-ms", 30_000L);

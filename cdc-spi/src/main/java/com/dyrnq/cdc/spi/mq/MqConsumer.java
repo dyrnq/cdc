@@ -71,6 +71,23 @@ public interface MqConsumer extends AutoCloseable {
     }
 
     /**
+     * Maintain the subscription: hand over the messages that a consumer that died left behind.
+     *
+     * <p>The sink calls it periodically, whatever the way the topics were subscribed: a deployment
+     * that subscribes to its topics one by one has no topic to discover, but the messages that a
+     * consumer that died left behind still have to be handed over to somebody. An implementation
+     * that hands them over when the subscription is refreshed ({@link #refresh()}) must do it
+     * here too, or the messages of a dead consumer stay in the pending list for ever.
+     *
+     * <p>An implementation that has nothing to maintain does nothing.
+     *
+     * @throws Exception if the maintenance fails
+     */
+    default void maintain() throws Exception {
+        // An implementation that has nothing to maintain does nothing
+    }
+
+    /**
      * The offsets already committed by this consumer group.
      *
      * <p>Used for operational display; an implementation that does not expose them returns an
