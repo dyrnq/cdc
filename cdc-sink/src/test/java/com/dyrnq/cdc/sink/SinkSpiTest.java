@@ -115,6 +115,17 @@ class SinkSpiTest {
     }
 
     @Test
+    @DisplayName("the options of the landing are checked before the writer is created")
+    void theOptionsAreChecked() {
+        // the log landing has no option that can be wrong
+        SinkFactory.validate("log", context(Map.of()));
+        // an unknown landing is refused, with the list of the known ones
+        IllegalArgumentException e =
+                assertThrows(IllegalArgumentException.class, () -> SinkFactory.validate("nope", context(Map.of())));
+        assertTrue(e.getMessage().contains("nope"), e.getMessage());
+    }
+
+    @Test
     @DisplayName("the change is written in the expected format")
     void theChangeIsWrittenInTheExpectedFormat() throws Exception {
         SinkWriter writer = SinkFactory.createWriter("log", context(Map.of()));

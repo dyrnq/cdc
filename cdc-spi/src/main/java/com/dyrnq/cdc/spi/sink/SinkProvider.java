@@ -39,4 +39,25 @@ public interface SinkProvider {
      *         destination is not reachable)
      */
     SinkWriter createWriter(SinkContext context) throws Exception;
+
+    /**
+     * Checks the options of the landing, without creating the writer.
+     *
+     * <p>The check is made on the thread that starts the sink: a wrong configuration (a required
+     * option that is missing, a value that is not a number) is not a transient failure, and the
+     * process has to stop and say what is wrong. A sink whose landing cannot be created because
+     * of a wrong option would otherwise stay up and consume nothing.
+     *
+     * <p>The check must not touch the destination: the destination can be down when the sink
+     * starts, and that is a transient failure that the sink waits for.
+     *
+     * <p>The default implementation checks nothing: an implementation whose options can be wrong
+     * implements it.
+     *
+     * @param context the context (the consumer group, the subscribed topics, the options)
+     * @throws IllegalArgumentException when an option is missing or wrong
+     */
+    default void validate(SinkContext context) throws IllegalArgumentException {
+        // nothing to check by default
+    }
 }

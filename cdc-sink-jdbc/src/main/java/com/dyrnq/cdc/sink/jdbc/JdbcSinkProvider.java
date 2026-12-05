@@ -40,4 +40,12 @@ public class JdbcSinkProvider implements SinkProvider {
     public SinkWriter createWriter(SinkContext context) throws Exception {
         return new JdbcSinkWriter(context);
     }
+
+    @Override
+    public void validate(SinkContext context) {
+        // The options are read without touching the destination: a missing option (the url) or a
+        // wrong one is a wrong configuration, and the sink has to stop and say what is wrong
+        // instead of waiting for a destination that will never come.
+        JdbcSinkOptions.from(context.options());
+    }
 }

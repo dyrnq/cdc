@@ -35,12 +35,42 @@ public class FakeSinkProvider implements SinkProvider {
     private static volatile int failingCreations;
 
     /**
+     * The message of the wrong configuration of the landing, {@code null} when the configuration
+     * is right.
+     */
+    private static volatile String wrongConfiguration;
+
+    /**
+     * The message of the wrong configuration that is only found when the landing is created,
+     * {@code null} when there is none.
+     */
+    private static volatile String wrongConfigurationAtCreation;
+
+    /**
      * Makes the landing fail to come up the first times.
      *
      * @param count the number of the creations that fail
      */
     public static void failsFirstCreations(int count) {
         failingCreations = count;
+    }
+
+    /**
+     * Makes the options of the landing wrong: the check of the options refuses them.
+     *
+     * @param message the message of the error, {@code null} when the options are right
+     */
+    public static void wrongConfiguration(String message) {
+        wrongConfiguration = message;
+    }
+
+    /**
+     * Makes the creation of the landing fail because its configuration is wrong.
+     *
+     * @param message the message of the error, {@code null} when the configuration is right
+     */
+    public static void wrongConfigurationAtCreation(String message) {
+        wrongConfigurationAtCreation = message;
     }
 
     /**
@@ -71,6 +101,10 @@ public class FakeSinkProvider implements SinkProvider {
 
     @Override
     public SinkWriter createWriter(SinkContext context) {
+        if (wrongConfigurationAtCreation != null) {
+            // the configuration of the landing is wrong: it will never come up
+            throw new IllegalArgumentException(wrongConfigurationAtCreation);
+        }
         if (failingCreations > 0) {
             // the destination cannot be reached: the landing does not come up
             failingCreations--;
@@ -79,6 +113,13 @@ public class FakeSinkProvider implements SinkProvider {
         FakeWriter writer = new FakeWriter(context, brokenKey);
         last = writer;
         return writer;
+    }
+
+    @Override
+    public void validate(SinkContext context) {
+        if (wrongConfiguration != null) {
+            throw new IllegalArgumentException(wrongConfiguration);
+        }
     }
 
     /**

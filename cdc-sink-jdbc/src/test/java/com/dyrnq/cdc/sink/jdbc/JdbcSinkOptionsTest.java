@@ -34,6 +34,15 @@ class JdbcSinkOptionsTest {
     }
 
     @Test
+    @DisplayName("a url that is not a JDBC url is refused")
+    void aUrlThatIsNotAJdbcUrl() {
+        IllegalArgumentException e = assertThrows(
+                IllegalArgumentException.class,
+                () -> JdbcSinkOptions.from(options("url", "mysql://127.0.0.1:3306/demo")));
+        assertTrue(e.getMessage().contains("JDBC URL"), e.getMessage());
+    }
+
+    @Test
     @DisplayName("the defaults are the ones of the documentation")
     void theDefaults() {
         JdbcSinkOptions o = JdbcSinkOptions.from(options("url", "jdbc:mysql://127.0.0.1:3306/demo"));

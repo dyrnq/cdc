@@ -1852,6 +1852,13 @@ public class IcebergSinkProvider implements SinkProvider {
         // context.options()    -> the options of cdc.sink.sink.options.*
         return new IcebergSinkWriter(context);
     }
+
+    @Override
+    public void validate(SinkContext context) {
+        // the options are checked before the consumption starts, without touching the
+        // destination: a missing option is a wrong configuration, not a transient failure
+        IcebergSinkOptions.from(context.options());
+    }
 }
 ```
 
@@ -2071,8 +2078,11 @@ the database is restarting, the network is not ready yet, the connection times o
 be reached: the offset is committed only after a successful landing, so nothing is lost and
 nothing is taken from the queue that cannot be landed. The state is visible: `/status` answers
 `landingReady: false` and the reason in `landingError`, and the progress line repeats it. A
-**wrong configuration** (an unknown type of landing) is not a transient failure: the process stops
-and says what is wrong.
+**wrong configuration** is not a transient failure: an unknown type of landing, a missing option
+(the `url` of the JDBC landing, the `hosts` of the Elasticsearch one) or an option that cannot be
+right (a `url` that is not a JDBC URL) is refused **before the consumption starts**, and the
+process stops and says what is wrong. The sink never stays up and consumes nothing: that would be
+a process that looks healthy and does nothing.
 
 ### Backpressure
 
@@ -2571,6 +2581,12 @@ log of the `log` landing, which the end-to-end test parses.
     Chinese labels therefore publishes the labels mangled, even though the **values** of that
     column are decoded with the charset of the column. The value itself (the index of the ENUM)
     is fine: only the labels are affected.
+23. **The check of the options of a landing is optional**: `SinkProvider.validate` is a default
+    method that checks nothing, so a landing of a third-party jar that does not implement it is
+    only refused when it is created — the sink stops then, with the reason in `landingError`,
+    instead of before the consumption starts. The sink never stays up and consumes nothing in
+    that case either. The built-in landings (the log, the JDBC, the PostgreSQL and the
+    Elasticsearch one) implement it.
 
 ---
 

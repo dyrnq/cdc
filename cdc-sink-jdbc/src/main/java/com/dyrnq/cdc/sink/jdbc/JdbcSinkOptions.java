@@ -128,6 +128,12 @@ public final class JdbcSinkOptions {
             throw new IllegalArgumentException(
                     "The option 'url' of the JDBC landing is required (the JDBC URL of the destination)");
         }
+        if (!url.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:")) {
+            // A URL that is not a JDBC URL is a wrong configuration: the driver would never find
+            // it, and the landing would wait for a destination that will never come.
+            throw new IllegalArgumentException("The option 'url' of the JDBC landing is not a JDBC URL: " + url
+                    + " (a JDBC URL starts with 'jdbc:', e.g. jdbc:mysql://127.0.0.1:3306/cdc)");
+        }
         String schema = options.get("schema", "");
         return new JdbcSinkOptions(
                 url.trim(),

@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -41,6 +42,8 @@ class SinkServiceStartupTest {
     void resetTheFakes() {
         FakeSinkProvider.failsOn(null);
         FakeSinkProvider.failsFirstCreations(0);
+        FakeSinkProvider.wrongConfiguration(null);
+        FakeSinkProvider.wrongConfigurationAtCreation(null);
         FakeMqProvider.messages(List.of());
     }
 
@@ -145,6 +148,48 @@ class SinkServiceStartupTest {
             assertEquals(
                     0, FakeMqProvider.consumer().commits(), "the offset was committed although nothing was landed");
             assertEquals(0, FakeMqProvider.consumer().polls(), "the queue was polled although nothing can be landed");
+        } finally {
+            service.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("the options of the landing are checked before the sink consumes anything")
+    void theOptionsOfTheLandingAreChecked(@TempDir Path dir) {
+        // the options of the landing are wrong
+        FakeSinkProvider.wrongConfiguration("the option 'url' of the landing is required");
+        SinkService service = service(dir);
+        try {
+            // the sink does not start: the wrong configuration is refused on the thread that
+            // starts the sink, not by a worker that dies without a trace
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, service::startConsuming);
+            assertTrue(e.getMessage().contains("url"), e.getMessage());
+            assertFalse((Boolean) service.status().get("running"), "the sink is running");
+        } finally {
+            service.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("a landing whose configuration is wrong stops the sink instead of leaving a zombie")
+    void aWrongConfigurationStopsTheSink(@TempDir Path dir) throws Exception {
+        FakeMqProvider.messages(batch());
+        // the configuration of the landing is only found when the landing is created
+        FakeSinkProvider.wrongConfigurationAtCreation("the option 'url' of the landing is required");
+        SinkService service = service(dir);
+        try {
+            service.startConsuming();
+
+            // the sink does not stay up and do nothing: it stops and says what is wrong
+            await(() -> !Boolean.TRUE.equals(service.status().get("running")));
+
+            assertFalse((Boolean) service.status().get("running"), "the sink is still running");
+            assertTrue(
+                    String.valueOf(service.status().get("landingError")).contains("url"),
+                    "the error of the configuration is not reported: "
+                            + service.status().get("landingError"));
+            assertEquals(
+                    0, FakeMqProvider.consumer().polls(), "the queue was polled although the landing cannot come up");
         } finally {
             service.stop();
         }

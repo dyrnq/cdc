@@ -56,6 +56,21 @@ public final class SinkFactory {
     }
 
     /**
+     * Checks the options of a type of landing, without creating the writer.
+     *
+     * <p>The check is made before the consumption starts, on the thread that starts it: a wrong
+     * configuration has to stop the process, not to leave a sink that consumes nothing behind.
+     *
+     * @param type    the type of the landing, e.g. {@code log}
+     * @param context the context of the landing
+     * @throws IllegalArgumentException when no implementation is registered for the type, or when
+     *         an option of the landing is missing or wrong
+     */
+    public static void validate(String type, SinkContext context) {
+        provider(type).validate(context);
+    }
+
+    /**
      * Creates the writer of a type.
      *
      * @param type    the type of the landing, e.g. {@code log}

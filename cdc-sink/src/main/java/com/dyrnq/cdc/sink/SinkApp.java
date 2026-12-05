@@ -1,6 +1,8 @@
 package com.dyrnq.cdc.sink;
 
 import java.nio.file.Paths;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import org.noear.solon.Solon;
 import org.noear.solon.SolonApp;
 import com.dyrnq.cdc.spi.log.CdcLog;
@@ -20,6 +22,8 @@ import com.dyrnq.cdc.spi.log.CdcLog;
  */
 public class SinkApp {
 
+    private static final Logger LOG = Logger.getLogger(SinkApp.class.getName());
+
     /**
      * Starts the sink.
      *
@@ -38,7 +42,17 @@ public class SinkApp {
             CdcLog.ensureUtf8();
             SinkService sink = app.context().getBean(SinkService.class);
             if (sink != null) {
-                sink.startConsuming();
+                try {
+                    sink.startConsuming();
+                } catch (RuntimeException e) {
+                    // The sink does not start (the configuration of the landing is wrong): the
+                    // process goes away instead of staying up with its port bound and nothing
+                    // consumed. An orchestrator that sees a healthy process would not know that
+                    // the sink is dead.
+                    LOG.log(Level.SEVERE, "The sink does not start: " + e.getMessage(), e);
+                    Solon.stop(1);
+                    return;
+                }
             }
         }
         // Block until the process receives a stop signal (Solon registers a JVM shutdown hook, so it shuts down

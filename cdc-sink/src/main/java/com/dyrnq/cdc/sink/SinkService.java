@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.noear.solon.Solon;
 import org.noear.solon.annotation.Component;
 import org.noear.solon.annotation.Inject;
 import org.noear.solon.core.AppContext;
@@ -230,21 +231,25 @@ public class SinkService implements LifecycleBean {
      * the sink starts (the database is restarting, the network is not ready yet), and the worker
      * waits for it instead of the process dying (see {@link #createLanding()}).
      *
+     * <p>The options of the landing are checked here, on the thread that starts the sink: an
+     * option that is missing or wrong is a wrong configuration, not a transient failure, and the
+     * process has to stop and say what is wrong.
+     *
      * <p>The method is called once, when the application is up. Calling it again does nothing.
      */
     public synchronized void startConsuming() {
         if (this.consumer != null) {
             return;
         }
+        // The type of the landing and its options are checked here, and not in the worker that
+        // creates it: a wrong configuration is a wrong configuration, not a transient failure,
+        // and the process has to stop and say what is wrong (a worker that dies would leave a
+        // sink that consumes nothing behind).
+        SinkFactory.validate(config.sink.type, config.toSinkContext(sinkOptions(), this::reportSkipped));
         this.consumer = MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()));
         this.deadLetter = new DeadLetter(config.deadLetterDir);
         this.decoder = new MessageDecoder(config, deadLetter);
         this.landingPolicy = normalizeLandingPolicy(config.landingPolicy);
-        // The type of the landing is checked here, and not in the worker that creates it: a
-        // wrong type is a wrong configuration, not a transient failure, and the process has to
-        // stop and say what is wrong (a worker that dies would leave a sink that consumes
-        // nothing behind).
-        SinkFactory.provider(config.sink.type);
 
         List<String> topics = config.mq.topics;
         try {
@@ -346,8 +351,8 @@ public class SinkService implements LifecycleBean {
      * reached (the offset is committed only after a successful landing, so nothing is lost and
      * nothing is taken from the queue that cannot be landed).
      *
-     * <p>A <b>wrong configuration</b> is not a transient failure: an unknown type of landing is
-     * not retried, the process stops and says what is wrong.
+     * <p>A <b>wrong configuration</b> is not a transient failure: an unknown type of landing or a
+     * wrong option is not retried, the sink stops and says what is wrong.
      *
      * @return whether the landing came up; {@code false} when the sink is stopping
      */
@@ -364,9 +369,19 @@ public class SinkService implements LifecycleBean {
                 LOG.info("the landing '" + config.sink.type + "' is up");
                 return true;
             } catch (IllegalArgumentException e) {
-                // the type of the landing is unknown: the configuration is wrong, retrying would
-                // only repeat the same failure
-                throw e;
+                // The configuration of the landing is wrong: it is not a transient failure and
+                // retrying would only repeat the same failure. The sink stops and says what is
+                // wrong, instead of the worker dying silently and leaving a sink that consumes
+                // nothing behind (a process that looks healthy but does nothing).
+                this.landingError = String.valueOf(e.getMessage());
+                LOG.log(
+                        Level.SEVERE,
+                        "The configuration of the landing '" + config.sink.type + "' is wrong, the sink stops: "
+                                + e.getMessage(),
+                        e);
+                this.running.set(false);
+                Solon.stop(1);
+                return false;
             } catch (RuntimeException e) {
                 this.landingError = String.valueOf(e.getMessage());
                 long wait = backoffMs(attempt);

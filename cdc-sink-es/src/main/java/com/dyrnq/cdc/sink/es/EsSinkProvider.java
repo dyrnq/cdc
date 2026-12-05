@@ -22,4 +22,12 @@ public class EsSinkProvider implements SinkProvider {
     public SinkWriter createWriter(SinkContext context) throws Exception {
         return new EsSinkWriter(context);
     }
+
+    @Override
+    public void validate(SinkContext context) {
+        // The options are read without touching the cluster: a missing option (the hosts) or a
+        // wrong one is a wrong configuration, and the sink has to stop and say what is wrong
+        // instead of waiting for a cluster that will never come.
+        EsSinkOptions.from(context.options());
+    }
 }
