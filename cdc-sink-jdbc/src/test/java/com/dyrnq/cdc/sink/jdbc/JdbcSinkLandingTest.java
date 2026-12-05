@@ -877,4 +877,83 @@ class JdbcSinkLandingTest {
             return rs.getString("TYPE_NAME").toLowerCase(Locale.ROOT);
         }
     }
+
+    /**
+     * Creates the schema (or the database) of the tests.
+     *
+     * <p>The DDL of the source is applied to the schema of the destination, and the schema does
+     * not exist when the DDL is the first thing that is written.
+     *
+     * @param database the database
+     * @throws SQLException when the schema cannot be created
+     */
+    private static void createSchema(TestDatabases.Database database) throws SQLException {
+        String sql = "mysql".equals(database.name())
+                ? "CREATE DATABASE IF NOT EXISTS `" + SCHEMA + "`"
+                : "CREATE SCHEMA IF NOT EXISTS \"" + SCHEMA + "\"";
+        try (Connection c = TestDatabases.connect(database);
+                Statement statement = c.createStatement()) {
+            statement.execute(sql);
+        }
+    }
+
+    /**
+     * A DDL of the source.
+     *
+     * @param statement the statement
+     * @param table     the table it names
+     * @return the change
+     */
+    private static SinkRecord ddl(String statement, String table) {
+        return new SinkRecord(
+                "flink.demo." + table, null, OpType.DDL, "demo", table, statement, 1700000000000L, Map.of());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a DDL that is applied again is not a failure")
+    void aDdlThatIsAppliedAgain(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        createSchema(database);
+        SinkRecord ddl = ddl("CREATE TABLE t_ddl (id bigint NOT NULL, PRIMARY KEY (id))", "t_ddl");
+        try (JdbcSinkWriter writer = writer(database, "apply-ddl", "true")) {
+            writer.write(List.of(ddl));
+            // The batch is written again (the destination was down, for instance). A statement
+            // that creates something cannot be applied twice, and that is not a failure: the
+            // DDL was applied by the first attempt.
+            writer.write(List.of(ddl));
+        }
+        assertEquals(0, TestDatabases.count(database, SCHEMA, "t_ddl"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a DDL that is broken for good is not written again and again")
+    void aDdlThatIsBrokenForGood(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        createSchema(database);
+        SinkRecord ddl = ddl("ALTER TABLE t_missing ADD COLUMN name varchar(64)", "t_missing");
+        try (JdbcSinkWriter writer = writer(database, "apply-ddl", "true")) {
+            // The table of the destination does not exist: the DDL will never be applied, so
+            // the policy of the landing decides what happens to it.
+            NonRetryableException failure = assertThrows(NonRetryableException.class, () -> writer.write(List.of(ddl)));
+            assertTrue(failure.getMessage().contains("the DDL cannot be applied"), failure.getMessage());
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a DDL that is skipped is written to the dead letter")
+    void aSkippedDdlIsWrittenToTheDeadLetter(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        createSchema(database);
+        List<SinkRecord> reported = new ArrayList<>();
+        SinkRecord ddl = ddl("ALTER TABLE t_missing ADD COLUMN name varchar(64)", "t_missing");
+        try (JdbcSinkWriter writer =
+                writer(database, (record, reason) -> reported.add(record), "apply-ddl", "true", "ddl-policy", "skip")) {
+            writer.write(List.of(ddl));
+        }
+        assertEquals(1, reported.size(), "the skipped DDL was not reported: " + reported.size());
+        assertEquals(ddl, reported.get(0), "the wrong change was reported");
+    }
 }

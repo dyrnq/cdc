@@ -118,6 +118,33 @@ public final class SqlErrors {
             // the network write failed
             1159);
 
+    /**
+     * The codes of MySQL that mean that the object of the statement is already there.
+     *
+     * <p>They are the failures of a statement that cannot be applied twice: a table that is
+     * created, a column that is added, an index that is created.
+     */
+    private static final Set<Integer> ALREADY_APPLIED_MYSQL = Set.of(
+            // a table that exists
+            1050,
+            // a column that exists
+            1060,
+            // an index that exists
+            1061,
+            // a foreign key that exists
+            1826);
+
+    /**
+     * The SQLStates of PostgreSQL that mean that the object of the statement is already there.
+     */
+    private static final Set<String> ALREADY_APPLIED_STATES = Set.of(
+            // a table that exists
+            "42P07",
+            // a column that exists
+            "42701",
+            // an object that exists (an index, a constraint)
+            "42710");
+
     private SqlErrors() {
         // the class is a helper, it is not instantiated
     }
@@ -196,5 +223,27 @@ public final class SqlErrors {
         // an error that is not known is a transient one: the sink waits for the destination
         // instead of losing a change
         return false;
+    }
+
+    /**
+     * Tells whether the failure means that the statement was applied already.
+     *
+     * <p>A DDL is applied again when the batch it belongs to is written again (the destination
+     * was down, for instance). A statement that creates something cannot be applied twice, so
+     * the failure of the second attempt does not mean that the DDL was not applied: it means
+     * that it was.
+     *
+     * @param failure the failure of the destination
+     * @return whether the statement was applied already
+     */
+    public static boolean isAlreadyApplied(SQLException failure) {
+        if (failure == null) {
+            return false;
+        }
+        String state = failure.getSQLState();
+        if (state != null && ALREADY_APPLIED_STATES.contains(state)) {
+            return true;
+        }
+        return ALREADY_APPLIED_MYSQL.contains(failure.getErrorCode());
     }
 }

@@ -78,4 +78,26 @@ class SqlErrorsTest {
         assertFalse(SqlErrors.isPermanent(new SQLException("something else", null, 0)));
         assertFalse(SqlErrors.isPermanent(null));
     }
+
+    @Test
+    @DisplayName("an object that is already there is not a failure")
+    void anObjectThatIsAlreadyThere() {
+        // MySQL: a table that exists, a column that exists, an index that exists
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("Table 't_order' already exists", "42S01", 1050)));
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("Duplicate column name 'name'", "S1000", 1060)));
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("Duplicate key name 'idx_name'", "S1000", 1061)));
+        // PostgreSQL: the state tells it
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("relation already exists", "42P07", 0)));
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("column already exists", "42701", 0)));
+        assertTrue(SqlErrors.isAlreadyApplied(new SQLException("object already exists", "42710", 0)));
+    }
+
+    @Test
+    @DisplayName("a failure that is not about an object that is already there is not one")
+    void aFailureThatIsNotAboutAnObjectThatIsAlreadyThere() {
+        assertFalse(SqlErrors.isAlreadyApplied(new SQLException("Data too long for column 'name'", "S1000", 1406)));
+        assertFalse(SqlErrors.isAlreadyApplied(new SQLException("Table 'demo.t' doesn't exist", "S1000", 1146)));
+        assertFalse(SqlErrors.isAlreadyApplied(new SQLException("syntax error", "42601", 0)));
+        assertFalse(SqlErrors.isAlreadyApplied(null));
+    }
 }

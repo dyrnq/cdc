@@ -988,6 +988,14 @@ public class JdbcSinkWriter implements SinkWriter {
      * ({@code ddl-policy=skip}) skips it as well, and the DDL is then written to the dead letter,
      * so that it is not lost.
      *
+     * <p>A DDL that <b>fails for good</b> (the statement is wrong, the destination refuses it) is
+     * broken for good too: it is not written again and again, the policy of the landing of the
+     * sink decides what happens to it.
+     *
+     * <p>A DDL that <b>was applied already</b> is not a failure: the batch it belongs to is
+     * written again when the destination was down, and a statement that creates something cannot
+     * be applied twice. The intent of the DDL is fulfilled, so the sink goes on.
+     *
      * @param conn   the connection to the destination
      * @param record the DDL
      * @param group  the group of the DDL
@@ -1018,10 +1026,24 @@ public class JdbcSinkWriter implements SinkWriter {
                 LOG.info("The DDL is applied: " + sql);
                 execute(conn, sql);
             } catch (SQLException e) {
+                if (SqlErrors.isAlreadyApplied(e)) {
+                    // The DDL was applied by an earlier attempt of the same batch: a statement
+                    // that creates something cannot be applied twice, so the failure of the
+                    // second attempt means that the DDL was applied, not that it was not.
+                    LOG.info("The DDL is applied already: " + sql);
+                    continue;
+                }
                 if (!options.ddlSkip()) {
+                    if (SqlErrors.isPermanent(e)) {
+                        // The DDL is broken for good: writing it again would fail again, so
+                        // the policy of the landing decides what happens to it.
+                        throw new NonRetryableException(record, "the DDL cannot be applied: " + e.getMessage(), e);
+                    }
                     throw e;
                 }
                 LOG.log(Level.SEVERE, "The DDL is skipped: " + sql, e);
+                // the DDL is dropped: it is written to the dead letter, so that it is not lost
+                skipped.onSkipped(record, e.getMessage());
             }
         }
     }
