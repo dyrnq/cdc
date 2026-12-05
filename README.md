@@ -3025,12 +3025,13 @@ log of the `log` landing, which the end-to-end test parses.
     landing, the content of the row in the Elasticsearch landing).
 17. **The translation of the DDL of MySQL into PostgreSQL has edges**: the foreign keys are dropped
     (the table they point at may not exist yet), the `ON UPDATE CURRENT_TIMESTAMP` is dropped (it
-    would need a trigger), the table options (`ENGINE=`, `CHARSET=`, `COLLATE=`, `ROW_FORMAT=`)
-    are dropped, and the `FULLTEXT` and `SPATIAL` keys are dropped. A statement that cannot be
-    translated is **refused** (it is not applied as it is, because the syntax of MySQL is not the
-    syntax of PostgreSQL) and it is handled by the `ddl-policy` (`fail` by default): a failure
-    that is permanent, so the policy of the landing decides what happens to it (it waits for an
-    operator, or it goes to the dead letter).
+    would need a trigger) but the default it implies (`CURRENT_TIMESTAMP`) is kept, so that the
+    rows of the two databases are the same, the table options (`ENGINE=`, `CHARSET=`, `COLLATE=`,
+    `ROW_FORMAT=`) are dropped, and the `FULLTEXT` and `SPATIAL` keys are dropped. A statement
+    that cannot be translated is **refused** (it is not applied as it is, because the syntax of
+    MySQL is not the syntax of PostgreSQL) and it is handled by the `ddl-policy` (`fail` by
+    default): a failure that is permanent, so the policy of the landing decides what happens to it
+    (it waits for an operator, or it goes to the dead letter).
 18. **A message without the `cdc.schema` header falls back to the inference**: the landing of such
     a message has no schema, so it cannot build the table of the destination out of it — the table
     has to exist already, and the types of the columns are the ones of the destination. The header

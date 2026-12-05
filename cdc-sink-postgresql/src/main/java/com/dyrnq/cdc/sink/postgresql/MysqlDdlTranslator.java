@@ -19,7 +19,9 @@ import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
  *     <li>the names are quoted with double quotes;</li>
  *     <li>the types are the types of PostgreSQL (see {@link PostgresTypes});</li>
  *     <li>the options of MySQL ({@code ENGINE}, {@code CHARSET}, {@code COLLATE},
- *         {@code ROW_FORMAT}, {@code COMMENT}, {@code ON UPDATE CURRENT_TIMESTAMP}) are dropped;</li>
+ *         {@code ROW_FORMAT}, {@code COMMENT}, {@code ON UPDATE CURRENT_TIMESTAMP}) are dropped;
+ *         the default of a column that has an {@code ON UPDATE CURRENT_TIMESTAMP} and no default
+ *         of its own is kept, because that is what MySQL does;</li>
  *     <li>the indexes of the table ({@code KEY}, {@code UNIQUE KEY}) become indexes of their
  *         own;</li>
  *     <li>the foreign keys are dropped: the table they point at may not exist yet.</li>
@@ -281,7 +283,17 @@ public final class MysqlDdlTranslator {
      * @return whether the column has a default
      */
     private static boolean hasDefault(Column column) {
-        for (String attribute : column.attributes) {
+        return hasDefault(column.attributes);
+    }
+
+    /**
+     * Whether a column has a default value.
+     *
+     * @param attributes the attributes of the column
+     * @return whether the column has a default
+     */
+    private static boolean hasDefault(List<String> attributes) {
+        for (String attribute : attributes) {
             if (attribute.startsWith("DEFAULT")) {
                 return true;
             }
@@ -635,6 +647,7 @@ public final class MysqlDdlTranslator {
         }
         List<String> attributes = new ArrayList<>();
         boolean notNull = false;
+        boolean autoUpdated = false;
         while (index < tokens.size()) {
             String token = tokens.get(index);
             String upper = token.toUpperCase(Locale.ROOT);
@@ -696,8 +709,11 @@ public final class MysqlDdlTranslator {
                     index += 3;
                     break;
                 case "ON":
-                    // ON UPDATE CURRENT_TIMESTAMP
-                    index += 2;
+                    // ON UPDATE CURRENT_TIMESTAMP: PostgreSQL has no such clause, it is
+                    // dropped. The expression of the clause is the default of the column when
+                    // it has none, that is what MySQL does.
+                    index = endOfAutoUpdate(tokens, index);
+                    autoUpdated = true;
                     break;
                 case "GENERATED":
                     // GENERATED ALWAYS AS (expr) STORED
@@ -727,7 +743,42 @@ public final class MysqlDdlTranslator {
                     break;
             }
         }
+        if (autoUpdated && !hasDefault(attributes)) {
+            // MySQL gives the column the current timestamp as its default when it has an
+            // "ON UPDATE CURRENT_TIMESTAMP" and no default of its own. The default is kept,
+            // so that the rows of the two databases are the same.
+            attributes.add("DEFAULT");
+            attributes.add("CURRENT_TIMESTAMP");
+        }
         return new Column(name, PostgresTypes.of(type.toString()), notNull, attributes);
+    }
+
+    /**
+     * The index after the clause {@code ON UPDATE CURRENT_TIMESTAMP}.
+     *
+     * <p>The clause is made of three tokens ({@code ON}, {@code UPDATE} and the expression), plus
+     * the precision of the expression when it has one ({@code CURRENT_TIMESTAMP(3)}).
+     *
+     * @param tokens the tokens of the definition of the column
+     * @param index  the index of the token {@code ON}
+     * @return the index after the clause
+     */
+    private static int endOfAutoUpdate(List<String> tokens, int index) {
+        // ON
+        index++;
+        if (index < tokens.size() && "UPDATE".equalsIgnoreCase(tokens.get(index))) {
+            // UPDATE
+            index++;
+        }
+        if (index < tokens.size()) {
+            // the expression
+            index++;
+        }
+        if (index < tokens.size() && tokens.get(index).startsWith("(")) {
+            // the precision of the expression
+            index++;
+        }
+        return index;
     }
 
     /**
