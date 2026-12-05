@@ -136,6 +136,29 @@ cdc:
     # for jdbc, cdc-ha-zookeeper for zookeeper, cdc-ha-redis for redis). Any other implementation
     # of the Java SPI works as well (etcd, ...).
     offset-store: file
+    # The identity of the stream: the name under which the offset of this capture is stored and
+    # the lock of the election is taken. Empty -> "<host>:<port>" of the source.
+    #
+    # The address of the source is a bad identity: it changes when the source moves (another host,
+    # another port, another name for the same database), and the capture would then look for the
+    # offset of another stream - it would not find it, and it would start at the current position
+    # of the source. It is also the same for two tasks of one source: the second one would
+    # continue where the first one stopped, and its own window would be skipped.
+    #
+    # The identity is a name for humans and a contract: changing it means another stream (another
+    # offset, another lock). When the source of a stream moves, the name stays the same and the
+    # offset follows it.
+    stream-id: ""
+    # What the capture does when the offset storage holds NO offset for this stream. An empty
+    # storage is the first start of a capture, but it is also what a storage that was emptied
+    # looks like, and what the storage of another stream looks like: the capture cannot tell the
+    # two apart, so the operator says it.
+    #   fail      the capture refuses to start and says that the offset of the stream is missing:
+    #             the stream is a known one, and its offset has to be restored (or the stream has
+    #             to be renamed)
+    #   latest    (the default) the capture starts at the current position of the source, the
+    #             increments of the window are lost - which is what a first start wants
+    offset-missing-policy: latest
     # The options of the offset storage; the keys depend on the implementation. They are not set
     # here on purpose: every implementation has its own defaults, and an option that an
     # implementation does not know is ignored.
@@ -146,11 +169,14 @@ cdc:
     #            driver      (the JDBC driver to load, e.g. org.postgresql.Driver)
     #            schema      (the schema of the offset table, default cdc)
     #            table       (the name of the offset table, default cdc_offset)
+    #            source-id   (the identity of the stream, the key of the row of the offset,
+    #                         default the identity of the capture; two tasks of the same source
+    #                         have two rows, and each of them has its own offset)
     #            term-table  (the name of the table of the terms, default <table>_term; the
     #                         fencing token lives there, so that the restore of the offset does
     #                         not move it)
     #            auto-create (whether the table is created when it does not exist, default true)
-    # zookeeper: path        (the path of the znode, default /cdc/<host>:<port>/offset)
+    # zookeeper: path        (the path of the znode, default /cdc/<stream-id>/offset)
     #            connect     (the connection string of the ensemble, default 127.0.0.1:2181)
     #            username    (the user of the digest authentication, default empty)
     #            auth        (the password of the user, default empty)
@@ -158,8 +184,8 @@ cdc:
     #                         credential; without a credential the nodes are open to everyone)
     #            tls         (whether the connection is encrypted, default false)
     #            tls-ca-file, tls-cert-file, tls-key-file, tls-verify-hostname
-    # redis:     key         (the key of the hash, default cdc:offset:<host>:<port>)
-    #            term-key    (the key of the fencing token, default cdc:term:<host>:<port>; the
+    # redis:     key         (the key of the hash, default cdc:offset:<stream-id>)
+    #            term-key    (the key of the fencing token, default cdc:term:<stream-id>; the
     #                         token lives in a key of its own, so that the restore of the offset
     #                         does not move it)
     #            host, port, auth, username, database, timeout-ms, key-prefix
@@ -221,7 +247,7 @@ cdc:
       # zookeeper, cdc-ha-redis for redis).
       # Empty -> the HA mode is off
       # elector: jdbc
-      # Empty -> "cdc-capture:<host>:<port>" of the source MySQL
+      # Empty -> "cdc-capture:<stream-id>"
       lock-name: ""
       # The options of the leader election; the keys depend on the implementation.
       # options:

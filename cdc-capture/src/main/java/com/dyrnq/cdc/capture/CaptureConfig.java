@@ -290,6 +290,44 @@ public class CaptureConfig {
     public boolean offsetPersist = true;
 
     /**
+     * The identity of the stream: the name under which the offset of this capture is stored and
+     * the lock of the election is taken.
+     *
+     * <p>Empty means {@code <host>:<port>} of the source.
+     *
+     * <p><b>The address of the source is not a good identity</b>. The source moves (another host,
+     * another port, another name for the same database), and the capture would then look for the
+     * offset of another stream: it would not find it, and it would start at the current position
+     * of the source - the increments of the window would be lost without a trace. Two tasks of the
+     * same source would share one offset as well: the second one would continue where the first
+     * one stopped, and its own window would be skipped.
+     *
+     * <p>It is a name for humans, and it is a contract: changing it means <b>another stream</b>
+     * (another offset, another lock). When the source of a stream moves, the name stays the same
+     * and the offset follows it.
+     */
+    public String streamId = "";
+
+    /**
+     * What the capture does when the offset storage holds <b>no</b> offset for this stream:
+     * {@code latest} (the default) or {@code fail}.
+     *
+     * <p>An empty storage is the first start of a capture, but it is also what a storage that was
+     * emptied looks like, and what the storage of another stream looks like. The capture cannot
+     * tell the two apart, so the operator says it: the policy is the declaration that the offset
+     * of this stream has to be there.
+     *
+     * <ul>
+     *     <li>{@code latest}: the capture starts at the current position of the source, the
+     *     increments of the window are <b>lost</b> - which is what a first start wants;</li>
+     *     <li>{@code fail}: the capture refuses to start and says that the offset of the stream is
+     *     missing: the stream is a known one, and its offset has to be restored (or the stream has
+     *     to be renamed).</li>
+     * </ul>
+     */
+    public String offsetMissingPolicy = "latest";
+
+    /**
      * How often the progress of the capture is written to the log (milliseconds), {@code 0}
      * switches the progress log off.
      *
@@ -394,6 +432,49 @@ public class CaptureConfig {
      */
     public OffsetCorruptPolicy effectiveOffsetCorruptPolicy() {
         return OffsetCorruptPolicy.parse(offsetCorruptPolicy);
+    }
+
+    /**
+     * The policy of an offset storage that holds no offset for the stream.
+     */
+    public enum OffsetMissingPolicy {
+
+        /**
+         * The capture starts at the current position of the source.
+         */
+        LATEST,
+
+        /**
+         * The capture refuses to start.
+         */
+        FAIL;
+
+        /**
+         * Parses the configured value.
+         *
+         * @param value the configured value; empty means {@link #LATEST}
+         * @return the policy, {@link #LATEST} when the value is not known (the first start of a
+         *         capture is the common case, and it must not be broken by a typo)
+         */
+        public static OffsetMissingPolicy parse(String value) {
+            if (value == null || value.isBlank()) {
+                return LATEST;
+            }
+            try {
+                return valueOf(value.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return LATEST;
+            }
+        }
+    }
+
+    /**
+     * The policy of an offset storage that holds no offset for the stream.
+     *
+     * @return the policy that is applied when the offset storage holds no offset
+     */
+    public OffsetMissingPolicy effectiveOffsetMissingPolicy() {
+        return OffsetMissingPolicy.parse(offsetMissingPolicy);
     }
 
     /**

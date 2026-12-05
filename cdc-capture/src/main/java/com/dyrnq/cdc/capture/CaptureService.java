@@ -206,7 +206,7 @@ public class CaptureService implements LifecycleBean {
         }
         MySqlSourceConfig sourceConfig = config.toSourceConfig();
         this.env = Env.parse(config.mq.env);
-        this.sourceId = sourceConfig.getHost() + ":" + sourceConfig.getPort();
+        this.sourceId = resolveStreamId(sourceConfig, config.streamId);
         this.lockName = resolveLockName();
         // The source has to send the whole row: the capture does not start otherwise
         checkRowImage(sourceConfig);
@@ -284,7 +284,7 @@ public class CaptureService implements LifecycleBean {
         t.setDaemon(true);
         this.haThread = t;
         t.start();
-        LOG.info("capture started in HA mode: lock=" + lockName + " source=" + sourceId + " offsetStore="
+        LOG.info("capture started in HA mode: lock=" + lockName + " stream=" + sourceId + " offsetStore="
                 + this.offsetStore.type() + " elector=" + config.ha.effectiveElector());
     }
 
@@ -487,6 +487,7 @@ public class CaptureService implements LifecycleBean {
             throw e;
         }
         LOG.info("capture started: " + sourceConfig.getHost() + ":" + sourceConfig.getPort()
+                + " stream=" + sourceId
                 + " serverId=" + sourceConfig.getServerId()
                 + " mq=" + config.mq.type + " env=" + env
                 + " offsetStore=" + (offsetStore == null ? "none" : offsetStore.type())
@@ -698,13 +699,27 @@ public class CaptureService implements LifecycleBean {
      * @return the storage
      */
     private OffsetStore newOffsetStore(MySqlSourceConfig sourceConfig) {
-        OffsetStoreContext context = new OffsetStoreContext(
-                sourceId,
-                sourceConfig.jdbcUrl(),
-                sourceConfig.getUsername(),
-                sourceConfig.getPassword(),
-                SpiOptions.namespace(props, OFFSET_OPTIONS));
+        OffsetStoreContext context =
+                newOffsetStoreContext(sourceId, sourceConfig, SpiOptions.namespace(props, OFFSET_OPTIONS));
         return OffsetStoreFactory.create(config.offsetStore, context);
+    }
+
+    /**
+     * The context of the offset storage.
+     *
+     * <p>The identity of the stream is the key of the offset: the storage is asked under the name
+     * of the stream, and not under the address of the source. The address of the source changes
+     * when the source moves, and the offset of the stream has to be found anyway.
+     *
+     * @param streamId     the identity of the stream
+     * @param sourceConfig the source configuration
+     * @param options      the options of the implementation
+     * @return the context
+     */
+    static OffsetStoreContext newOffsetStoreContext(
+            String streamId, MySqlSourceConfig sourceConfig, SpiOptions options) {
+        return new OffsetStoreContext(
+                streamId, sourceConfig.jdbcUrl(), sourceConfig.getUsername(), sourceConfig.getPassword(), options);
     }
 
     /**
@@ -724,10 +739,47 @@ public class CaptureService implements LifecycleBean {
      * @return the name of the lock
      */
     private String resolveLockName() {
-        if (config.ha.lockName != null && !config.ha.lockName.isBlank()) {
-            return config.ha.lockName.trim();
+        return resolveLockName(config.ha.lockName, sourceId);
+    }
+
+    /**
+     * The name of the lock of the election.
+     *
+     * <p>The lock belongs to the stream, and not to the address of the source: a source that moves
+     * keeps its lock (the standby of the new address takes over the lock of the old one), and two
+     * tasks of the same source do not share it (they would elect one leader for two different
+     * offsets).
+     *
+     * @param configured the configured name of the lock ({@code null} or empty means "the name of
+     *                   the stream")
+     * @param streamId   the identity of the stream
+     * @return the name of the lock
+     */
+    static String resolveLockName(String configured, String streamId) {
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
         }
-        return "cdc-capture:" + config.mysql.host + ":" + config.mysql.port;
+        return "cdc-capture:" + streamId;
+    }
+
+    /**
+     * The identity of the stream: the configured one, or the address of the source.
+     *
+     * <p>The address of the source is only a fallback: it changes when the source moves, and the
+     * offset of the stream would then be looked for under another name. The identity is a name
+     * for humans, and it is a contract: changing it means another stream.
+     *
+     * @param sourceConfig the source configuration
+     * @param configured   the configured identity of the stream ({@code null} or empty means "the
+     *                     address of the source")
+     * @return the identity of the stream
+     */
+    static String resolveStreamId(MySqlSourceConfig sourceConfig, String configured) {
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        String host = sourceConfig.getHost();
+        return (host == null ? "" : host) + ":" + sourceConfig.getPort();
     }
 
     /**
@@ -811,8 +863,20 @@ public class CaptureService implements LifecycleBean {
         }
         String description = resolveStartPosition(sourceConfig, decision.saved());
         if (description == null) {
-            // nothing is configured and nothing is stored: the capture starts at the current
-            // position of the source, which is on the source by definition
+            // Nothing is configured and nothing is stored: the capture starts at the current
+            // position of the source, which is on the source by definition.
+            //
+            // The storage of a stream that is known holds its offset: when it does not, the offset
+            // was lost (or the identity of the stream was changed), and the capture would skip
+            // every increment that was written in the meantime. The policy of a missing offset
+            // decides what happens then.
+            checkTheOffsetIsThere(store, effectiveOffsetMissingPolicy(), sourceId);
+            if (store != null) {
+                LOG.info("The offset storage (" + store.type() + ") holds no offset for the stream " + sourceId
+                        + ": the capture starts at the current position of the source, the increments that were"
+                        + " written in the meantime are not captured. Set cdc.capture.offset-missing-policy=fail"
+                        + " when the offset of this stream has to be there.");
+            }
             BinlogOffset now = currentServerOffset(sourceConfig);
             if (now != null) {
                 sourceConfig.setBinlogFilename(now.getFile());
@@ -823,7 +887,42 @@ public class CaptureService implements LifecycleBean {
             }
             return;
         }
+        if (decision.saved() != null) {
+            LOG.info("The offset of the stream " + sourceId + " was found in the storage: "
+                    + decision.saved().getFile() + ":" + decision.saved().getPosition());
+        }
         this.startOffsetDesc = validateStartPosition(sourceConfig, description);
+    }
+
+    /**
+     * Checks that the offset storage holds the offset of the stream, when the operator says that
+     * it has to.
+     *
+     * <p>A storage that holds <b>no</b> offset is the first start of a capture, and it is also
+     * what a storage that was emptied looks like, and what the storage of another stream looks
+     * like. The capture cannot tell the two apart: the policy of a missing offset
+     * ({@code cdc.capture.offset-missing-policy}) is the declaration of the operator.
+     *
+     * <p>With the policy {@code fail} the capture does not start: the increments that were written
+     * between the last offset and now would be lost, and a capture that loses them silently is
+     * worse than a capture that does not start.
+     *
+     * @param store    the storage ({@code null} when the capture has none: there is no offset that
+     *                 could be missing)
+     * @param policy   the policy of a missing offset
+     * @param sourceId the identity of the stream
+     * @throws IllegalStateException when the offset is missing and the policy says that the
+     *         capture does not start
+     */
+    static void checkTheOffsetIsThere(OffsetStore store, CaptureConfig.OffsetMissingPolicy policy, String sourceId) {
+        if (store == null || policy != CaptureConfig.OffsetMissingPolicy.FAIL) {
+            return;
+        }
+        throw new IllegalStateException("The offset storage (" + store.type() + ") holds no offset for the stream "
+                + sourceId + ": the capture does not start, the increments that were written in the meantime would"
+                + " be lost otherwise. Restore the offset of the stream, or declare that the stream is new"
+                + " (cdc.capture.offset-missing-policy=latest), or give the capture another stream"
+                + " (cdc.capture.stream-id).");
     }
 
     /**
@@ -1272,6 +1371,24 @@ public class CaptureService implements LifecycleBean {
                 && !configured.isBlank()
                 && CaptureConfig.OffsetCorruptPolicy.parse(configured) != policy) {
             LOG.warning("The offset-corrupt-policy is unknown (" + configured + "): the policy '"
+                    + policy.name().toLowerCase(Locale.ROOT) + "' is applied");
+        }
+        return policy;
+    }
+
+    /**
+     * The policy of an offset that is missing, with a warning when the configuration does not know
+     * it.
+     *
+     * @return the policy
+     */
+    private CaptureConfig.OffsetMissingPolicy effectiveOffsetMissingPolicy() {
+        String configured = config.offsetMissingPolicy;
+        CaptureConfig.OffsetMissingPolicy policy = config.effectiveOffsetMissingPolicy();
+        if (configured != null
+                && !configured.isBlank()
+                && CaptureConfig.OffsetMissingPolicy.parse(configured) != policy) {
+            LOG.warning("The offset-missing-policy is unknown (" + configured + "): the policy '"
                     + policy.name().toLowerCase(Locale.ROOT) + "' is applied");
         }
         return policy;
@@ -1811,7 +1928,7 @@ public class CaptureService implements LifecycleBean {
         ha.put("enabled", enabled);
         // without the election there is no role: the process is the only one that captures
         ha.put("role", !enabled ? "standalone" : (this.leader ? "leader" : "standby"));
-        ha.put("sourceId", sourceId);
+        ha.put("streamId", sourceId);
         ha.put("lockName", this.lockName);
         ha.put("elector", enabled ? config.ha.effectiveElector() : "none");
         // true when the mode was derived from the configured election instead of being forced

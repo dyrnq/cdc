@@ -72,8 +72,12 @@ CDC_PASSWORD=${CDC_PASSWORD:-cdc123}
 
 PORT_A=${PORT_A:-8090}
 PORT_B=${PORT_B:-8091}
+PORT_C=${PORT_C:-8092}
+PORT_D=${PORT_D:-8093}
 SERVER_ID_A=${SERVER_ID_A:-10001}
 SERVER_ID_B=${SERVER_ID_B:-10002}
+SERVER_ID_C=${SERVER_ID_C:-10003}
+SERVER_ID_D=${SERVER_ID_D:-10004}
 
 # the implementations of the SPI that are used
 OFFSET_STORE=${OFFSET_STORE:-jdbc}
@@ -270,6 +274,16 @@ zk_delete() {
       | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" >/dev/null 2>&1 || true
   else
     "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" deleteall "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+# whether a node of ZooKeeper exists
+zk_exists() {
+  if [ -n "$ZK_USERNAME" ]; then
+    printf 'addauth digest %s:%s\nstat %s\n' "$ZK_USERNAME" "$ZK_AUTH" "$1" \
+      | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" 2>/dev/null | grep -q "numChildren"
+  else
+    "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" stat "$1" 2>/dev/null | grep -q "numChildren"
   fi
 }
 
@@ -488,6 +502,77 @@ start_capture() {
       ;;
   esac
   CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${args[@]}" > "$log" 2>&1 &
+  PIDS+=($!)
+}
+
+# Builds the arguments of a capture that is alone (no election): it captures the stream right
+# away. The identity of the stream is the name under which its offset is stored, and the policy
+# of a missing offset says what an empty storage means.
+standalone_args() {
+  local port="$1" server_id="$2" host="$3" stream_id="$4" policy="$5"
+  local args=(
+    --server.port="$port"
+    --cdc.capture.mysql.host="$host"
+    --cdc.capture.mysql.port="$MYSQL_PORT"
+    --cdc.capture.mysql.username="$CDC_USER"
+    --cdc.capture.mysql.password="$CDC_PASSWORD"
+    --cdc.capture.mysql.server-id="$server_id"
+    --cdc.capture.mysql.include-databases=demo
+    --cdc.capture.mq.type=redis
+    --cdc.capture.mq.options.host="$REDIS_HOST"
+    --cdc.capture.mq.options.port="$REDIS_PORT"
+    --cdc.capture.mq.options.key-prefix="$REDIS_PREFIX"
+    --cdc.capture.offset-store="$OFFSET_STORE"
+    # the identity of the stream, and the policy of a missing offset
+    --cdc.capture.stream-id="$stream_id"
+    --cdc.capture.offset-missing-policy="$policy"
+  )
+  # The options of the offset storage. The path of the znode and the key of the hash are not
+  # pinned: they are derived from the identity of the stream, which is the point of the phase.
+  case "$OFFSET_STORE" in
+    jdbc)
+      args+=(
+        --cdc.capture.offset-options.schema="$OFFSET_SCHEMA"
+        --cdc.capture.offset-options.table="$OFFSET_TABLE"
+        --cdc.capture.offset-options.auto-create=false
+      )
+      if [ -n "$JDBC_URL" ]; then
+        args+=(
+          --cdc.capture.offset-options.url="$JDBC_URL"
+          --cdc.capture.offset-options.username="$JDBC_USER"
+          --cdc.capture.offset-options.password="$JDBC_PASSWORD"
+        )
+      fi
+      ;;
+    zookeeper)
+      args+=(--cdc.capture.offset-options.connect="$ZK_CONNECT")
+      if [ -n "$ZK_USERNAME" ]; then
+        args+=(
+          --cdc.capture.offset-options.username="$ZK_USERNAME"
+          --cdc.capture.offset-options.auth="$ZK_AUTH"
+        )
+      fi
+      ;;
+    redis)
+      args+=(
+        --cdc.capture.offset-options.host="$REDIS_HOST"
+        --cdc.capture.offset-options.port="$REDIS_PORT"
+        --cdc.capture.offset-options.key-prefix="$REDIS_PREFIX"
+      )
+      ;;
+    *)
+      echo "unknown offset store: $OFFSET_STORE" >&2
+      exit 1
+      ;;
+  esac
+  ARGS=("${args[@]}")
+}
+
+# Starts a capture that is alone, in the background.
+start_standalone() {
+  local port="$1" server_id="$2" log="$3" host="$4" stream_id="$5" policy="$6"
+  standalone_args "$port" "$server_id" "$host" "$stream_id" "$policy"
+  CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${ARGS[@]}" > "$log" 2>&1 &
   PIDS+=($!)
 }
 
@@ -796,6 +881,162 @@ if [ -n "$TOOK" ]; then
   pass "the other replica took over after ${TOOK}s"
 else
   fail "the other replica did not take over"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. the identity of the stream
+# ---------------------------------------------------------------------------
+# The offset of a stream is stored under its identity, and not under the address of the source:
+# a source that moves keeps its offset, and another identity does not find it.
+log "the identity of the stream"
+
+# The replicas of the HA mode are stopped: the capture of this phase has to be the only one that
+# reads the stream of the source.
+for pid in "${PIDS[@]:-}"; do
+  kill -9 "$pid" 2>/dev/null || true
+done
+sleep 2
+
+STREAM_ID="ha-e2e-stream-$$"
+OTHER_STREAM_ID="ha-e2e-other-stream-$$"
+
+# The default path of the offset of ZooKeeper is derived from the identity of the stream: it is
+# under the root "/cdc". The phase removes what it creates, and the root as well when it is the
+# one that created it (a node keeps the ACL it was created with).
+ZK_CDC_ROOT_EXISTED=yes
+if [ "$OFFSET_STORE" = "zookeeper" ]; then
+  zk_exists /cdc && ZK_CDC_ROOT_EXISTED=yes || ZK_CDC_ROOT_EXISTED=no
+fi
+
+log "starting a capture of a new stream ($STREAM_ID)"
+IDX=${#PIDS[@]}
+start_standalone "$PORT_C" "$SERVER_ID_C" "$WORK/c1.log" "$MYSQL_HOST" "$STREAM_ID" latest
+PID_C=${PIDS[$IDX]}
+if wait_for_role "$PORT_C" standalone 30; then
+  pass "the capture of the new stream is up"
+else
+  fail "the capture of the new stream did not come up"
+  exit 1
+fi
+# The storage holds no offset for this stream: it is the first start of this stream, and the
+# capture says it (it would have skipped the window otherwise).
+if grep -q "holds no offset for the stream $STREAM_ID" "$WORK/c1.log"; then
+  pass "the capture says that the storage holds no offset for the new stream"
+else
+  fail "the capture did not say that the offset of the new stream is missing"
+fi
+
+log "inserting the rows of the third phase"
+mysql_root demo -e "INSERT INTO t_order(order_no,amount) VALUES('HA-C1',30.0000);"
+if wait_for_rows 6 30; then
+  pass "the capture of the new stream delivered the row"
+else
+  fail "the capture of the new stream did not deliver the row"
+fi
+
+# The capture is stopped: its offset stays in the storage, under the identity of the stream.
+kill -TERM "$PID_C" 2>/dev/null || true
+wait "$PID_C" 2>/dev/null || true
+
+# The source moves: the capture comes back under another address of the source, with the same
+# identity of the stream. The offset has to be found.
+ALT_HOST=localhost
+if ! python3 -c "import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 3).close()" \
+  "$ALT_HOST" "$MYSQL_PORT" 2>/dev/null; then
+  log "the source is not reachable under $ALT_HOST: the move of the source is not verified"
+else
+  log "restarting the capture with another address of the source ($ALT_HOST, the identity does not change)"
+  IDX=${#PIDS[@]}
+  start_standalone "$PORT_C" "$SERVER_ID_C" "$WORK/c2.log" "$ALT_HOST" "$STREAM_ID" latest
+  PID_C=${PIDS[$IDX]}
+  if wait_for_role "$PORT_C" standalone 30; then
+    pass "the capture is up again"
+  else
+    fail "the capture did not come up again"
+  fi
+  START_OFFSET=$(curl -s "localhost:$PORT_C/status" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["startOffset"])' 2>/dev/null || echo "")
+  echo "    the capture resumes from: $START_OFFSET"
+  # "(current offset)" would mean that the capture did not find the offset of the stream and
+  # started from the current position of the source (the increment in between would be skipped)
+  case "$START_OFFSET" in
+    *"(resume)"*) pass "the capture found the offset of the stream after the source moved" ;;
+    *) fail "the capture did not find the offset of the stream after the source moved ($START_OFFSET)" ;;
+  esac
+
+  log "inserting the rows of the fourth phase"
+  mysql_root demo -e "INSERT INTO t_order(order_no,amount) VALUES('HA-C2',40.0000);"
+  if wait_for_rows 7 30; then
+    pass "the capture delivered the row after the source moved"
+  else
+    fail "the capture did not deliver the row after the source moved"
+  fi
+  # The row of the third phase must not be delivered again: the capture resumed at the offset of
+  # the stream, it did not replay it.
+  ACTUAL=$(delivered_order_nos | tr '\n' ' ' | sed 's/ $//')
+  echo "    delivered: $ACTUAL"
+  case "$ACTUAL" in
+    *"HA-C1 HA-C2"*) pass "the capture resumed at the offset of the stream" ;;
+    *) fail "the capture did not resume at the offset of the stream ($ACTUAL)" ;;
+  esac
+
+  kill -TERM "$PID_C" 2>/dev/null || true
+  wait "$PID_C" 2>/dev/null || true
+fi
+
+# Another identity does not find the offset of the stream: with the policy "fail" the capture
+# does not start at all, instead of starting at the current position of the source.
+log "starting a capture of another stream with the policy 'fail' (the offset has to be there)"
+standalone_args "$PORT_D" "$SERVER_ID_D" "$MYSQL_HOST" "$OTHER_STREAM_ID" fail
+EXIT_CODE=0
+CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${ARGS[@]}" > "$WORK/d.log" 2>&1 || EXIT_CODE=$?
+if [ "$EXIT_CODE" != "0" ]; then
+  pass "the capture of another stream did not start (the exit code is $EXIT_CODE)"
+else
+  fail "the capture of another stream started although the offset of the stream is missing"
+fi
+if grep -q "holds no offset for the stream $OTHER_STREAM_ID" "$WORK/d.log"; then
+  pass "the capture says that the offset of the stream is missing"
+else
+  fail "the capture did not say that the offset of the stream is missing"
+fi
+
+# With the default policy the capture goes on: it starts at the current position of the source,
+# and it says that the offset of the stream is missing.
+log "starting a capture of another stream with the default policy"
+IDX=${#PIDS[@]}
+start_standalone "$PORT_D" "$SERVER_ID_D" "$WORK/d2.log" "$MYSQL_HOST" "$OTHER_STREAM_ID" latest
+PID_D=${PIDS[$IDX]}
+if wait_for_role "$PORT_D" standalone 30; then
+  pass "the capture of another stream is up"
+else
+  fail "the capture of another stream did not come up"
+fi
+if grep -q "holds no offset for the stream $OTHER_STREAM_ID" "$WORK/d2.log"; then
+  pass "the capture of another stream did not find the offset of the first one"
+else
+  fail "the capture of another stream found the offset of the first one"
+fi
+kill -TERM "$PID_D" 2>/dev/null || true
+wait "$PID_D" 2>/dev/null || true
+
+# The phase leaves nothing behind: the rows of the offset table and the nodes of ZooKeeper are
+# removed. The keys of Redis carry the prefix of the run, they are gone with it.
+if [ "$OFFSET_STORE" = "jdbc" ]; then
+  case "$JDBC_KIND" in
+    mysql)
+      mysql_root -e "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id IN ('$STREAM_ID','$OTHER_STREAM_ID');
+                     DELETE FROM $OFFSET_SCHEMA.$OFFSET_TERM_TABLE WHERE source_id IN ('$STREAM_ID','$OTHER_STREAM_ID');"
+      ;;
+    postgres)
+      psql_cmd "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id IN ('$STREAM_ID','$OTHER_STREAM_ID');"
+      psql_cmd "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TERM_TABLE WHERE source_id IN ('$STREAM_ID','$OTHER_STREAM_ID');"
+      ;;
+  esac
+elif [ "$OFFSET_STORE" = "zookeeper" ]; then
+  zk_delete "/cdc/$STREAM_ID"
+  zk_delete "/cdc/$OTHER_STREAM_ID"
+  [ "$ZK_CDC_ROOT_EXISTED" = "no" ] && zk_delete "/cdc"
 fi
 
 # ---------------------------------------------------------------------------

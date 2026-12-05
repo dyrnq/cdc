@@ -17,6 +17,9 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreProvider;
  *         {@code org.postgresql.Driver})</li>
  *     <li>{@code schema} — the schema of the offset table (default {@code cdc})</li>
  *     <li>{@code table} — the name of the offset table (default {@code cdc_offset})</li>
+ *     <li>{@code source-id} — the identity of the stream, the key of the row of the offset (default:
+ *     the identity of the capture, {@code cdc.capture.stream-id}). It tells the tasks of the same
+ *     source apart: two tasks of one source have two rows, and each of them has its own offset</li>
  *     <li>{@code term-table} — the name of the table that holds the token of the leadership (default
  *         the name of the offset table with {@code _term} appended, e.g. {@code cdc_offset_term}): the
  *         token lives in a table of its own, so that it does not travel with the backup of the
@@ -59,10 +62,14 @@ public class JdbcOffsetStoreProvider implements OffsetStoreProvider {
         JdbcDrivers.load(options.get("driver"));
         String schema = options.getAny(DEFAULT_SCHEMA, "schema");
         String table = options.getAny(DEFAULT_TABLE, "table");
+        // The identity of the stream: the row of the offset is keyed by it. It can be set here, so
+        // that two tasks of the same source have two rows (the Zookeeper and the Redis backend
+        // have the same freedom with their path and their key).
+        String sourceId = options.getAny(context.sourceId(), "source-id");
         // The token of the leadership lives in a table of its own, so that it does not travel
         // with the backup of the offset.
         String termTable = options.getAny(JdbcOffsetStore.defaultTermTable(table), "term-table");
         boolean autoCreate = options.getBoolean("auto-create", options.getBoolean("autoCreate", true));
-        return new JdbcOffsetStore(url, username, password, schema, table, termTable, context.sourceId(), autoCreate);
+        return new JdbcOffsetStore(url, username, password, schema, table, termTable, sourceId, autoCreate);
     }
 }

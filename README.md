@@ -572,12 +572,14 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.progress-log-interval-ms`                  | `60000`                  | how often the progress line is written to the log (ms), `0` switches it off                                                                                             |
 | `cdc.capture.offset-persist`                            | `true`                   | whether the offset is persisted                                                                                                                                          |
 | `cdc.capture.offset-store`                              | `file`                   | the implementation of the offset storage: `file` (local file, single instance, the only built-in one), `jdbc` (a table of a JDBC database), `zookeeper` (a znode) or `redis` (a hash); the last three are **required by the HA mode** and need their add-on jar in `lib/`; any other Java SPI implementation works too |
+| `cdc.capture.stream-id`                                 | empty                    | the identity of the stream: the name under which the offset is stored and the lock of the election is taken; empty means `<host>:<port>` of the source — the address of the source is a bad identity (it changes when the source moves, and two tasks of one source share it), so the identity is written down; changing it means another stream (another offset, another lock) |
+| `cdc.capture.offset-missing-policy`                     | `latest`                 | what the capture does when the offset storage holds **no** offset for this stream: `latest` (the default, the capture starts at the current position of the source, the increments of the window are lost) or `fail` (the capture refuses to start and says that the offset of the stream is missing: it has to be restored, or the stream has to be renamed) |
 | `cdc.capture.offset-corrupt-policy`                     | `fail`                   | what the capture does when the offset storage holds an offset that cannot be read: `fail` (the default, the capture refuses to start), `earliest` (the capture starts at the oldest binlog file of the source, everything is replayed) or `latest` (the capture starts at the current position of the source, the increments of the window are lost); **the file storage only**, a shared storage that cannot be read always stops the capture |
 | `cdc.capture.purged-binlog-policy`                      | `fail`                   | what the capture does when the binlog file of its start position is not on the source any more (the source purged it): `fail` (the default, the capture refuses to start and says that the window has to be loaded again), `earliest` (the capture starts at the oldest binlog file of the source) or `latest` (the capture starts at the current position of the source); the increments of the window are **lost** in the two last cases; **the file/pos mode only** |
 | `cdc.capture.offset-options.*`                          | —                        | the options of the offset storage, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                   |
 | `cdc.capture.ha.enabled`                                | unset                    | `true`/`false` forces the HA mode on/off; when it is unset, the mode is on as soon as an election is configured (it requires a **shared** offset storage)                   |
 | `cdc.capture.ha.elector`                                | empty                    | the implementation of the leader election: `jdbc` (the advisory lock of a JDBC database), `zookeeper` (the ephemeral nodes), `redis` (a lease on a key) or any other Java SPI implementation; empty = no election, the HA mode is off; the backends are add-on jars in `lib/` |
-| `cdc.capture.ha.lock-name`                              | empty                    | the name of the lock; empty means `cdc-capture:<host>:<port>`, derived from the address of the source                                                                        |
+| `cdc.capture.ha.lock-name`                              | empty                    | the name of the lock; empty means `cdc-capture:<stream-id>`, derived from the identity of the stream                                                                       |
 | `cdc.capture.ha.options.*`                              | —                        | the options of the leader election, they depend on the implementation                                                                                                    |
 | `cdc.capture.ha.retry-interval`                         | `5000`                   | how often a standby tries to take the lock (ms)                                                                                                                            |
 | `cdc.capture.ha.lease-check-interval`                   | `5000`                   | how often the leader verifies that it still holds the lock (ms)                                                                                                           |
@@ -791,6 +793,62 @@ the container. The election is the explicit statement. The distinction matters, 
 name of the lock is derived from the address of the source: two **different** jobs on the same
 source MySQL would compete for the same lock, and the loser would wait in standby forever. Deriving
 the mode from the election keeps that constraint inside the deployments that asked for it.
+
+### The identity of the stream
+
+Everything that belongs to one stream is named after it: the row of the shared offset
+(`source_id`), the path of the znode, the key of the Redis hash, and the lock of the election.
+
+The name is `cdc.capture.stream-id`. Empty (the default) means `<host>:<port>` of the source.
+**The address of the source is a bad identity**, for two reasons:
+
+- the source moves (another host, another port, another name for the same database, a failover of
+  the MySQL itself): the capture looks for the offset of another stream, it does not find it, and
+  it starts at the **current position of the source** — the increments of the window are lost
+  without a trace;
+- two tasks of the same source (another set of tables, another environment) share the address, so
+  they would share the offset as well: the second one continues where the first one stopped, and
+  its own window is skipped.
+
+So the identity is written down, and it is a **contract**: changing it means another stream (another
+offset, another lock). When the source of a stream moves, the identity stays the same and the
+offset follows it:
+
+```yaml
+cdc:
+  capture:
+    # the name of the stream; it stays the same when the source moves
+    stream-id: orders
+```
+
+```bash
+# the same stream, another address of the source: the offset is found
+./bin/cdc-capture --cdc.capture.stream-id=orders --cdc.capture.mysql.host=10.0.0.10 ...
+```
+
+**A missing offset is the decision of the operator**: an empty storage is the first start of a
+capture, but it is also what a storage that was emptied looks like, and what the storage of
+another stream looks like. The capture cannot tell the two apart, so `cdc.capture.offset-missing-policy`
+says what a missing offset means:
+
+- `latest` (the default): the capture starts at the current position of the source — the increments
+  of the window are lost, which is what a first start wants;
+- `fail`: the capture refuses to start and says that the offset of the stream is missing: the
+  stream is a known one, and its offset has to be restored (or the stream has to be renamed).
+
+```yaml
+cdc:
+  capture:
+    # the stream is a known one: its offset has to be there
+    offset-missing-policy: fail
+```
+
+`fail` is the counterpart of `offset-corrupt-policy` (a storage that holds an offset that cannot be
+read): one is "the record is broken", the other one is "the record is not there".
+
+The name of the lock of the election is derived from the identity of the stream
+(`cdc-capture:<stream-id>`): the replicas of one job elect one leader among them, and a job that
+has an identity of its own has a lock of its own.
 
 ### The JDBC backend
 
@@ -1025,11 +1083,11 @@ cdc:
   (both are Lua scripts), so a leader that has been replaced can neither renew nor delete the lock
   of the new one. The lease expires by itself, so a crashed leader releases the leadership without
   any cleanup;
-- **the shared offset** is one hash (`cdc:offset:<sourceId>`) with the fields `epoch`, `file`,
+- **the shared offset** is one hash (`cdc:offset:<stream-id>`) with the fields `epoch`, `file`,
   `position`, `gtid` and `eventTs`. The write is a compare-and-set in a Lua script: the epoch of
   the hash has to be the one of the term of the leader, otherwise the write is rejected — the same
   fencing as the `WHERE epoch = ?` of MySQL. The token itself lives in a key of its own
-  (`cdc:term:<sourceId>`), so that the restore of the offset does not move it.
+  (`cdc:term:<stream-id>`), so that the restore of the offset does not move it.
 
 ```text
   cdc:offset:10.0.0.9:3306              a hash: {epoch: 7, file: mysql-bin.000004, position: 25969, ...}
@@ -1057,7 +1115,7 @@ cdc:
       # the election turns the HA mode on by itself, "enabled" is only there to force it
       elector: jdbc           # the implementation of the election (jdbc, zookeeper, ...)
       # enabled: true
-      # lock-name: cdc-capture:10.0.0.9:3306   # empty -> derived from the source address
+      # lock-name: cdc-capture:10.0.0.9:3306   # empty -> derived from the identity of the stream
       retry-interval: 5000
       lease-check-interval: 5000
       options:
@@ -1155,9 +1213,10 @@ java -cp "cdc-capture.jar:lib/*" com.dyrnq.cdc.capture.CaptureApp \
 **Every replica needs its own `server-id`**: MySQL kicks the older binlog dump connection out when
 a second one connects with the same server-id.
 
-**Every job needs its own lock**: the default name is derived from the address of the source
-(`cdc-capture:<host>:<port>`), so two different jobs that capture from the same MySQL would compete
-for the same lock. Set `ha.lock-name` when a source carries more than one job.
+**Every job needs its own lock**: the default name is derived from the identity of the stream
+(`cdc-capture:<stream-id>`, the address of the source when no identity is configured), so two
+different jobs that capture from the same MySQL would compete for the same lock. Set `ha.lock-name`
+when a source carries more than one job.
 
 The role of a replica is visible in `/status`:
 
@@ -1165,7 +1224,7 @@ The role of a replica is visible in `/status`:
 "ha": {
   "enabled": true,
   "role": "leader",
-  "sourceId": "10.0.0.9:3306",
+  "streamId": "10.0.0.9:3306",
   "lockName": "cdc-capture:10.0.0.9:3306",
   "elector": "jdbc",
   "auto": true,
@@ -1406,7 +1465,8 @@ capture) and the consumer (used by the sink) — and the landing by `SinkProvide
 stateless, the objects it creates are not.
 
 The context of an implementation carries what is not implementation specific: the identity of the
-stream (`sourceId`), the connection to the source MySQL and the **options** of the implementation.
+stream (`sourceId`, the name of `cdc.capture.stream-id`), the connection to the source MySQL and the
+**options** of the implementation.
 For the message queue the context carries the environment (`PROD` / `TEST`, it decides the topic
 naming), the consumer group, the subscribed topics or the topic pattern and the options. For the
 landing it carries the consumer group, the subscribed topics or the topic pattern and the options.
@@ -1638,7 +1698,7 @@ the key in the code):
 
 | Namespace                     | Read by            | Example                                                                                      |
 | ----------------------------- | ------------------ | -------------------------------------------------------------------------------------------- |
-| `cdc.capture.offset-options.*` | the offset storage | `path` (file), `url` / `schema` / `table` / `auto-create` (jdbc), `path` / `connect` / `username` / `auth` (zookeeper), `host` / `port` / `key` (redis) |
+| `cdc.capture.offset-options.*` | the offset storage | `path` (file), `url` / `schema` / `table` / `source-id` / `auto-create` (jdbc), `path` / `connect` / `username` / `auth` (zookeeper), `host` / `port` / `key` (redis) |
 | `cdc.capture.ha.options.*`     | the leader election | `url` (jdbc), `connect` / `session-timeout-ms` / `username` / `auth` (zookeeper), `host` / `port` / `lease-ms` (redis) |
 | `cdc.capture.mq.options.*`     | the producer       | `bootstrap-servers` (kafka), `host` / `port` / `key-prefix` (redis), `namesrv` (rocketmq)   |
 | `cdc.sink.mq.options.*`        | the consumer       | `bootstrap-servers` (kafka), `host` / `port` / `key-prefix` (redis), `namesrv` (rocketmq)   |
@@ -1718,6 +1778,7 @@ The options of the JDBC implementations (`cdc-ha-jdbc`):
 | `driver`             | the driver of the URL     | the JDBC driver to load, e.g. `org.postgresql.Driver` (only needed when the driver is not on the classpath) |
 | `schema`             | `cdc`                     | the schema of the offset table (the database in MySQL)                            |
 | `table`              | `cdc_offset`              | the name of the offset table                                                      |
+| `source-id`          | the identity of the capture | the identity of the stream, the key of the row of the offset (`cdc.capture.stream-id`); two tasks of the same source have two rows, and each of them has its own offset |
 | `auto-create`        | `true`                    | whether the schema and the table are created when they do not exist              |
 
 The driver of the database has to be on the classpath: the MySQL driver is already there (the
@@ -1733,7 +1794,7 @@ The options of the ZooKeeper implementations (`cdc-ha-zookeeper`):
 | `connection-timeout-ms` | `5000`                 | how long an operation waits for the connection                                |
 | `retry-base-ms`         | `1000`                 | the base of the exponential backoff between two attempts                       |
 | `retry-max-attempts`    | `5`                    | how many times an operation is retried                                         |
-| `path`                  | `/cdc/<sourceId>/offset` | the path of the znode of the offset (only the offset storage)                |
+| `path`                  | `/cdc/<stream-id>/offset` | the path of the znode of the offset (only the offset storage)              |
 | `username`              | —                      | the user of the digest authentication; it has to be set together with `auth`  |
 | `auth`                  | —                      | the password of the user; the credential is `username:auth`                    |
 | `acl`                   | derived from the credential | the ACL of the nodes, e.g. `auth:cdc:cdrwa`; without a credential the nodes are open to everyone |
@@ -1772,7 +1833,7 @@ The options of the Redis implementations (`cdc-ha-redis`):
 | `database`       | `0`              | the index of the database                                                     |
 | `timeout-ms`     | `5000`           | how long an operation waits for the Redis                                     |
 | `key-prefix`     | —                | the prefix of the keys; it isolates the deployments that share one Redis      |
-| `key`            | `cdc:offset:<sourceId>` | the key of the hash of the offset (only the offset storage)             |
+| `key`            | `cdc:offset:<stream-id>` | the key of the hash of the offset (only the offset storage)           |
 | `lease-ms`       | `10000`          | how long the lock of the election survives without a renewal; it bounds the failover |
 | `tls`            | `false`          | whether the connection to the Redis is encrypted                          |
 | `tls-ca-file`    | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
@@ -2341,7 +2402,7 @@ Four storages ship with the CDC:
   the same way. The `dataVersion` of the znode is the token of the compare-and-set that fences the
   write of a leader that has been replaced.
 - `offset-store=redis` (the jar `cdc-ha-redis`): the offset lives in a hash of a Redis
-  (`cdc:offset:<sourceId>`, the fields `epoch` / `file` / `position` / `gtid` / `eventTs`), shared in
+  (`cdc:offset:<stream-id>`, the fields `epoch` / `file` / `position` / `gtid` / `eventTs`), shared in
   the same way. The write is a compare-and-set in a Lua script: the epoch of the hash has to be the
   one of the term of the leader, otherwise the write is rejected.
 
