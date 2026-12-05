@@ -321,22 +321,37 @@ public class ZkLeaderElector implements LeaderElector {
 
     /**
      * Gives the leadership back (a standby can take over at once).
+     *
+     * <p>The node of the candidate is deleted, so that the candidates that wait take the
+     * leadership at once. When the delete fails, the node stays where it is: it has the lowest
+     * sequence number, so it blocks the election, and the process keeps it and owns it. The
+     * process finds its node again on the next read, and it can lead once more; the candidates
+     * that wait are not blocked by a node that nobody owns.
      */
     @Override
     public synchronized void release() {
         String node = this.myNode;
-        this.myNode = null;
         this.leader = false;
         if (node == null) {
+            this.myNode = null;
             return;
         }
         try {
             client.delete().forPath(node);
+            this.myNode = null;
             LOG.info("Released the leadership of " + electionPath);
         } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
             // already gone (the session has expired)
+            this.myNode = null;
         } catch (Exception e) {
-            LOG.log(Level.FINE, "Failed to release the leadership of " + electionPath, e);
+            // The node is still there: it blocks the election (it has the lowest sequence
+            // number), so the process keeps it and owns it. The failure is told: a release that
+            // does not happen is not a release.
+            LOG.log(
+                    Level.WARNING,
+                    "Failed to release the leadership of " + electionPath + ": the candidate " + name(node)
+                            + " is still there, the election waits for it to be gone",
+                    e);
         }
     }
 
