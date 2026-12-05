@@ -50,6 +50,16 @@ class PostgresLandingTest {
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id"));
 
+    /**
+     * A table whose column holds a big text: the driver of the {@code COPY} reads the data in
+     * pieces, so a row that is bigger than the piece is rendered in pieces too.
+     */
+    private static final TableSchemaInfo DOCUMENT = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("body", ColumnSchema.TEXT, 0, 0, 0, 0, true, false, false)),
+            List.of("id"));
+
     private static void assumeAvailable() {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD)) {
             assertTrue(c.isValid(2));
@@ -107,6 +117,23 @@ class PostgresLandingTest {
         return new SinkRecord("flink.demo." + table, key, op, "demo", table, "", 1700000000000L, row, ORDER);
     }
 
+    private static SinkRecord document(long id, String body) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("body", body);
+        row.put("__cdc_f_ts", 1700000000000L);
+        return new SinkRecord(
+                "flink.demo.t_doc",
+                String.valueOf(id),
+                OpType.INSERT,
+                "demo",
+                "t_doc",
+                "",
+                1700000000000L,
+                row,
+                DOCUMENT);
+    }
+
     private static Object query(String sql) throws SQLException {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
                 Statement statement = c.createStatement();
@@ -151,6 +178,28 @@ class PostgresLandingTest {
         }
         assertEquals(5, count("t_order"));
         assertEquals("name 3", query("SELECT name FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3"));
+    }
+
+    @Test
+    @DisplayName("a batch of big rows is written with COPY")
+    void aBatchOfBigRows() throws Exception {
+        assumeAvailable();
+        // A row of a few hundred kilobytes: the driver reads the data of a COPY in pieces, so
+        // the row is rendered in pieces too. The characters that have a meaning in the text
+        // format of the COPY (the tabulation, the new line, the backslash) are in the text, so
+        // that the way back is checked as well.
+        String body = "x".repeat(256 * 1024) + "\t\n\\end";
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            batch.add(document(i, body + "-" + i));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+            // the same batch again: the landing is idempotent
+            writer.write(batch);
+        }
+        assertEquals(3, count("t_doc"));
+        assertEquals(body + "-2", query("SELECT body FROM \"" + SCHEMA + "\".\"t_doc\" WHERE id = 2"));
     }
 
     @Test

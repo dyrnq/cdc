@@ -1,7 +1,7 @@
 package com.dyrnq.cdc.sink.postgresql;
 
 import java.io.IOException;
-import java.io.StringReader;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -114,14 +114,17 @@ public final class CopyWriter {
     /**
      * Copies the rows into a table.
      *
+     * <p>The rows are read from a {@link Reader}, so that they are not all in the memory at once:
+     * the driver reads them a piece at a time.
+     *
      * @param connection the connection to the destination
      * @param table      the table the rows are copied into
      * @param columns    the columns that are written
-     * @param data       the rows, in the text format of {@code COPY}
+     * @param rows       the rows, in the text format of {@code COPY}
      * @return the number of the rows that were copied
      * @throws SQLException when the rows cannot be copied
      */
-    public static long copy(Connection connection, String table, List<String> columns, String data)
+    public static long copy(Connection connection, String table, List<String> columns, Reader rows)
             throws SQLException {
         PGConnection pg = connection.unwrap(PGConnection.class);
         CopyManager manager = pg.getCopyAPI();
@@ -136,7 +139,7 @@ public final class CopyWriter {
         }
         sql.append(") FROM STDIN WITH (FORMAT text)");
         try {
-            return manager.copyIn(sql.toString(), new StringReader(data));
+            return manager.copyIn(sql.toString(), rows);
         } catch (IOException e) {
             throw new SQLException("The rows cannot be copied into " + table, e);
         }

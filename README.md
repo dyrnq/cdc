@@ -1860,7 +1860,8 @@ PostgreSQL needs.
   single `INSERT ... SELECT ... FROM staging ON CONFLICT (keys) DO UPDATE SET ...`. PostgreSQL
   cannot `COPY` into a table with an `ON CONFLICT`, hence the staging table. Below
   `copy-threshold` rows an ordinary `INSERT` is faster than a temporary table, so the fast path is
-  used from that many rows on;
+  used from that many rows on. The rows are rendered one at a time, when the driver asks for them,
+  so the memory of the landing is the size of **one** row and not the size of the batch;
 - **the types of PostgreSQL**: an unsigned integer becomes a `NUMERIC` of the size of its range
   (`BIGINT UNSIGNED` → `NUMERIC(20,0)`), a binary value becomes a `BYTEA`, a JSON document becomes
   a `JSONB`, a `TINYINT(1)` becomes a `BOOLEAN`, a `DATETIME` becomes a `TIMESTAMP`;
