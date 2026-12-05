@@ -1234,13 +1234,38 @@ public class JdbcSinkWriter implements SinkWriter {
      * @throws SQLException when the destination cannot be reached
      */
     protected Connection connection() throws SQLException {
-        if (connection == null || connection.isClosed() || !connection.isValid(2)) {
+        Connection conn = this.connection;
+        if (conn == null || conn.isClosed() || !conn.isValid(2)) {
             LOG.warning("The connection to the destination is broken, it is opened again");
-            connection = connect(options);
+            // The connection that is broken is closed before it is replaced: it still holds a
+            // socket (a file descriptor), and dropping it without closing it leaks one on every
+            // restart of the destination and on every network hiccup.
+            closeQuietly(conn);
+            this.connection = null;
+            this.connection = connect(options);
             tables.clear();
             synced.clear();
         }
-        return connection;
+        return this.connection;
+    }
+
+    /**
+     * Closes a connection that is not used any more.
+     *
+     * <p>A connection that cannot be closed does not stop the new one from being opened: the
+     * reason why the connection is replaced is that it does not work any more.
+     *
+     * @param conn the connection, may be {@code null}
+     */
+    private static void closeQuietly(Connection conn) {
+        if (conn == null) {
+            return;
+        }
+        try {
+            conn.close();
+        } catch (SQLException e) {
+            LOG.log(Level.FINE, "the broken connection to the destination cannot be closed: " + e.getMessage());
+        }
     }
 
     /**

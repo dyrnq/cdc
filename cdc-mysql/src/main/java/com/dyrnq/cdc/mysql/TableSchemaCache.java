@@ -116,13 +116,47 @@ public class TableSchemaCache implements Closeable {
         }
     }
 
-    private synchronized Connection connection() throws SQLException {
+    synchronized Connection connection() throws SQLException {
         Connection conn = connection;
         if (conn == null || conn.isClosed() || !conn.isValid(2)) {
-            conn = DriverManager.getConnection(jdbcUrl, username, password);
+            // The connection that is broken is closed before it is replaced: it still holds a
+            // socket (a file descriptor), and dropping it without closing it leaks one on every
+            // restart of the source and on every network hiccup.
+            closeQuietly(conn);
+            connection = null;
+            conn = open();
             connection = conn;
         }
         return conn;
+    }
+
+    /**
+     * Opens a connection to the source.
+     *
+     * @return the connection
+     * @throws SQLException when the source cannot be reached
+     */
+    Connection open() throws SQLException {
+        return DriverManager.getConnection(jdbcUrl, username, password);
+    }
+
+    /**
+     * Closes a connection that is not used any more.
+     *
+     * <p>A connection that cannot be closed does not stop the new one from being opened: the
+     * reason why the connection is replaced is that it does not work any more.
+     *
+     * @param conn the connection, may be {@code null}
+     */
+    private static void closeQuietly(Connection conn) {
+        if (conn == null) {
+            return;
+        }
+        try {
+            conn.close();
+        } catch (SQLException e) {
+            LOG.log(Level.FINE, "the broken connection to the source cannot be closed: " + e.getMessage());
+        }
     }
 
     /**
