@@ -1,6 +1,8 @@
 package com.dyrnq.cdc.sink.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -12,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.sink.jdbc.ValueConversionException;
 import com.dyrnq.cdc.sink.jdbc.WriteColumn;
 import com.dyrnq.cdc.sink.jdbc.WritePlanner;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
@@ -90,6 +93,20 @@ class CopyWriterTest {
         assertEquals(
                 "2024-01-15T10:20:30.123",
                 value(column("created_at", ColumnSchema.DATETIME), "2024-01-15T10:20:30.123Z"));
+    }
+
+    @Test
+    @DisplayName("a binary value that is not base64 is refused")
+    void aBinaryValueThatIsNotBase64() {
+        // The value of a binary column of the source is a base64 string: a value that is not
+        // base64 cannot be written, and it will never land.
+        WriteColumn column = column("data", ColumnSchema.BLOB);
+        ValueConversionException failure = assertThrows(
+                ValueConversionException.class,
+                () -> CopyWriter.appendValue(new StringBuilder(), column.source, column.target, "not base64"));
+        assertTrue(
+                failure.getMessage().contains("data"),
+                "the failure does not carry the column: " + failure.getMessage());
     }
 
     @Test

@@ -10,6 +10,7 @@ import org.postgresql.PGConnection;
 import org.postgresql.copy.CopyManager;
 import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.sink.jdbc.ValueBinder;
+import com.dyrnq.cdc.sink.jdbc.ValueConversionException;
 import com.dyrnq.cdc.sink.jdbc.WriteColumn;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 
@@ -42,26 +43,12 @@ public final class CopyWriter {
     private CopyWriter() {}
 
     /**
-     * Renders the rows of a batch in the text format of {@code COPY}.
-     *
-     * @param columns the columns that are written, in the order of the columns of the table
-     * @param records the changes, in the order of the binlog
-     * @return the text that is given to {@code COPY}
-     */
-    public static String text(List<WriteColumn> columns, List<SinkRecord> records) {
-        StringBuilder sb = new StringBuilder();
-        for (SinkRecord record : records) {
-            appendRow(sb, columns, record);
-        }
-        return sb.toString();
-    }
-
-    /**
      * Renders one row in the text format of {@code COPY}.
      *
      * @param sb     the buffer
      * @param columns the columns that are written
      * @param record the change
+     * @throws ValueConversionException when a value of the row does not fit the type of the column
      */
     public static void appendRow(StringBuilder sb, List<WriteColumn> columns, SinkRecord record) {
         for (int i = 0; i < columns.size(); i++) {
@@ -82,10 +69,14 @@ public final class CopyWriter {
      * string, a JSON document is its text), the <b>source</b> decides how the value is read (a
      * binary value of the source is a base64 string).
      *
+     * <p>A value that cannot be converted (a binary value that is not base64) is refused with a
+     * {@link ValueConversionException}: it will never land, and the landing has to say so.
+     *
      * @param sb     the buffer
      * @param source the schema of the column of the source
      * @param target the schema of the column of the destination
      * @param value  the value
+     * @throws ValueConversionException when the value does not fit the type of the column
      */
     public static void appendValue(StringBuilder sb, ColumnSchema source, ColumnSchema target, Object value) {
         if (value == null) {
@@ -94,23 +85,29 @@ public final class CopyWriter {
         }
         // the technical key column has no schema of its own: it holds a text
         String family = target != null ? target.type() : (source != null ? source.type() : ColumnSchema.VARCHAR);
-        switch (family) {
-            case ColumnSchema.BLOB:
-            case ColumnSchema.BIT:
-            case ColumnSchema.GEOMETRY:
-                // a bytea is written in the hexadecimal format
-                sb.append("\\x").append(hex(ValueBinder.toBytes(source, value)));
-                return;
-            case ColumnSchema.JSON:
-                sb.append(escape(new String(ValueBinder.toBytes(source, value), StandardCharsets.UTF_8)));
-                return;
-            case ColumnSchema.DATETIME:
-            case ColumnSchema.TIME:
-                // the capture marks the wall clock of a time with a Z
-                sb.append(escape(stamp(ValueBinder.toText(value))));
-                return;
-            default:
-                sb.append(escape(ValueBinder.toText(value)));
+        String column = target != null ? target.name() : (source != null ? source.name() : null);
+        try {
+            switch (family) {
+                case ColumnSchema.BLOB:
+                case ColumnSchema.BIT:
+                case ColumnSchema.GEOMETRY:
+                    // a bytea is written in the hexadecimal format
+                    sb.append("\\x").append(hex(ValueBinder.toBytes(source, value)));
+                    return;
+                case ColumnSchema.JSON:
+                    sb.append(escape(new String(ValueBinder.toBytes(source, value), StandardCharsets.UTF_8)));
+                    return;
+                case ColumnSchema.DATETIME:
+                case ColumnSchema.TIME:
+                    // the capture marks the wall clock of a time with a Z
+                    sb.append(escape(stamp(ValueBinder.toText(value))));
+                    return;
+                default:
+                    sb.append(escape(ValueBinder.toText(value)));
+            }
+        } catch (IllegalArgumentException e) {
+            // the value does not fit the column of the destination: the change cannot be landed
+            throw new ValueConversionException(column, source == null ? null : source.type(), family, value, e);
         }
     }
 

@@ -26,12 +26,15 @@
 #  12. a change that cannot be landed (a value that is too long for the column of the
 #      destination) does not block the partition either: it goes to the dead letter, it is
 #      counted, and the changes behind it land all the same.
-#  13. two sinks of the same consumer group share the work: every message of the group is handled
+#  13. a change whose value cannot be converted (a text in the numeric column of the
+#      destination) does not block the partition either: it goes to the dead letter, it is
+#      counted, and the changes behind it land all the same.
+#  14. two sinks of the same consumer group share the work: every message of the group is handled
 #      by exactly one of them;
-#  14. a member of the group that dies does not stop the group: the other one goes on;
-#  15. the messages that a dead member had read but not acknowledged are taken over by the
+#  15. a member of the group that dies does not stop the group: the other one goes on;
+#  16. the messages that a dead member had read but not acknowledged are taken over by the
 #      survivors: no row is lost;
-#  16. the text of the Asian languages lands as it was written: the Chinese, the Japanese and the
+#  17. the text of the Asian languages lands as it was written: the Chinese, the Japanese and the
 #      Korean of a column of utf8mb4 land byte for byte, and the text of a column that is not
 #      utf8mb4 (a gbk column, a latin1 column) is decoded with the charset of that column and
 #      lands as UTF-8, without a character that is lost.
@@ -1260,7 +1263,111 @@ PG_BAD=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE ord
 write_workload
 
 # ---------------------------------------------------------------------------
-# 7. two sinks of the same consumer group
+# 7. a change whose value cannot be converted
+# ---------------------------------------------------------------------------
+# The change is written into the stream of the table directly, the way the change that cannot be
+# landed is: the column of the source is a DECIMAL and the value is a text, so the value cannot
+# be converted to the type of the column of the destination. Such a change is broken for good:
+# the conversion fails in the same way on every attempt, so it must not block the partition
+# either: the change that is published behind it has to land all the same.
+#
+# The sinks run with the policy 'skip' (cdc.sink.landing-policy): the change goes to the dead
+# letter, the rest of the batch is landed and the offset is committed.
+log "publishing a change whose value cannot be converted"
+
+NOW_MS=$(date +%s)000
+CONVERT_BODY="{\"op\":0,\"row\":{\"id\":900002,\"order_no\":\"SINK-CONVERT\",\"amount\":\"not a number\",\"qty\":0,\"note\":\"converted\",\"__cdc_f_ts\":$NOW_MS}}"
+CONVERT_ID=$(redis_xadd_keyed "$REDIS_PREFIX$MAIN_TOPIC" "SINK-CONVERT-900002" "$CONVERT_BODY" \
+  "cdc.db=$DB" "cdc.table=$TABLE" "cdc.ts=$NOW_MS" "cdc.schema=$SOURCE_SCHEMA")
+if [ -n "$CONVERT_ID" ]; then
+  info "the change whose value cannot be converted is $CONVERT_ID"
+else
+  fail "the change whose value cannot be converted was published" \
+       "the change could not be written into the stream of $MAIN_TOPIC"
+fi
+CONVERT_MS=${CONVERT_ID%%-*}
+
+# the sinks have to skip it: the counter of the skipped changes grows
+if wait_for_skipped "$SINK_PORT" 2 120 && wait_for_skipped "$PG_SINK_PORT" 2 120; then
+  pass "the sinks skipped the change whose value cannot be converted" \
+       "MySQL: $(sink_counter "$SINK_PORT" skipped), PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+else
+  fail "the sinks did not skip the change whose value cannot be converted" \
+       "MySQL: $(sink_counter "$SINK_PORT" skipped), PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+fi
+
+# the change is in the dead letter, so that it is not lost: the file holds the change itself, so
+# that it can be replayed into the destination once the reason of the failure is gone
+DEAD_CONVERT=$(cat "$DEAD_LETTER"/*.json 2>/dev/null | grep -c 'SINK-CONVERT' || true)
+if [ "$DEAD_CONVERT" -ge 1 ]; then
+  pass "the change whose value cannot be converted is in the dead letter" \
+       "$DEAD_CONVERT changes in $DEAD_LETTER"
+else
+  fail "the change whose value cannot be converted is not in the dead letter" \
+       "$DEAD_CONVERT changes in $DEAD_LETTER"
+fi
+
+# the position moved past the change: the partition is not blocked
+MYSQL_POSITION=$(committed_position "$SINK_PORT" "$MAIN_TOPIC")
+PG_POSITION=$(committed_position "$PG_SINK_PORT" "$MAIN_TOPIC")
+if [ -n "$MYSQL_POSITION" ] && [ -n "$CONVERT_MS" ] && [ "$MYSQL_POSITION" -ge "$CONVERT_MS" ]; then
+  pass "the sink of MySQL committed its position past the change whose value cannot be converted" \
+       "the position is $MYSQL_POSITION, the change was $CONVERT_ID"
+else
+  fail "the sink of MySQL did not commit its position past the change whose value cannot be converted" \
+       "the position is $MYSQL_POSITION, the change was $CONVERT_ID"
+fi
+if [ -n "$PG_POSITION" ] && [ -n "$CONVERT_MS" ] && [ "$PG_POSITION" -ge "$CONVERT_MS" ]; then
+  pass "the sink of PostgreSQL committed its position past the change whose value cannot be converted" \
+       "the position is $PG_POSITION, the change was $CONVERT_ID"
+else
+  fail "the sink of PostgreSQL did not commit its position past the change whose value cannot be converted" \
+       "the position is $PG_POSITION, the change was $CONVERT_ID"
+fi
+
+# the change behind it lands: the note of the row is the one of the last update
+PUBLISHED=$(published_count)
+mysql_root "$DB" -e "UPDATE $TABLE SET note='after-converted' WHERE order_no='SINK-01';"
+if wait_for_published $(( PUBLISHED + 1 )) 60; then
+  info "the message behind the change whose value cannot be converted is published"
+else
+  fail "the capture published the message behind the change whose value cannot be converted" \
+       "the capture published $(published_count) of $(( PUBLISHED + 1 )) messages"
+fi
+
+DEADLINE=$(( $(date +%s) + 120 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  MYSQL_NOTE=$(mysql_root -N -B "$DEST" -e "SELECT note FROM $TABLE WHERE order_no='SINK-01';")
+  PG_NOTE=$(psql_root -t -A -c "SELECT note FROM \"$DEST\".\"$TABLE\" WHERE order_no='SINK-01';")
+  [ "$MYSQL_NOTE" = "after-converted" ] && [ "$PG_NOTE" = "after-converted" ] && break
+  sleep 1
+done
+[ "$MYSQL_NOTE" = "after-converted" ] \
+  && pass "the message behind the change whose value cannot be converted landed in MySQL" \
+       "the note is $MYSQL_NOTE" \
+  || fail "the message behind the change whose value cannot be converted did not land in MySQL" \
+          "the note is $MYSQL_NOTE"
+[ "$PG_NOTE" = "after-converted" ] \
+  && pass "the message behind the change whose value cannot be converted landed in PostgreSQL" \
+       "the note is $PG_NOTE" \
+  || fail "the message behind the change whose value cannot be converted did not land in PostgreSQL" \
+          "the note is $PG_NOTE"
+
+# the change that could not be converted is not in the destinations: it was skipped, not written
+MYSQL_CONVERT=$(mysql_root -N -B "$DEST" -e "SELECT COUNT(*) FROM $TABLE WHERE order_no='SINK-CONVERT';")
+PG_CONVERT=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE order_no='SINK-CONVERT';")
+[ "$MYSQL_CONVERT" = "0" ] && pass "the change whose value cannot be converted is not in MySQL" \
+                              "SINK-CONVERT is not there" \
+                           || fail "the change whose value cannot be converted landed in MySQL" \
+                                  "$MYSQL_CONVERT rows hold SINK-CONVERT"
+[ "$PG_CONVERT" = "0" ] && pass "the change whose value cannot be converted is not in PostgreSQL" \
+                           "SINK-CONVERT is not there" \
+                        || fail "the change whose value cannot be converted landed in PostgreSQL" \
+                               "$PG_CONVERT rows hold SINK-CONVERT"
+write_workload
+
+# ---------------------------------------------------------------------------
+# 8. two sinks of the same consumer group
 # ---------------------------------------------------------------------------
 # The second sink of the MySQL landing is a member of the same consumer group as the first one:
 # the two of them share the work, and a message of the group is handled by exactly one of them.
@@ -1359,7 +1466,7 @@ publish_and_check "$GROUP_ROWS" "GROUP-B" "$BEFORE" \
   "the member of the group that came back handled the work of the group"
 
 # ---------------------------------------------------------------------------
-# 8. the entries that a dead member of the group left behind
+# 9. the entries that a dead member of the group left behind
 # ---------------------------------------------------------------------------
 # The last member of the group dies, and a consumer that is not a member of the sink reads the
 # entries that are published: they stay in the pending list of the group, and the member that
@@ -1435,7 +1542,7 @@ fi
 write_workload
 
 # ---------------------------------------------------------------------------
-# 9. the verification
+# 10. the verification
 # ---------------------------------------------------------------------------
 log "comparing the rows of the source with the rows of the destinations"
 SOURCE_ROWS=$(mysql_root -N -B "$DB" -e "SELECT CONCAT_WS('|', id, order_no, amount, qty, COALESCE(note, '#NULL#'), COALESCE(extra, '#NULL#')) FROM $TABLE ORDER BY id;")
@@ -1676,7 +1783,7 @@ MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHER
   || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
-# 10. the positions
+# 11. the positions
 # ---------------------------------------------------------------------------
 log "checking the committed positions"
 POSITIONS=$(json_get "localhost:$SINK_PORT/offsets" positions)

@@ -1652,6 +1652,13 @@ is executed, otherwise the landing rewrites the constraint of the destination (a
 A **row that does not fit** fails the **whole batch**, which is retried (the default). With
 `error-policy=skip` the row is logged and skipped, the rest of the batch lands.
 
+A **value that cannot be converted** (a text in a numeric column of the destination, a date that
+is not a date, a binary value that is not base64) is a row that does not fit: the conversion fails
+in the same way on every attempt, so it is a permanent failure and the landing policy decides what
+happens to it (it waits for an operator, or it goes to the dead letter). The message says which
+column it is and which kind of failure it is: the value of the source does not fit the type of the
+column of the destination, or it does not even fit its own type.
+
 **A column of the source that is named `f_ts` keeps its value.** The timestamp of the
 materialization travels under its technical name (`__cdc_f_ts`), so it never takes the place of a
 column of the source. The column of the destination that holds it is still named `f_ts` (the name
@@ -2289,8 +2296,10 @@ down, a lock is held), and the data must not be lost. The sink therefore retries
 place, without committing the offset.
 
 Some failures are **permanent** though: a value that is too long for the column, a constraint that
-is broken, a column that does not exist any more. They fail in the same way on every attempt, so
-retrying them for ever blocks the partition — and with it the whole consumer group.
+is broken, a column that does not exist any more, a value that cannot be converted to the type of
+the column (a text in a numeric column, a date that is not a date). They fail in the same way on
+every attempt, so retrying them for ever blocks the partition — and with it the whole consumer
+group.
 
 A landing that tells the two apart says so: it throws a `NonRetryableException` with the change
 that cannot be landed (the JDBC landing writes the rows one by one, each of them in a savepoint,

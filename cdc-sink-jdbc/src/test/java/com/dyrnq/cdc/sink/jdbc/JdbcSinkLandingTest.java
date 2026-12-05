@@ -701,6 +701,82 @@ class JdbcSinkLandingTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
+    @DisplayName("a value that cannot be converted is a permanent failure, the sink is told which one it is")
+    void aValueThatCannotBeConverted(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The column of the source is a DECIMAL and the value is a text: the conversion fails,
+        // and it fails in the same way on every attempt. The change will never land, so the
+        // failure is permanent: the sink waits for an operator, or it writes the change to the
+        // dead letter and goes on with the rest of the batch.
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(
+                            change(
+                                    OpType.INSERT,
+                                    "t_order",
+                                    row(2L, "second", "not a number", "2024-01-15T10:20:30.123Z"),
+                                    ORDER,
+                                    "2"),
+                            change(
+                                    OpType.INSERT,
+                                    "t_order",
+                                    row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                                    ORDER,
+                                    "3"))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+            SinkRecord broken = ((NonRetryableException) failure).record();
+            assertNotNull(broken, "the failure does not carry the change that cannot be landed");
+            assertEquals("2", broken.key(), "the failure carries the wrong change: " + broken.summary());
+            assertTrue(
+                    failure.getMessage().contains("amount"),
+                    "the failure does not say which column it is: " + failure.getMessage());
+            assertTrue(
+                    failure.getMessage().contains("not a number"),
+                    "the failure does not carry the value: " + failure.getMessage());
+        }
+        // the failed batch is rolled back: only the first row is there
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a value that cannot be converted is skipped when the policy is skip")
+    void aValueThatCannotBeConvertedIsSkipped(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        List<SinkRecord> reported = new ArrayList<>();
+        try (JdbcSinkWriter writer =
+                writer(database, (record, reason) -> reported.add(record), "error-policy", "skip")) {
+            writer.write(List.of(
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(2L, "second", "not a number", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "2"),
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "3")));
+        }
+        // the row whose value does not fit is skipped, the other one is written
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
+        assertEquals(1, reported.size(), "the skipped row was not reported: " + reported.size());
+        assertEquals(
+                "2",
+                reported.get(0).key(),
+                "the wrong row was reported: " + reported.get(0).summary());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
     @DisplayName("the row that is skipped is reported to the sink, so that it is not lost")
     void theSkippedRowIsReported(TestDatabases.Database database) throws Exception {
         assumeAvailable(database);

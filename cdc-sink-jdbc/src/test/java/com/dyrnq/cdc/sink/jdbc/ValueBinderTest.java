@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -143,9 +144,33 @@ class ValueBinderTest {
     @DisplayName("a value that does not fit is refused")
     void aValueThatDoesNotFit() {
         ValueBinder binder = new ValueBinder(new MysqlDialect());
-        assertThrows(
-                IllegalArgumentException.class,
+        ValueConversionException failure = assertThrows(
+                ValueConversionException.class,
                 () -> binder.bind(statement, 1, column(ColumnSchema.INT), null, "not a number"));
+        assertTrue(
+                failure.getMessage().contains("not a number"),
+                "the failure does not carry the value: " + failure.getMessage());
+        assertTrue(
+                failure.getMessage().contains("'c'"), "the failure does not carry the column: " + failure.getMessage());
+        assertEquals(ColumnSchema.INT, failure.targetType(), "the failure does not carry the type");
+    }
+
+    @Test
+    @DisplayName("a value that does not fit the type of the destination says which kind of failure it is")
+    void aValueThatDoesNotFitTheDestination() {
+        // The column of the source is a text and the column of the destination is a number: the
+        // mismatch of the schemas is not the fault of the value.
+        ValueBinder binder = new ValueBinder(new MysqlDialect());
+        ValueConversionException failure = assertThrows(
+                ValueConversionException.class,
+                () -> binder.bind(statement, 1, column(ColumnSchema.VARCHAR), column(ColumnSchema.INT), "abc"));
+        assertTrue(
+                failure.getMessage().contains(ColumnSchema.VARCHAR),
+                "the failure does not carry the type of the source: " + failure.getMessage());
+        assertTrue(
+                failure.getMessage().contains(ColumnSchema.INT),
+                "the failure does not carry the type of the destination: " + failure.getMessage());
+        assertEquals(ColumnSchema.VARCHAR, failure.sourceType(), "the failure does not carry the source type");
     }
 
     @Test

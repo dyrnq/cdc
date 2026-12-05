@@ -65,12 +65,13 @@ import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
  * letter.
  *
  * <p><b>A failure that is permanent</b>: a row that does not fit the destination (a value that is
- * too long, a constraint that is broken) fails in the same way on every attempt. The landing finds
- * it (the rows are written one by one when the batch fails) and throws a
- * {@link NonRetryableException} with it, so that the sink can apply its landing policy: it waits
- * for an operator or it writes the row to the dead letter and goes on with the rest of the batch.
- * A failure that is transient (the destination is down, a lock is held) is never classified as
- * permanent: the whole batch is retried, so that no row is lost.
+ * too long, a constraint that is broken, a value that cannot be converted to the type of the
+ * column) fails in the same way on every attempt. The landing finds it (the rows are written one
+ * by one when the batch fails) and throws a {@link NonRetryableException} with it, so that the
+ * sink can apply its landing policy: it waits for an operator or it writes the row to the dead
+ * letter and goes on with the rest of the batch. A failure that is transient (the destination is
+ * down, a lock is held) is never classified as permanent: the whole batch is retried, so that no
+ * row is lost.
  */
 public class JdbcSinkWriter implements SinkWriter {
 
@@ -531,7 +532,7 @@ public class JdbcSinkWriter implements SinkWriter {
             int index = 1;
             for (String key : plan.keyColumns) {
                 Object value = identity.get(index - 1);
-                binder.bind(statement, index, plan.source(key), plan.target(key), value);
+                bindValue(statement, index, key, plan.source(key), plan.target(key), value, action.record);
                 index++;
             }
             statement.executeUpdate();
@@ -657,12 +658,30 @@ public class JdbcSinkWriter implements SinkWriter {
                         // written again
                         throw e;
                     }
-                    LOG.log(Level.SEVERE, "The row is skipped: " + action.record.summary(), e);
-                    // the row is dropped: it is written to the dead letter, so that it is not lost
-                    skipped.onSkipped(action.record, e.getMessage());
+                    skipRow(action, e);
+                } catch (NonRetryableException e) {
+                    // The value of the row does not fit the column of the destination: the row
+                    // will never land, and it is skipped like a row that breaks a constraint.
+                    conn.rollback(savepoint);
+                    skipRow(action, e);
                 }
             }
         }
+    }
+
+    /**
+     * Skips a row that will never land.
+     *
+     * <p>The row is dropped on purpose, so it is reported to the sink: it is written to the dead
+     * letter, so that it is not lost.
+     *
+     * @param action  the change
+     * @param failure the failure of the row
+     */
+    private void skipRow(Action action, Exception failure) {
+        LOG.log(Level.SEVERE, "The row is skipped: " + action.record.summary(), failure);
+        // the row is dropped: it is written to the dead letter, so that it is not lost
+        skipped.onSkipped(action.record, failure.getMessage());
     }
 
     /**
@@ -701,6 +720,11 @@ public class JdbcSinkWriter implements SinkWriter {
                     }
                     // the failure is transient: the whole batch is written again
                     return e;
+                } catch (NonRetryableException e) {
+                    // The value of the row does not fit the column of the destination: it will
+                    // never land, and the sink has to know which change it is.
+                    conn.rollback(savepoint);
+                    return e;
                 }
             }
         } catch (SQLException e) {
@@ -725,7 +749,14 @@ public class JdbcSinkWriter implements SinkWriter {
         try (PreparedStatement statement = conn.prepareStatement(sql)) {
             int index = 1;
             for (String key : plan.keyColumns) {
-                binder.bind(statement, index, plan.source(key), plan.target(key), keyValue(action.record, key, plan));
+                bindValue(
+                        statement,
+                        index,
+                        key,
+                        plan.source(key),
+                        plan.target(key),
+                        keyValue(action.record, key, plan),
+                        action.record);
                 index++;
             }
             statement.executeUpdate();
@@ -744,8 +775,43 @@ public class JdbcSinkWriter implements SinkWriter {
         int index = 1;
         for (WriteColumn column : action.plan.columns) {
             Object value = column.technicalKey ? action.record.key() : row.get(column.valueKey());
-            binder.bind(statement, index, column.source, column.target, value);
+            bindValue(statement, index, column.name, column.source, column.target, value, action.record);
             index++;
+        }
+    }
+
+    /**
+     * Binds a value to a parameter of a statement.
+     *
+     * <p>A value that cannot be converted to the type of the column of the destination will never
+     * land: the conversion fails in the same way on every attempt. The failure is a permanent
+     * one, so that the sink applies its landing policy (it waits for an operator, or it writes
+     * the change to the dead letter and goes on with the rest of the batch) instead of retrying
+     * the batch for ever.
+     *
+     * @param statement the statement
+     * @param index     the index of the parameter
+     * @param column    the name of the column that is written
+     * @param source    the schema of the column of the source
+     * @param target    the schema of the column of the destination
+     * @param value     the value of the row
+     * @param record    the change the value belongs to
+     * @throws SQLException when the parameter cannot be bound
+     */
+    private void bindValue(
+            PreparedStatement statement,
+            int index,
+            String column,
+            ColumnSchema source,
+            ColumnSchema target,
+            Object value,
+            SinkRecord record)
+            throws SQLException {
+        try {
+            binder.bind(statement, index, source, target, value);
+        } catch (ValueConversionException e) {
+            // the value does not fit the column of the destination: the change cannot be landed
+            throw new NonRetryableException(record, e.getMessage(), e);
         }
     }
 

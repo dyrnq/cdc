@@ -10,7 +10,10 @@ import com.dyrnq.cdc.sink.jdbc.JdbcDialect;
 import com.dyrnq.cdc.sink.jdbc.JdbcSinkOptions;
 import com.dyrnq.cdc.sink.jdbc.JdbcSinkWriter;
 import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
+import com.dyrnq.cdc.sink.jdbc.ValueConversionException;
+import com.dyrnq.cdc.sink.jdbc.WriteColumn;
 import com.dyrnq.cdc.sink.jdbc.WritePlan;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
@@ -135,7 +138,7 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
         for (Action action : pending) {
             records.add(action.record);
         }
-        String data = CopyWriter.text(plan.columns, records);
+        String data = text(plan.columns, records);
         LOG.info("The rows are read with COPY: " + records.size() + " rows in " + staging);
         Savepoint batch = null;
         try {
@@ -166,6 +169,32 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
             String sql = dialect.upsertSql(qualified, plan.columnNames(), plan.keyColumns);
             throw locate(conn, sql, pending, e);
         }
+    }
+
+    /**
+     * Renders the rows of a batch in the text format of {@code COPY}.
+     *
+     * <p>The rows are rendered one by one, so that the row whose value does not fit the column of
+     * the destination is known: the change it carries is the one that cannot be landed.
+     *
+     * @param columns the columns that are written
+     * @param records the changes, in the order of the binlog
+     * @return the text that is given to {@code COPY}
+     * @throws NonRetryableException when a value of a row does not fit the column of the
+     *                               destination
+     */
+    private String text(List<WriteColumn> columns, List<SinkRecord> records) {
+        StringBuilder sb = new StringBuilder();
+        for (SinkRecord record : records) {
+            try {
+                CopyWriter.appendRow(sb, columns, record);
+            } catch (ValueConversionException e) {
+                // The value of the row does not fit the column of the destination: the change
+                // will never land, and the sink has to know which change it is.
+                throw new NonRetryableException(record, e.getMessage(), e);
+            }
+        }
+        return sb.toString();
     }
 
     /**

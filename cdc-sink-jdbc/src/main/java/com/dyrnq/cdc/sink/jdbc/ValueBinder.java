@@ -38,6 +38,10 @@ public class ValueBinder {
     /**
      * Binds one value.
      *
+     * <p>A value that does not fit the type of the column is refused with a
+     * {@link ValueConversionException}: the conversion fails in the same way on every attempt, so
+     * the change will never land and the landing has to say so.
+     *
      * @param statement the statement
      * @param index     the index of the parameter
      * @param source    the schema of the column of the source
@@ -45,6 +49,7 @@ public class ValueBinder {
      *                  destination has no such column (the source decides then)
      * @param value     the value of the row
      * @throws SQLException when the parameter cannot be bound
+     * @throws ValueConversionException when the value does not fit the type of the column
      */
     public void bind(PreparedStatement statement, int index, ColumnSchema source, ColumnSchema target, Object value)
             throws SQLException {
@@ -53,6 +58,29 @@ public class ValueBinder {
             statement.setNull(index, jdbcType(column));
             return;
         }
+        try {
+            bindValue(statement, index, source, column, value);
+        } catch (IllegalArgumentException e) {
+            // The value does not fit the type of the column: the change will never land. The
+            // failure is permanent, so that the landing does not retry it for ever.
+            throw new ValueConversionException(
+                    column.name(), source == null ? null : source.type(), column.type(), value, e);
+        }
+    }
+
+    /**
+     * Binds one value that is not null.
+     *
+     * @param statement the statement
+     * @param index     the index of the parameter
+     * @param source    the schema of the column of the source
+     * @param column    the schema of the column the value is bound to
+     * @param value     the value of the row
+     * @throws SQLException when the parameter cannot be bound
+     */
+    private void bindValue(
+            PreparedStatement statement, int index, ColumnSchema source, ColumnSchema column, Object value)
+            throws SQLException {
         switch (column.type()) {
             case ColumnSchema.TINYINT:
             case ColumnSchema.SMALLINT:
