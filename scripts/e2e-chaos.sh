@@ -127,6 +127,11 @@ COLUMNS="id,order_no,amount,qty,note"
 FAILED=0
 PIDS=()
 
+# Whether the loop of the faults of the source ended the way it has to end (the time of the run is
+# over or the run asked for it). It is a global on purpose: the trap that releases the fault runs
+# when the loop is over, and a local of the function would be out of scope by then.
+FAULT_LOOP_ENDED=0
+
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 pass() { printf '\033[1;32m  PASS\033[0m %s\n' "$*"; }
@@ -469,9 +474,22 @@ fault_loop() {
   local end=$(( $(date +%s) + DURATION ))
   local count=0 partition=0 timeout=0 latency=0 bandwidth=0 restart=0
   : > "$WORK/faults.stats"
-  while [ "$(date +%s)" -lt "$end" ]; do
+  # The fault is taken off when the loop ends, whatever happened: a fault that stays behind breaks
+  # the source for the whole rest of the run (the capture cannot read the binlog any more, and the
+  # run fails for a reason that has nothing to do with the capture).
+  #
+  # The loop that dies on its own is reported: the run is then without the faults it was supposed
+  # to inject, and it is not conclusive. The run that asks the loop to stop (the file) and the
+  # loop that ends because its time is over are not deaths.
+  trap 'fault_release "$FAULT_PROXY"; [ "$FAULT_LOOP_ENDED" = "1" ] || [ -f "$WORK/stop-faults" ] \
+    || chaos_log "fault-loop-died" "the loop of the faults of the source stopped before the end of the run: the run is not conclusive"' EXIT
+  # A signal ends the loop the way it ends on its own, so that the fault is taken off in that
+  # case as well.
+  trap 'exit 0' TERM INT
+  while [ "$(date +%s)" -lt "$end" ] && [ ! -f "$WORK/stop-faults" ]; do
     sleep $(( FAULT_MIN + RANDOM % (FAULT_MAX - FAULT_MIN + 1) ))
     [ "$(date +%s)" -lt "$end" ] || break
+    [ -f "$WORK/stop-faults" ] && break
 
     local type="${FAULT_TYPES[$(( count % ${#FAULT_TYPES[@]} ))]}"
     count=$(( count + 1 ))
@@ -499,6 +517,7 @@ fault_loop() {
   done
   printf 'faults=%s\nfault_partition=%s\nfault_timeout=%s\nfault_latency=%s\nfault_bandwidth=%s\nfault_restart=%s\n' \
     "$count" "$partition" "$timeout" "$latency" "$bandwidth" "$restart" > "$WORK/faults.stats"
+  FAULT_LOOP_ENDED=1
 }
 
 # The container of the source: the first one of the images of MySQL that run on the machine.
@@ -762,7 +781,14 @@ kill -TERM "$CHAOS_PID" 2>/dev/null || true
 # again
 kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
 wait "$WATCHDOG_PID" 2>/dev/null || true
-[ -n "${FAULT_PID:-}" ] && kill -TERM "$FAULT_PID" 2>/dev/null || true
+# The loop of the faults is asked to stop before it is killed: it takes the fault off the proxy
+# when it ends, and the run has to know that it ended the way it has to end (the file is the
+# mark of a stop that was asked for, a death of the loop is reported in the chaos log).
+if [ -n "${FAULT_PID:-}" ]; then
+  touch "$WORK/stop-faults"
+  kill -TERM "$FAULT_PID" 2>/dev/null || true
+  wait "$FAULT_PID" 2>/dev/null || true
+fi
 
 # the status of the two replicas, before they are stopped
 curl -s --max-time 5 "localhost:$PORT_A/status" > "$WORK/status-a.json" 2>/dev/null || true

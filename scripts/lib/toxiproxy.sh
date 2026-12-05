@@ -55,9 +55,38 @@ toxiproxy_api() {
   fi
 }
 
+# The same call, but it does not fail the caller: toxiproxy_call <method> <path> [body]
+#
+# The answer of the API is echoed (like toxiproxy_api does). The API of the toxiproxy does not
+# always answer: the proxy is busy when it carries the stream of the source, and a call that does
+# not answer must not take the caller down with it. The call is tried again, and it gives up
+# quietly when it does not answer.
+#
+# It matters for the faults: a fault that is injected and not released breaks the source for the
+# whole rest of the run (the capture cannot read the binlog any more), and the run then fails for
+# a reason that has nothing to do with the capture. The caller that gives up has to leave the
+# proxy as it found it.
+toxiproxy_call() {
+  local _attempt out=""
+  for _attempt in 1 2 3; do
+    # the call is in the condition of the "if": a call that does not answer must not stop the
+    # shell of the caller
+    if out=$(toxiproxy_api "$@"); then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 1
+  done
+  return 0
+}
+
 # Whether the API of the toxiproxy answers: toxiproxy_running
+#
+# The probe is a single call with a short timeout: it is asked whether the toxiproxy is there,
+# and a toxiproxy that is not there must not slow the run down with the retries of the calls
+# that change something.
 toxiproxy_running() {
-  [ -n "$(toxiproxy_api GET /version)" ]
+  [ -n "$(curl -s --max-time 3 "http://${TOXIPROXY_API}/version" 2>/dev/null)" ]
 }
 
 # Starts the toxiproxy of the run: toxiproxy_start
@@ -125,7 +154,7 @@ toxiproxy_prepare() {
 # that run at the same time never fight for a port. The port is echoed.
 proxy_create() {
   local name="$1" host="$2" port="$3"
-  toxiproxy_api POST /proxies \
+  toxiproxy_call POST /proxies \
     "{\"name\":\"$name\",\"listen\":\"127.0.0.1:0\",\"upstream\":\"$host:$port\",\"enabled\":true}" \
     | python3 -c '
 import json, sys
@@ -138,7 +167,7 @@ except Exception:
 
 # Removes the proxy of a server: proxy_delete <name>
 proxy_delete() {
-  toxiproxy_api DELETE "/proxies/$1" >/dev/null
+  toxiproxy_call DELETE "/proxies/$1" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -184,23 +213,23 @@ fault_inject_one() {
     [ -n "$name" ] || continue
     case "$type" in
       partition)
-        toxiproxy_api POST "/proxies/$name" '{"enabled":false}' >/dev/null
+        toxiproxy_call POST "/proxies/$name" '{"enabled":false}' >/dev/null
         ;;
       timeout)
         # The connection dies a few seconds after it is made: the client loses its connection in
         # the middle of the stream, and every connection it makes afterwards dies in the same
         # way (the handshake does not finish either).
-        toxiproxy_api POST "/proxies/$name/toxics" \
+        toxiproxy_call POST "/proxies/$name/toxics" \
           "{\"name\":\"$toxic\",\"type\":\"timeout\",\"stream\":\"downstream\",\"toxicity\":1.0,\"attributes\":{\"timeout\":${FAULT_TIMEOUT_MS:-3000}}}" \
           >/dev/null
         ;;
       latency)
-        toxiproxy_api POST "/proxies/$name/toxics" \
+        toxiproxy_call POST "/proxies/$name/toxics" \
           "{\"name\":\"$toxic\",\"type\":\"latency\",\"stream\":\"downstream\",\"toxicity\":1.0,\"attributes\":{\"latency\":${FAULT_LATENCY_MS:-2000},\"jitter\":0}}" \
           >/dev/null
         ;;
       bandwidth)
-        toxiproxy_api POST "/proxies/$name/toxics" \
+        toxiproxy_call POST "/proxies/$name/toxics" \
           "{\"name\":\"$toxic\",\"type\":\"bandwidth\",\"stream\":\"downstream\",\"toxicity\":1.0,\"attributes\":{\"rate\":${FAULT_RATE_KB:-32}}}" \
           >/dev/null
         ;;
@@ -209,13 +238,16 @@ fault_inject_one() {
 }
 
 # The fault is over: fault_release <proxy> [<proxy>...]
+#
+# The fault is always taken off, even when the API of the proxy does not answer: a fault that
+# stays behind breaks the source for the whole rest of the run.
 fault_release() {
   local name
   for name in "$@"; do
     [ -n "$name" ] || continue
-    toxiproxy_api DELETE "/proxies/$name/toxics/cut" >/dev/null
-    toxiproxy_api DELETE "/proxies/$name/toxics/slow" >/dev/null
-    toxiproxy_api POST "/proxies/$name" '{"enabled":true}' >/dev/null
+    toxiproxy_call DELETE "/proxies/$name/toxics/cut" >/dev/null
+    toxiproxy_call DELETE "/proxies/$name/toxics/slow" >/dev/null
+    toxiproxy_call POST "/proxies/$name" '{"enabled":true}' >/dev/null
   done
 }
 

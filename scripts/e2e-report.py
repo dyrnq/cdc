@@ -363,6 +363,10 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
     if deaths:
         problems.append(
             "%d replica(s) died on their own: a capture must not give up on its own" % deaths)
+    if any(action == "fault-loop-died" for action, _ in events):
+        problems.append(
+            "the loop of the faults of the source died: the run is without the faults it was"
+            " supposed to inject, and it is not conclusive")
     if schema_changes and ddl_seen < schema_changes:
         problems.append(
             "the sink saw %d DDL message(s) but %d schema change(s) were made" % (ddl_seen, schema_changes))
