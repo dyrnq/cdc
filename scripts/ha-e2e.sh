@@ -22,6 +22,8 @@
 #      the backend any more) the standby takes over as well: the lease of the backend bounds the
 #      wait;
 #   5. when the leader is stopped gracefully (SIGTERM) the standby takes over within a second;
+#   5b. with the backend of zookeeper, which watches the nodes of the election, the standby is told
+#      that the lock changed and it checks it at once, without waiting for its poll;
 #   6. no row is lost and no row is delivered out of order across the failover;
 #   7. the offset of a stream is stored under its identity, and not under the address of the
 #      source.
@@ -900,6 +902,17 @@ fi
 log "stopping the leader gracefully (SIGTERM)"
 # the leader is the replica that took over from the frozen one
 CURRENT_LEADER_PID=$RESTARTED_PID
+# the log of the replica that takes over: the backends that tell the change of the lock write a
+# line in it, so the number of the lines tells whether the takeover was immediate
+if [ "$FROZEN_PORT" = "$PORT_A" ]; then
+  TAKEOVER_LOG="$WORK/a.log"
+else
+  TAKEOVER_LOG="$WORK/b.log"
+fi
+NOTIFIED_BEFORE=0
+if [ -f "$TAKEOVER_LOG" ]; then
+  NOTIFIED_BEFORE=$(grep -c "the capture checks the lock at once" "$TAKEOVER_LOG" || true)
+fi
 START=$(date +%s)
 kill -TERM "$CURRENT_LEADER_PID"
 
@@ -916,6 +929,21 @@ if [ -n "$TOOK" ]; then
   pass "the other replica took over after ${TOOK}s"
 else
   fail "the other replica did not take over"
+fi
+
+# The backend of ZooKeeper watches the nodes of the election, so the standby is told that the
+# lock changed and it checks it at once, without waiting for its poll. The other backends cannot
+# tell a change: they keep the poll, and nothing is written about it in their log.
+if [ "$ELECTOR" = "zookeeper" ]; then
+  NOTIFIED_AFTER=0
+  if [ -f "$TAKEOVER_LOG" ]; then
+    NOTIFIED_AFTER=$(grep -c "the capture checks the lock at once" "$TAKEOVER_LOG" || true)
+  fi
+  if [ "$NOTIFIED_AFTER" -gt "$NOTIFIED_BEFORE" ]; then
+    pass "the standby was told that the lock changed and it checked it at once"
+  else
+    fail "the standby was not told that the lock changed ($NOTIFIED_BEFORE -> $NOTIFIED_AFTER)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

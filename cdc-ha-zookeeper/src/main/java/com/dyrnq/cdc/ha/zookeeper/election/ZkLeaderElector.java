@@ -6,11 +6,14 @@ import java.util.logging.Logger;
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.curator.framework.imps.CuratorFrameworkState;
 import org.apache.zookeeper.CreateMode;
+import org.apache.zookeeper.WatchedEvent;
+import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.data.ACL;
 import com.dyrnq.cdc.ha.zookeeper.ZkAclException;
 import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
+import com.dyrnq.cdc.spi.ha.LeaderElectorListener;
 import com.dyrnq.cdc.spi.ha.LeadershipLock;
 
 /**
@@ -35,6 +38,12 @@ import com.dyrnq.cdc.spi.ha.LeadershipLock;
  *         there and that no other candidate has a lower sequence number;</li>
  *     <li>on a shutdown {@link #release()} gives the leadership back, so a standby takes over.</li>
  * </ol>
+ *
+ * <p><b>The change of the candidates is watched</b>: ZooKeeper watches the nodes of the election,
+ * and the election tells its listener when a candidate joins or leaves. The capture does not have to
+ * wait for its next poll to notice that the leadership was given back, so a standby takes over at
+ * once. The poll stays the safety net: the notification is only a hint, and the capture reads the
+ * real state of the election when it wakes up.
  *
  * <p><b>The lease</b>: the node is ephemeral, so it disappears together with the session of the
  * client. A crashed leader therefore releases the leadership without any cleanup — but only when
@@ -90,6 +99,17 @@ public class ZkLeaderElector implements LeaderElector {
     private volatile String myNode;
 
     private volatile boolean leader;
+
+    /**
+     * The listener that is told when the candidates of the election change ({@code null} when
+     * nobody listens).
+     */
+    private volatile LeaderElectorListener listener;
+
+    /**
+     * Whether the election is closed: the watch of the candidates is not armed again then.
+     */
+    private volatile boolean closed = false;
 
     public ZkLeaderElector(CuratorFramework client, String electionPath, String sourceId, List<ACL> acl) {
         this(client, electionPath, sourceId, acl, "");
@@ -233,6 +253,26 @@ public class ZkLeaderElector implements LeaderElector {
     }
 
     /**
+     * Registers the listener that is told when the candidates of the election change.
+     *
+     * <p>The candidates are the nodes of the election, and ZooKeeper watches them: the watch is
+     * attached to the read of the candidates, so the capture is told as soon as a candidate joins
+     * or leaves - the takeover of a leader that stopped gracefully does not wait for the next poll
+     * then.
+     *
+     * <p>The notification is a hint: the capture reads the real state of the election when it
+     * wakes up, and the poll renews the watch all the same (a watch of ZooKeeper is one-shot).
+     *
+     * @param listener the listener
+     * @return whether the backend tells the changes of the election
+     */
+    @Override
+    public boolean addListener(LeaderElectorListener listener) {
+        this.listener = listener;
+        return true;
+    }
+
+    /**
      * The lease of the leadership: the timeout of the session of the ensemble.
      *
      * <p>The node of the candidate is ephemeral: it disappears with the session of the client, and
@@ -278,6 +318,8 @@ public class ZkLeaderElector implements LeaderElector {
 
     @Override
     public void close() {
+        this.closed = true;
+        this.listener = null;
         release();
         if (client.getState() != CuratorFrameworkState.STOPPED) {
             client.close();
@@ -335,7 +377,66 @@ public class ZkLeaderElector implements LeaderElector {
      * @throws Exception when the candidates cannot be read
      */
     private List<String> children() throws Exception {
-        return client.getChildren().forPath(electionPath);
+        // The watch is attached to the read: the candidates are read and their change is watched
+        // in one go. A watch of ZooKeeper is one-shot, so the next read watches again - the poll
+        // reads them anyway, and a notification that is lost costs one interval of the poll.
+        return client.getChildren()
+                .usingWatcher((Watcher) this::candidatesChanged)
+                .forPath(electionPath);
+    }
+
+    /**
+     * The candidates of the election changed: a candidate joined or left, so the leadership may
+     * have been taken or given back.
+     *
+     * <p>The listener wakes the capture up, and the capture reads the real state of the election.
+     * The notification itself decides nothing: it can be repeated, out of order or lost.
+     *
+     * @param event the event of the change
+     */
+    private void candidatesChanged(WatchedEvent event) {
+        if (this.closed) {
+            return;
+        }
+        // A watch of ZooKeeper is one-shot: it is armed again, so that the next change is told as
+        // well. The read is what arms the watch.
+        watchAgain();
+        LeaderElectorListener l = this.listener;
+        if (l == null) {
+            return;
+        }
+        try {
+            l.electionChanged("the candidates of the election joined or left (" + event.getType() + ")");
+        } catch (Exception e) {
+            // The listener must not break the watch: the capture reads the state of the election
+            // all the same, and the next read watches the candidates again.
+            LOG.log(Level.FINE, "Failed to tell that the candidates of " + electionPath + " changed", e);
+        }
+    }
+
+    /**
+     * Arms the watch of the candidates again.
+     *
+     * <p>It happens on a thread of its own: the event thread of the client must not wait for the
+     * ensemble (it delivers the other events, the end of the session among them).
+     */
+    private void watchAgain() {
+        Thread t = new Thread(this::watchTheCandidates, "cdc-ha-zk-watch");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Reads the candidates and arms the watch of their change.
+     */
+    private void watchTheCandidates() {
+        try {
+            children();
+        } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
+            // the root of the election does not exist (yet): the next read arms the watch again
+        } catch (Exception e) {
+            LOG.log(Level.FINE, "Failed to watch the candidates of " + electionPath + ": " + e.getMessage());
+        }
     }
 
     /**

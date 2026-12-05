@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.zookeeper.data.ACL;
 import org.junit.jupiter.api.AfterAll;
@@ -148,6 +150,32 @@ class ZkLeaderElectorTest {
             // the node is gone (the session expired): the leadership is lost
             leader.release();
             assertFalse(leader.verify());
+        }
+    }
+
+    @Test
+    @DisplayName("the change of the candidates is told to the listener")
+    void theChangeOfTheCandidatesIsTold() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        CountDownLatch told = new CountDownLatch(1);
+        AtomicReference<String> reason = new AtomicReference<>();
+        try (ZkLeaderElector leader = elector();
+                ZkLeaderElector standby = elector()) {
+            assertTrue(leader.tryAcquire());
+            assertFalse(standby.tryAcquire());
+            assertTrue(
+                    standby.addListener(r -> {
+                        reason.set(r);
+                        told.countDown();
+                    }),
+                    "the backend does not tell the changes of the election");
+
+            // the leader gives the leadership back: the candidates of the election change
+            leader.release();
+
+            assertTrue(told.await(30, TimeUnit.SECONDS), "the listener was not told that the candidates changed");
+            assertTrue(reason.get().contains("candidates"), "the reason has to tell what changed: " + reason.get());
         }
     }
 }

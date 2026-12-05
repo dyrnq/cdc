@@ -57,6 +57,28 @@ public interface LeaderElector extends Closeable {
     String type();
 
     /**
+     * Registers the listener that is told when the state of the election changes.
+     *
+     * <p>The backends that can watch their election (the one of zookeeper watches the nodes of the
+     * election) notify the listener as soon as something changes, so that the capture does not
+     * have to wait for its next poll to notice that the leadership was taken or given back. The
+     * other backends cannot tell a change, so the capture polls them.
+     *
+     * <p>The notification is only a hint: the capture reads the real state of the election when it
+     * wakes up, so a notification that is repeated, out of order or lost does not change the role
+     * of the process. The poll stays the safety net.
+     *
+     * <p>The default registers nothing and tells that the backend cannot notify: the capture then
+     * polls, as it did before.
+     *
+     * @param listener the listener
+     * @return whether the backend tells the changes of the election
+     */
+    default boolean addListener(LeaderElectorListener listener) {
+        return false;
+    }
+
+    /**
      * The lease of the leadership: how long the leadership of this backend survives without a
      * renewal.
      *

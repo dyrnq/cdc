@@ -170,6 +170,23 @@ public class CaptureService implements LifecycleBean {
 
     private volatile Thread haHeartbeatThread;
 
+    /**
+     * The signal that wakes the election loop up when the state of the election changes.
+     *
+     * <p>The backends that can watch their election tell the capture when the leadership was taken
+     * or given back, and the loop checks the lock at once instead of waiting for its next poll.
+     * The poll stays the safety net.
+     */
+    private final ElectionSignal electionSignal = new ElectionSignal();
+
+    /**
+     * Whether the backend of the election tells the changes of the lock.
+     *
+     * <p>When it does, the capture checks the lock as soon as it is told that it changed, and it
+     * does not have to wait for the next poll. When it does not, the capture polls.
+     */
+    private volatile boolean electionNotifies = false;
+
     private volatile String startOffsetDesc = "";
 
     private volatile String sourceId = "";
@@ -354,6 +371,11 @@ public class CaptureService implements LifecycleBean {
                         sourceConfig.getUsername(),
                         sourceConfig.getPassword(),
                         SpiOptions.namespace(props, HA_OPTIONS)));
+        // The backends that can watch their election tell the capture when the state of the lock
+        // changes: the loop checks it at once instead of waiting for its next poll. The poll stays
+        // the safety net, and the notification decides nothing: the loop reads the real state of
+        // the election when it wakes up.
+        listenToTheElection(this.election);
         // The lease of the leadership has to be renewed in time: a lease that is shorter than the
         // interval of the capture expires before it is renewed, and the capture loses the
         // leadership over and over again.
@@ -383,7 +405,36 @@ public class CaptureService implements LifecycleBean {
         this.haHeartbeatThread = h;
         h.start();
         LOG.info("capture started in HA mode: lock=" + lockName + " stream=" + sourceId + " offsetStore="
-                + this.offsetStore.type() + " elector=" + config.ha.effectiveElector());
+                + this.offsetStore.type() + " elector=" + config.ha.effectiveElector()
+                + (electionNotifies ? " (the changes of the lock are told at once)" : ""));
+    }
+
+    /**
+     * Listens to the election: the backend tells the capture when the state of the lock changes.
+     *
+     * <p>The backends that can watch their election (the one of zookeeper watches the nodes of the
+     * election) tell it as soon as something changes, so that the loop checks the lock at once
+     * instead of waiting for its next poll. The other backends cannot tell a change: they keep the
+     * poll, and the capture waits for it as it did before.
+     *
+     * @param election the election
+     */
+    void listenToTheElection(LeaderElector election) {
+        boolean notified = election.addListener(reason -> {
+            LOG.info("The election changed (" + reason + "), the capture checks the lock at once");
+            electionSignal.signal();
+        });
+        this.electionNotifies = notified;
+    }
+
+    /**
+     * Waits for a change of the election, or for the time of the poll to be over.
+     *
+     * @param timeoutMs how long the wait lasts when nothing happens
+     * @return whether a change was told while the wait lasted
+     */
+    boolean awaitTheElectionChange(long timeoutMs) {
+        return electionSignal.await(timeoutMs);
     }
 
     /**
@@ -393,6 +444,12 @@ public class CaptureService implements LifecycleBean {
      * election: the heartbeat can find out that the leadership was lost (the lease was taken over)
      * while the loop is busy, and the pipeline has to be torn down in that case. The role of the
      * capture is the one that says whether the pipeline runs.
+     *
+     * <p>The loop waits on the {@link ElectionSignal} instead of sleeping: a backend that tells
+     * that the state of the election changed wakes the loop up, and the lock is checked at once
+     * instead of one poll later. The wait is bounded by the interval of the poll all the same, so
+     * a backend that cannot tell anything (or a notification that is lost) costs one poll interval
+     * and nothing more.
      */
     private void haLoop() {
         while (running.get()) {
@@ -411,7 +468,7 @@ public class CaptureService implements LifecycleBean {
                         becomeStandby();
                         continue;
                     }
-                    sleepQuietly(config.ha.leaseCheckInterval);
+                    awaitTheElectionChange(config.ha.leaseCheckInterval);
                 } else {
                     // Every attempt of the election is counted and dated: the operator has to see
                     // that the process tries, and when it tried for the last time.
@@ -424,7 +481,7 @@ public class CaptureService implements LifecycleBean {
                         // before are forgotten: they are not the state of this process any more.
                         this.phase = CapturePhase.WAITING;
                         forgetTheTakeoverFailures();
-                        sleepQuietly(config.ha.retryInterval);
+                        awaitTheElectionChange(config.ha.retryInterval);
                     }
                 }
             } catch (Exception e) {
@@ -433,7 +490,7 @@ public class CaptureService implements LifecycleBean {
                 // standby that simply waits.
                 noteTheElectionFailure(e);
                 LOG.log(Level.WARNING, "Error in the election loop: " + e.getMessage(), e);
-                sleepQuietly(config.ha.retryInterval);
+                awaitTheElectionChange(config.ha.retryInterval);
             }
             if (Thread.currentThread().isInterrupted()) {
                 break;
@@ -2400,6 +2457,10 @@ public class CaptureService implements LifecycleBean {
         // the takeovers that failed in a row: they are the reason why a standby is not ready
         ha.put("takeoverFailures", takeoverFailures.get());
         ha.put("takeoverError", takeoverError);
+        // whether the backend of the election tells the changes of the lock: when it does, the
+        // capture checks the lock as soon as it is told that it changed, and it does not wait for
+        // the next poll
+        ha.put("notifiesChanges", electionNotifies);
         return ha;
     }
 

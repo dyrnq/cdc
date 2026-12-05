@@ -582,8 +582,8 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.ha.elector`                                | empty                    | the implementation of the leader election: `jdbc` (the advisory lock of a JDBC database), `zookeeper` (the ephemeral nodes), `redis` (a lease on a key) or any other Java SPI implementation; empty = no election, the HA mode is off; the backends are add-on jars in `lib/` |
 | `cdc.capture.ha.lock-name`                              | empty                    | the name of the lock; empty means `cdc-capture:<stream-id>`, derived from the identity of the stream                                                                       |
 | `cdc.capture.ha.options.*`                              | —                        | the options of the leader election, they depend on the implementation                                                                                                    |
-| `cdc.capture.ha.retry-interval`                         | `5000`                   | how often a standby tries to take the lock (ms)                                                                                                                            |
-| `cdc.capture.ha.lease-check-interval`                   | `5000`                   | how often the leader verifies that it still holds the lock (ms)                                                                                                           |
+| `cdc.capture.ha.retry-interval`                         | `5000`                   | how often a standby tries to take the lock (ms); it is the fallback of the backends that tell the change of the lock themselves (the ZooKeeper one)                                                                        |
+| `cdc.capture.ha.lease-check-interval`                   | `5000`                   | how often the leader verifies that it still holds the lock (ms); it is the fallback of the backends that tell the change of the lock themselves (the ZooKeeper one)                                                                |
 
 ### sink (`cdc.sink.*`)
 
@@ -1099,10 +1099,18 @@ before. The connection to the ensemble can be encrypted as well (`tls: true`). S
 [the security of the connection](#security-of-the-connection-tls-and-acl).
 
 **The failover of ZooKeeper is slower.** The ephemeral node only disappears when the session of the
-dead leader expires, so the takeover takes `session-timeout-ms` (10s by default) plus the
-`retry-interval` of the standby — about 12-15s, against about 1s for the named lock of MySQL. The
-correctness does not depend on it (the epoch fencing still holds): the cost is a longer downtime and
-a few duplicates around the switch (at-least-once, the sink is idempotent).
+dead leader expires, so the takeover takes `session-timeout-ms` (10s by default) — about 10-12s,
+against about 1s for the named lock of MySQL. The correctness does not depend on it (the epoch
+fencing still holds): the cost is a longer downtime and a few duplicates around the switch
+(at-least-once, the sink is idempotent).
+
+A leader that stops **gracefully** is a different case: its node is deleted at once, and the
+ZooKeeper backend tells the standby that the candidates changed, so the standby takes over
+immediately instead of waiting for its `retry-interval` (see
+[the change of the lock is told at once](#the-change-of-the-lock-is-told-at-once)). The same is
+true of a leader that crashes: the node of the dead leader disappears when its session expires, and
+the standby is told at that moment. The `retry-interval` is the fallback, for the case where the
+notification does not come.
 
 ### The Redis alternative
 
@@ -1152,7 +1160,28 @@ fencing still holds): the cost is a longer downtime and a few duplicates around 
 | | --------------------------------- | ----------------------------------------- |
 | the named lock of MySQL            | the connection breaks              | ~1s                                       |
 | the lease of Redis                 | the lease expires                  | `lease-ms` + `retry-interval` (≈10-15s)  |
-| the ephemeral nodes of ZooKeeper   | the session expires               | `session-timeout-ms` + `retry-interval` (≈12-15s) |
+| the ephemeral nodes of ZooKeeper   | the session expires               | `session-timeout-ms` (≈10-12s)           |
+
+### The change of the lock is told at once
+
+The poll is not the only way the capture learns that the state of the lock changed. The backends
+that can watch their election **tell** the capture when it changes, and the capture checks the lock
+at once instead of waiting for its next poll:
+
+- the **ZooKeeper** backend watches the nodes of the election. A candidate that joins or leaves is
+  told at once, so a standby takes over the leadership of a leader that stopped gracefully
+  immediately, and a leader whose node is gone notices it immediately;
+- the **JDBC** and the **Redis** backends cannot tell a change, so they keep the poll. It costs
+  them nothing: the named lock of MySQL is released as soon as the connection breaks (the session
+  of the database is closed by the server), and the lease of Redis is renewed by the poll itself.
+
+The notification **decides nothing**: the capture reads the real state of the election when it wakes
+up, so a notification that is repeated, out of order or lost does not change the role of the
+process. The poll stays the safety net — a notification that never comes only costs the delay of one
+poll interval.
+
+The status tells which of the two the process has: `ha.notifiesChanges` is `true` when the backend
+tells the changes of the lock.
 
 ### The configuration
 
@@ -1324,7 +1353,9 @@ failing is not ready: it is not waiting for a leader, it is broken (see
   offset yet → the new leader replays it. The duplicates are removed by the idempotent upsert of
   the sink (by primary key);
 - **a duplicate window of at most `lease-check-interval`**: a leader that has lost the lock can
-  still deliver for up to one lease check — keep the interval small (the default is 5s);
+  still deliver for up to one lease check — keep the interval small (the default is 5s). The
+  backends that tell the change of the lock themselves (the ZooKeeper one) shrink that window: the
+  leader is told that it lost the lock at the moment it happens;
 - **the batches of a term that lost the leadership are not delivered**: every leadership term gets
   its own queue, and the batches that were still waiting in it are dropped when the term ends — the
   new leader replays them from the shared offset. Without that, the new term would deliver the
@@ -1569,7 +1600,7 @@ by hand (the shade plugin only merges them *within* one fat jar).
 | SPI                | Interface                                                                          | What an implementation has to do                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | offset storage     | `OffsetStore` (`load` / `save` / `beginTerm` / `beginTerm(lock)` / `type` / `shared`) | keep the offset; a **shared** one bumps a fencing token and rejects the write of a replaced leader |
-| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release` / `lock`)        | hand out the leadership to **at most one** process and release it automatically when the holder dies |
+| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release` / `lock`)        | hand out the leadership to **at most one** process and release it automatically when the holder dies; `addListener` is optional and tells the capture when the state of the lock changes |
 | message queue      | `MqProducer` / `MqConsumer` (`send` / `poll` / `commit` / `subscribe` / ...)        | carry the messages of the CDC topic space: the topic, the key, the headers and the body               |
 | landing            | `SinkWriter` (`write` / `flush` / `close`)                                          | land the changes in the destination (a database, an index, a lake table)                             |
 
@@ -2894,9 +2925,8 @@ log of the `log` landing, which the end-to-end test parses.
    shows up as "I changed the code but the behaviour did not change".
 8. **The failover of the ZooKeeper election is slower than the one of the JDBC backend**: the
    ephemeral node of the dead leader only disappears when its session expires, so the takeover takes
-   `session-timeout-ms` (10s by default) plus the `retry-interval` of the standby — about 12-15s
-   against about 1s for the named lock of MySQL. The correctness is not affected (the epoch fencing
-   still holds), the downtime is.
+   `session-timeout-ms` (10s by default) — about 10-12s against about 1s for the named lock of
+   MySQL. The correctness is not affected (the epoch fencing still holds), the downtime is.
 9. **The backends of the HA mode are not in the fat jar**: the capture jar ships the file offset
    storage and no election, so `offset-store=jdbc` / `ha.elector=jdbc` only work when
    `cdc-ha-jdbc.jar` is in the `lib/` directory next to the jar (and the launcher is used to put it
