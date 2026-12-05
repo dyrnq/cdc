@@ -547,6 +547,12 @@ A charset that the JVM does not know (the obsolete ones: `armscii8`, `dec8`, `hp
 `swe7`, `geostd8`) is decoded as UTF-8, and the capture warns that the text of such a column may
 be mangled.
 
+**The value of an ENUM or of a SET.** The binlog holds an index (an ENUM) or a bit mask (a SET), so
+the capture translates it back into the text of the candidate value, read from the source. The text
+is the one of the source, spaces included: MySQL keeps the leading space of a candidate value
+(`ENUM(' new ')` holds the value `" new"`), so the published value is `" new"` and not `"new"`. A
+destination that holds another text holds another value than the source.
+
 ---
 
 ## Configuration

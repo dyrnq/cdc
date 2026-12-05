@@ -543,6 +543,9 @@ public class TableSchemaCache implements Closeable {
         String body = columnType.substring(open + 1, close);
         StringBuilder current = new StringBuilder();
         boolean inQuote = false;
+        // The value of the candidate comes from a quoted literal: the spaces that are inside the
+        // quotes are part of it (MySQL keeps them), the ones that are outside are decoration
+        boolean quoted = false;
         // The previous candidate value is already closed (a closing quote was seen),
         // waiting for the separator or the end
         boolean closed = false;
@@ -569,19 +572,43 @@ public class TableSchemaCache implements Closeable {
             }
             if (c == '\'') {
                 inQuote = true;
+                quoted = true;
+                // what is written before the opening quote is not part of the value
+                current.setLength(0);
                 continue;
             }
             if (c == ',') {
-                values.add(current.toString().trim());
+                values.add(candidate(current, quoted));
                 current.setLength(0);
+                quoted = false;
                 closed = false;
+                continue;
+            }
+            if (quoted) {
+                // the value is closed: what is written outside the quotes is not part of it
                 continue;
             }
             current.append(c);
         }
         if (closed || current.length() > 0) {
-            values.add(current.toString().trim());
+            values.add(candidate(current, quoted));
         }
         return values;
+    }
+
+    /**
+     * The candidate value of an ENUM / SET.
+     *
+     * <p>When the value comes from a quoted literal, the spaces that are inside the quotes are
+     * part of it: MySQL keeps them ({@code ENUM(' new ')} holds the value {@code " new"}), so
+     * they have to reach the destination as they are. When it does not, the spaces around it are
+     * only the decoration of the type.
+     *
+     * @param value  the text of the candidate
+     * @param quoted whether the value comes from a quoted literal
+     * @return the candidate value
+     */
+    private static String candidate(StringBuilder value, boolean quoted) {
+        return quoted ? value.toString() : value.toString().trim();
     }
 }

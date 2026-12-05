@@ -149,6 +149,22 @@ class TableSchemaCacheTest {
     }
 
     @Test
+    @DisplayName("the spaces inside the quotes of an ENUM belong to the value")
+    void parseEnumWithSpacesInsideTheQuotes() {
+        // MySQL keeps the leading space of a candidate value: the value of ENUM(' new ') is
+        // " new", and the value that reaches the destination has to be that one
+        assertEquals(List.of(" new", "paid"), TableSchemaCache.parseEnumValues("enum(' new','paid')"));
+        assertEquals(List.of(" x", "y"), TableSchemaCache.parseEnumValues("set(' x','y')"));
+    }
+
+    @Test
+    @DisplayName("the spaces outside the quotes are only the decoration of the type")
+    void parseEnumWithSpacesOutsideTheQuotes() {
+        assertEquals(List.of("a", "b"), TableSchemaCache.parseEnumValues("enum('a', 'b')"));
+        assertEquals(List.of("a", "b"), TableSchemaCache.parseEnumValues("enum( 'a' , 'b' )"));
+    }
+
+    @Test
     @DisplayName("a non enum type returns an empty list")
     void parseEnumNonEnum() {
         assertTrue(TableSchemaCache.parseEnumValues("int(11)").isEmpty());
