@@ -15,6 +15,9 @@ Usage:
                   --capture-status capture.json --sink-status sink.json \
                   --chaos-log chaos.log --stats stats.env --out report.md
 
+A run may land several tables, and the logs of several sinks: the state of every table is kept
+apart, so the tables can be compared one by one (--table, --sink-table and --source-tsv-sink).
+
 The exit code is 0 when the verification passed and 1 when it did not.
 """
 
@@ -108,8 +111,8 @@ def parse_sink_line(line):
     }
 
 
-def read_sink_log(path):
-    """Reads the log of the sink and reconstructs the state it landed.
+def read_sink_log(paths):
+    """Reads the logs of the sinks and reconstructs the state they landed.
 
     The messages of a table arrive in the order of the binlog, so the last message of a key
     decides its state: an insert or an update overwrites it, a delete removes it.
@@ -118,43 +121,87 @@ def read_sink_log(path):
     the row of the old identity is removed, then the new row is written. The message carries
     the key of the old identity, so the state follows the destination.
 
-    :param path: the log file
-    :return: the state, the counters and the DDL statements
+    The state of every table is kept apart: the tables of a run do not have the same keys, and
+    the sinks of a run may land the tables of the capture at the same time (the members of a
+    consumer group land the tables they share, one table each).
+
+    :param paths: the log files
+    :return: the state of every table, the counters, the DDL statements and the re-deliveries
     """
-    state = OrderedDict()
+    states = OrderedDict()
     counters = Counter()
     ddl_statements = []
     duplicates = 0
     # the last message of every key, a repeated one is a re-delivery (at-least-once)
     last = {}
-    if not os.path.exists(path):
-        return state, counters, ddl_statements, duplicates
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            message = parse_sink_line(line)
-            if message is None:
-                continue
-            op = message["op"]
-            counters[op] += 1
-            if op == "ddl":
-                ddl_statements.append(message["ddl"])
-                continue
-            key = message["key"]
-            if key is None:
-                continue
-            before_key = message["before_key"]
-            fingerprint = (op, before_key, json.dumps(message["row"], sort_keys=True))
-            if last.get(key) == fingerprint:
-                duplicates += 1
-            last[key] = fingerprint
-            if op == "delete":
-                state.pop(key, None)
-            elif op in ("insert", "update", "update_after"):
-                if before_key and before_key != key:
-                    # the row changed its identity: the row of the old identity is gone
-                    state.pop(before_key, None)
-                state[key] = message["row"]
-    return state, counters, ddl_statements, duplicates
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                message = parse_sink_line(line)
+                if message is None:
+                    continue
+                op = message["op"]
+                counters[op] += 1
+                if op == "ddl":
+                    ddl_statements.append(message["ddl"])
+                    continue
+                key = message["key"]
+                if key is None:
+                    continue
+                table = message["table"]
+                state = states.setdefault(table, OrderedDict())
+                before_key = message["before_key"]
+                fingerprint = (op, before_key, json.dumps(message["row"], sort_keys=True))
+                if last.get((table, key)) == fingerprint:
+                    duplicates += 1
+                last[(table, key)] = fingerprint
+                if op == "delete":
+                    state.pop(key, None)
+                elif op in ("insert", "update", "update_after"):
+                    if before_key and before_key != key:
+                        # the row changed its identity: the row of the old identity is gone
+                        state.pop(before_key, None)
+                    state[key] = message["row"]
+    return states, counters, ddl_statements, duplicates
+
+
+def select_state(states, table):
+    """The state of the table of a comparison.
+
+    :param states: the state of every table
+    :param table: the name of the table, empty for every table at once
+    :return: the state
+    """
+    if not table:
+        merged = OrderedDict()
+        for state in states.values():
+            merged.update(state)
+        return merged
+    return states.get(table, OrderedDict())
+
+
+def compare(source, state, columns):
+    """Compares the state of the source with the state that the sink landed.
+
+    :param source: the state of the source
+    :param state: the state that the sink landed
+    :param columns: the compared columns
+    :return: the missing keys, the extra keys and the rows that differ
+    """
+    missing = [k for k in source if k not in state]
+    extra = [k for k in state if k not in source]
+    mismatched = []
+    for key, row in source.items():
+        landed = state.get(key)
+        if landed is None:
+            continue
+        for column in columns:
+            if not same(row.get(column), landed.get(column)):
+                mismatched.append((key, column, row.get(column), landed.get(column)))
+                break
+    return missing, extra, mismatched
 
 
 def normalize(value):
@@ -304,24 +351,43 @@ def number(value, default=0):
         return default
 
 
-def build_report(args, state, counters, ddl_statements, duplicates, source, capture, sink, stats, events):
+def build_report(args, states, counters, ddl_statements, duplicates, source, capture, sink, stats, events):
     """Renders the whole report.
 
     :return: the markdown and the list of the problems
     """
     problems = []
 
-    missing = [k for k in source if k not in state]
-    extra = [k for k in state if k not in source]
-    mismatched = []
-    for key, row in source.items():
-        landed = state.get(key)
-        if landed is None:
-            continue
-        for column in args.columns:
-            if not same(row.get(column), landed.get(column)):
-                mismatched.append((key, column, row.get(column), landed.get(column)))
-                break
+    state = select_state(states, args.table)
+    missing, extra, mismatched = compare(source, state, args.columns)
+
+    # The comparison of the sink side: the members of the group of the sink land the table of
+    # the sink side, and the order in which they land it does not matter (the group shares the
+    # work, and the members of a group do not keep the order of the messages of one key).
+    sink_side = None
+    if args.sink_table and args.source_tsv_sink:
+        sink_source = read_source_tsv(args.source_tsv_sink, args.columns)
+        sink_state = select_state(states, args.sink_table)
+        sink_missing, sink_extra, sink_mismatched = compare(sink_source, sink_state, args.columns)
+        sink_side = {
+            "table": args.sink_table,
+            "source": sink_source,
+            "state": sink_state,
+            "missing": sink_missing,
+            "extra": sink_extra,
+            "mismatched": sink_mismatched,
+        }
+        if sink_missing:
+            problems.append(
+                "%d row(s) of the source of the sink side are missing in the sink" % len(sink_missing))
+        if sink_extra:
+            problems.append(
+                "%d row(s) are in the sink side but not in the source of the sink side any more"
+                % len(sink_extra))
+        if sink_mismatched:
+            problems.append(
+                "%d row(s) of the sink side differ between the source and the sink"
+                % len(sink_mismatched))
 
     schema_mismatch = number(capture.get("schema", {}).get("mismatch"))
     schema_blocked = number(capture.get("schema", {}).get("blocked"))
@@ -367,6 +433,17 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         problems.append(
             "the loop of the faults of the source died: the run is without the faults it was"
             " supposed to inject, and it is not conclusive")
+    if any(action == "takeover-sink-failed" for action, _ in events):
+        problems.append(
+            "the members of the group of the sink did not take over the entries of the member that"
+            " died: the messages of the group would be lost")
+    if any(action == "position-sink-back" for action, _ in events):
+        problems.append(
+            "the position of the group of the sink went back: the group would read the stream"
+            " again from a position that is behind the one it had")
+    if any(action == "restart-sink-failed" for action, _ in events):
+        problems.append(
+            "a member of the group of the sink did not come back after it was killed")
     if schema_changes and ddl_seen < schema_changes:
         problems.append(
             "the sink saw %d DDL message(s) but %d schema change(s) were made" % (ddl_seen, schema_changes))
@@ -429,6 +506,21 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
             rows.append(["the restarts of the source", stats.get("fault_restart", "?")])
         out.append(section("The faults (the source does not answer)", rows))
 
+    if "sink_kills" in stats:
+        # The section is only there when the run killed the members of the group of the sink
+        # (the chaos test does, a cell of the matrix does not)
+        out.append(
+            section(
+                "The sink side (the group of the sink)",
+                [
+                    ["Item", "Value"],
+                    ["the rounds of the chaos", stats.get("sink_rounds", "?")],
+                    ["the kills of the members", stats.get("sink_kills", "?")],
+                    ["the takeovers of the group", stats.get("sink_takeovers", "?")],
+                ],
+            )
+        )
+
     out.append(
         section(
             "The capture",
@@ -488,6 +580,22 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
         )
     )
 
+    if sink_side:
+        out.append(
+            section(
+                "The verification of the sink side (the group of the sink)",
+                [
+                    ["Item", "Value"],
+                    ["the table", sink_side["table"]],
+                    ["the rows of the source", len(sink_side["source"])],
+                    ["the rows the sink landed", len(sink_side["state"])],
+                    ["the missing rows", len(sink_side["missing"])],
+                    ["the extra rows", len(sink_side["extra"])],
+                    ["the rows that differ", len(sink_side["mismatched"])],
+                ],
+            )
+        )
+
     if problems:
         out.append("### The problems\n")
         for problem in problems:
@@ -502,6 +610,22 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
                 "The first rows that differ: %s\n"
                 % ", ".join("%s.%s (%s != %s)" % m for m in mismatched[:5])
             )
+        if sink_side:
+            if sink_side["missing"][:5]:
+                out.append(
+                    "The first missing keys of the sink side: %s\n"
+                    % ", ".join(sink_side["missing"][:5])
+                )
+            if sink_side["extra"][:5]:
+                out.append(
+                    "The first extra keys of the sink side: %s\n"
+                    % ", ".join(sink_side["extra"][:5])
+                )
+            if sink_side["mismatched"][:5]:
+                out.append(
+                    "The first rows of the sink side that differ: %s\n"
+                    % ", ".join("%s.%s (%s != %s)" % m for m in sink_side["mismatched"][:5])
+                )
 
     if events:
         rows = [["Event", "Detail"]]
@@ -514,9 +638,20 @@ def build_report(args, state, counters, ddl_statements, duplicates, source, capt
 
 def main():
     parser = argparse.ArgumentParser(description="the summary report of the chaos end-to-end test")
-    parser.add_argument("--sink-log", required=True, help="the log of the sink")
+    parser.add_argument(
+        "--sink-log", action="append", required=True, help="the log of a sink (it can be repeated)")
     parser.add_argument("--source-tsv", required=True, help="the final state of the source table")
     parser.add_argument("--columns", required=True, help="the compared columns, comma separated")
+    parser.add_argument(
+        "--table",
+        default="",
+        help="the table of the comparison (every table of the sink at once when it is empty)")
+    parser.add_argument(
+        "--sink-table",
+        default="",
+        help="the table of the comparison of the sink side (the group of the sink)")
+    parser.add_argument(
+        "--source-tsv-sink", default="", help="the final state of the source table of the sink side")
     parser.add_argument("--capture-status", default="", help="the /status of the capture")
     parser.add_argument(
         "--capture-log",
@@ -538,7 +673,7 @@ def main():
     args = parser.parse_args()
     args.columns = [c.strip() for c in args.columns.split(",") if c.strip()]
 
-    state, counters, ddl_statements, duplicates = read_sink_log(args.sink_log)
+    states, counters, ddl_statements, duplicates = read_sink_log(args.sink_log)
     source = read_source_tsv(args.source_tsv, args.columns)
     capture = read_json(args.capture_status)
     sink = read_json(args.sink_status)
@@ -546,7 +681,7 @@ def main():
     events = read_chaos(args.chaos_log)
 
     report, problems = build_report(
-        args, state, counters, ddl_statements, duplicates, source, capture, sink, stats, events)
+        args, states, counters, ddl_statements, duplicates, source, capture, sink, stats, events)
 
     print(report)
     if args.out:

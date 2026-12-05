@@ -12,6 +12,9 @@ few commands that the scripts need are spoken over the socket here.
     redis-stream.py xadd   --key flink.demo.t_order --body '...' --header cdc.db=demo
     redis-stream.py xreadgroup --key flink.demo.t_order --group g --consumer c  # the ids
     redis-stream.py xpending  --key flink.demo.t_order --group g  # the pending entries
+    redis-stream.py xlen     --key flink.demo.t_order  # the number of the entries
+    redis-stream.py xgroup   --key flink.demo.t_order --group g  # the state of the group
+    redis-stream.py xlast    --key flink.demo.t_order  # the id of the last entry
     redis-stream.py ping
 
 The connection is closed after every command, the scripts call it once per check.
@@ -111,7 +114,9 @@ class Connection:
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=["stream", "hget", "del", "xadd", "xreadgroup", "xpending", "ping"])
+        "command",
+        choices=["stream", "hget", "del", "xadd", "xreadgroup", "xpending", "xlen", "xgroup", "xlast",
+                 "ping"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument("--username", default="")
@@ -196,6 +201,43 @@ def main(argv):
             # group and have not been acknowledged yet.
             summary = connection.command("XPENDING", args.key[0], args.group) or []
             print(summary[0] if len(summary) > 0 else 0)
+            return 0
+        if args.command == "xlen":
+            # The number of the entries of the stream: the number of the messages that were
+            # published into it.
+            print(connection.command("XLEN", args.key[0]) or 0)
+            return 0
+        if args.command == "xlast":
+            # The id of the last entry of the stream: the position the stream is at. The reply of
+            # XINFO STREAM is a flat list of names and values, one after the other (the values
+            # of the last entries are lists of their own).
+            info = connection.command("XINFO", "STREAM", args.key[0]) or []
+            for i, item in enumerate(info):
+                if item == "last-generated-id" and i + 1 < len(info):
+                    print(info[i + 1])
+                    return 0
+            print("")
+            return 0
+        if args.command == "xgroup":
+            # The state of the consumer group of the stream: the last entry that was delivered to
+            # it (the position of the group), the number of the entries that wait for their
+            # acknowledgement and the number of the consumers that are in it.
+            groups = connection.command("XINFO", "GROUPS", args.key[0]) or []
+            for group in groups:
+                # the reply of a group is a flat list: the name of a field and its value, one
+                # after the other
+                info = {}
+                for i in range(0, len(group) - 1, 2):
+                    info[group[i]] = group[i + 1]
+                if args.group and info.get("name") != args.group:
+                    continue
+                print(" ".join([
+                    str(info.get("name", "")),
+                    str(info.get("last-delivered-id", "")),
+                    str(info.get("pending", 0)),
+                    str(info.get("consumers", 0)),
+                    str(info.get("entries-read", 0)),
+                ]))
             return 0
         # the entries of a stream: [id, [field, value, ...]]
         entries = connection.command("XRANGE", args.key[0], "-", "+") or []

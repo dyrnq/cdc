@@ -75,6 +75,10 @@ REDIS_PREFIX=${REDIS_PREFIX:-"cdc-chaos-e2e-$$-$(date +%s):"}
 PORT_A=${PORT_A:-8090}
 PORT_B=${PORT_B:-8091}
 SINK_PORT=${SINK_PORT:-8095}
+# The ports of the two members of the group of the sink side: they read the same stream with the
+# same group id, so they share the work between them.
+SINK_PORT_A=${SINK_PORT_A:-8096}
+SINK_PORT_B=${SINK_PORT_B:-8097}
 SERVER_ID_A=${SERVER_ID_A:-10001}
 SERVER_ID_B=${SERVER_ID_B:-10002}
 
@@ -88,6 +92,32 @@ SCHEMA_MIN=${SCHEMA_MIN_SECONDS:-45}
 SCHEMA_MAX=${SCHEMA_MAX_SECONDS:-75}
 # the pause between two write batches (seconds)
 WRITE_INTERVAL=${WRITE_INTERVAL_SECONDS:-0.25}
+
+# The consumer group of the sink side: the two replicas of the sink are the members of it, and
+# the group has to keep its position when a member dies and comes back.
+SINK_GROUP=${SINK_GROUP:-cdc-chaos-e2e-sink}
+# The table of the sink side: its rows are written once and never changed, so that the order in
+# which the members of the group land them does not matter (the members of a group share the
+# work, and they do not keep the order of the messages of one key).
+SINK_TABLE=${SINK_TABLE:-t_order_sink}
+# The topic of the table of the sink side and the stream of the Redis that holds it: the stream
+# is the truth of what was published, and the group is the truth of what was consumed.
+SINK_TOPIC="flink.demo.$SINK_TABLE"
+SINK_STREAM="$REDIS_PREFIX$SINK_TOPIC"
+# How long an entry of a consumer that died waits before another consumer claims it. It is short
+# here, so that the test does not wait for the default of half a minute (the member of the group
+# that is left claims the entries of the one that died).
+CLAIM_MIN_IDLE_MS=${CLAIM_MIN_IDLE_MS:-5000}
+# the pause between two kills of the sink (seconds)
+SINK_CHAOS_MIN=${SINK_CHAOS_MIN_SECONDS:-40}
+SINK_CHAOS_MAX=${SINK_CHAOS_MAX_SECONDS:-70}
+# The consumer that reads the entries of the group without acknowledging them: it stands for the
+# member of the group that died with entries in hand.
+SINK_PROBE_CONSUMER=${SINK_PROBE_CONSUMER:-cdc-chaos-e2e-probe}
+# The number of the messages the members of the group of the sink handled: a process that dies
+# loses its counters, so the count of every member that is killed is remembered.
+SINK_A_HANDLED=0
+SINK_B_HANDLED=0
 
 # The faults of the source: the source stops answering for a while, over and over again. The
 # capture reads the binlog through a toxiproxy, and the fault is injected into that proxy: the
@@ -141,6 +171,11 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
   done
+  # the members of the group of the sink side
+  for tag in a b; do
+    pid=$(cat "$WORK/pid-sink-$tag" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
+  done
   # the proxy of the source and the toxiproxy of the run
   [ -n "${FAULT_PROXY:-}" ] && proxy_delete "$FAULT_PROXY" || true
   stop_toxiproxy
@@ -184,7 +219,7 @@ pick_line() {
 writer_loop() {
   local end=$(( $(date +%s) + DURATION ))
   local list="$WORK/order_nos.txt"
-  local seq=0 inserted=0 updated=0 deleted=0
+  local seq=0 inserted=0 updated=0 deleted=0 sink_inserted=0
   : > "$list"
   while [ "$(date +%s)" -lt "$end" ]; do
     seq=$(( seq + 1 ))
@@ -198,6 +233,15 @@ writer_loop() {
           ('$no3',$a3,3,'n$seq-3');"; then
       inserted=$(( inserted + 3 ))
       printf '%s\n' "$no1" "$no2" "$no3" >> "$list"
+    fi
+
+    # A row of the table of the sink side: it is written once and never changed, so that the
+    # order in which the members of the group of the sink land it does not matter.
+    local s1
+    s1=$(amount)
+    if mysql_root demo -e "
+        INSERT INTO $SINK_TABLE(order_no,amount,qty,note) VALUES ('S$seq',$s1,1,'s$seq');"; then
+      sink_inserted=$(( sink_inserted + 1 ))
     fi
 
     # an update of a random row (the values always change, so the row is really written)
@@ -223,7 +267,8 @@ writer_loop() {
 
     sleep "$WRITE_INTERVAL"
   done
-  printf 'inserted=%s\nupdated=%s\ndeleted=%s\n' "$inserted" "$updated" "$deleted" > "$WORK/writer.stats"
+  printf 'inserted=%s\nupdated=%s\ndeleted=%s\nsink_inserted=%s\n' \
+    "$inserted" "$updated" "$deleted" "$sink_inserted" > "$WORK/writer.stats"
 }
 
 # The schema loop: a column is added, an index is created on it, the index and the column are
@@ -460,6 +505,266 @@ watchdog_loop() {
 }
 
 # ---------------------------------------------------------------------------
+# the sink side
+# ---------------------------------------------------------------------------
+
+# Starts a member of the group of the sink side. The tag ("a" or "b") names the log and the pid
+# file. The two of them read the same stream with the same group id: the group shares the work
+# between its members.
+start_sink() {
+  local tag="$1" port="$2"
+  local args=(
+    --server.port="$port"
+    --cdc.sink.mq.type=redis
+    --cdc.sink.mq.options.host="$REDIS_HOST"
+    --cdc.sink.mq.options.port="$REDIS_PORT"
+    --cdc.sink.mq.options.key-prefix="$REDIS_PREFIX"
+    --cdc.sink.mq.env=PROD
+    # the group of the sink side: the members of it share the work
+    --cdc.sink.mq.group-id="$SINK_GROUP"
+    # the members of the group read the table of the sink side only (the order in which they land
+    # the messages of one key does not matter, the table of the sink side is written once)
+    "--cdc.sink.mq.topic-pattern=^flink\\.demo\\.$SINK_TABLE\$"
+    # the entries of a member that died are claimed quickly, so that the test does not wait for
+    # the default of half a minute
+    "--cdc.sink.mq.options.claim-min-idle-ms=$CLAIM_MIN_IDLE_MS"
+    --cdc.sink.instance-id="e2e-$tag"
+  )
+  CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_DIR" "$SINK_LAUNCHER" "${args[@]}" >> "$WORK/sink-$tag.log" 2>&1 &
+  local pid=$!
+  printf '%s\n' "$pid" > "$WORK/pid-sink-$tag"
+  printf '%s\n' "$pid"
+}
+
+# The state of the consumer group of the sink side: the position of the group (the id of the last
+# entry that was delivered to it), the number of the entries that wait for their acknowledgement
+# and the number of the consumers of the group.
+sink_group_state() {
+  python3 "$REDIS_SCRIPT" xgroup --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" \
+    --key "$SINK_STREAM" --group "$SINK_GROUP" 2>/dev/null || true
+}
+
+# The position of the group of the sink side: the id of the last entry that was delivered to it.
+group_position() {
+  local state
+  state=$(sink_group_state)
+  [ -n "$state" ] || return 0
+  printf '%s\n' "$state" | awk '{print $2}'
+}
+
+# The number of the entries of the group of the sink side that wait for their acknowledgement.
+# Nothing is printed when the group does not exist yet.
+group_pending() {
+  local state
+  state=$(sink_group_state)
+  [ -n "$state" ] || return 0
+  printf '%s\n' "$state" | awk '{print $3}'
+}
+
+# The number of the entries of the stream of the sink side: the number of the messages that were
+# published into it.
+stream_length() {
+  python3 "$REDIS_SCRIPT" xlen --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" \
+    --key "$SINK_STREAM" 2>/dev/null || printf '0\n'
+}
+
+# The id of the last entry of the stream of the sink side.
+stream_last_id() {
+  python3 "$REDIS_SCRIPT" xlast --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" \
+    --key "$SINK_STREAM" 2>/dev/null || true
+}
+
+# Whether the position of the group went back: the ids of the entries are "<milliseconds>-<seq>"
+# and they have to be compared as numbers ("0-10" is greater than "0-9").
+position_went_back() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+
+
+def parse(value):
+    """The id of an entry as a pair of numbers."""
+    text = (value or "").strip()
+    if not text:
+        return (0, 0)
+    milliseconds, _, sequence = text.partition("-")
+    try:
+        return (int(milliseconds), int(sequence or 0))
+    except ValueError:
+        return (0, 0)
+
+
+before = parse(sys.argv[1])
+after = parse(sys.argv[2])
+sys.exit(0 if after >= before else 1)
+PY
+}
+
+# The number of the messages a sink handled.
+sink_handled() {
+  local port="$1" count
+  count=$(curl -s --max-time 3 "localhost:$port/status" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["counters"]["handled"])' 2>/dev/null) || count=""
+  case "$count" in
+    '' | *[!0-9]*) printf '0\n' ;;
+    *) printf '%s\n' "$count" ;;
+  esac
+}
+
+# Remembers the counter of a member of the group of the sink before it is killed: a process that
+# dies loses its counters, and the ones of the process that comes back only count what it handled
+# itself.
+remember_sink() {
+  local tag="$1" port="$2" handled
+  handled=$(sink_handled "$port")
+  case "$tag" in
+    a) SINK_A_HANDLED=$(( SINK_A_HANDLED + handled )) ;;
+    b) SINK_B_HANDLED=$(( SINK_B_HANDLED + handled )) ;;
+  esac
+}
+
+# Pauses a sink: it stops polling and stops committing, and the messages it has polled are kept.
+sink_pause() {
+  curl -s -X POST --max-time 5 "localhost:$1/pause" > /dev/null 2>&1 || true
+}
+
+# Resumes a sink.
+sink_resume() {
+  curl -s -X POST --max-time 5 "localhost:$1/resume" > /dev/null 2>&1 || true
+}
+
+# The consumer that reads the entries of the group without acknowledging them: they wait in the
+# pending list of the group, the way the entries of a member that died wait there.
+#
+# The number of the entries it read is printed: they are the ones that were published after the
+# members of the group were paused.
+sink_probe() {
+  python3 "$REDIS_SCRIPT" xreadgroup --host "$REDIS_HOST" --port "$REDIS_PORT" \
+    --username "$REDIS_USERNAME" --password "$REDIS_AUTH" --database "$REDIS_DB" \
+    --key "$SINK_STREAM" --group "$SINK_GROUP" --consumer "$SINK_PROBE_CONSUMER" --count 50 \
+    2>/dev/null | grep -c . || true
+}
+
+# Waits until the group of the sink side has no entry that waits for its acknowledgement any
+# more: the entries of the member that died were claimed by the member that is left.
+#
+# wait_for_group_pending_zero <timeout>
+wait_for_group_pending_zero() {
+  local timeout="$1"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(group_pending)" = "0" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until a sink answers its status: the member that comes back has to be a member of the
+# group again.
+#
+# wait_for_sink_ready <port> <timeout>
+wait_for_sink_ready() {
+  local port="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if curl -s --max-time 3 "localhost:$port/status" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("running"))' 2>/dev/null \
+      | grep -q "True"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The chaos of the sink: the members of the group of the sink side are killed and started again,
+# over and over again. The group has to keep its position, the member that is left has to take
+# over the entries of the member that died, and no row may be lost.
+#
+# The entries that a member had read but not acknowledged are simulated by a consumer that reads
+# them and does not acknowledge them: the member that is left claims them, the way it claims the
+# entries of a member that died with entries in hand.
+sink_chaos_loop() {
+  local end=$(( $(date +%s) + DURATION ))
+  local kills=0 takeovers=0 rounds=0
+  local victim="a"
+  while [ "$(date +%s)" -lt "$end" ]; do
+    sleep $(( SINK_CHAOS_MIN + RANDOM % (SINK_CHAOS_MAX - SINK_CHAOS_MIN + 1) ))
+    [ "$(date +%s)" -lt "$end" ] || break
+    rounds=$(( rounds + 1 ))
+
+    local victim_port other_port other_tag
+    if [ "$victim" = "a" ]; then
+      victim_port=$SINK_PORT_A; other_port=$SINK_PORT_B; other_tag="b"
+    else
+      victim_port=$SINK_PORT_B; other_port=$SINK_PORT_A; other_tag="a"
+    fi
+
+    # the position of the group before the kill: it must not go back
+    local before
+    before=$(group_position)
+
+    # The members of the group are paused: the consumer that reads the entries without
+    # acknowledging them is then the only one that takes the entries that wait.
+    sink_pause "$SINK_PORT_A"
+    sink_pause "$SINK_PORT_B"
+    local probe=0 attempt=0
+    while [ "$probe" -lt 1 ] && [ "$attempt" -lt 20 ]; do
+      probe=$(sink_probe)
+      attempt=$(( attempt + 1 ))
+      [ "$probe" -ge 1 ] || sleep 1
+    done
+    sink_resume "$SINK_PORT_A"
+    sink_resume "$SINK_PORT_B"
+
+    # the member that is killed: the group loses a member
+    local pid pending
+    pid=$(cat "$WORK/pid-sink-$victim" 2>/dev/null || true)
+    pending=$(group_pending)
+    if [ -n "$pid" ]; then
+      remember_sink "$victim" "$victim_port"
+      kill -9 "$pid" 2>/dev/null || true
+      kills=$(( kills + 1 ))
+      chaos_log "kill-sink" \
+        "the member $victim of the group of the sink was killed ($probe entries waited for their acknowledgement)"
+    fi
+
+    # the member that is left claims the entries of the one that died
+    if wait_for_group_pending_zero 90; then
+      takeovers=$(( takeovers + 1 ))
+      chaos_log "takeover-sink" "the member $other_tag of the group of the sink took the entries over"
+    else
+      chaos_log "takeover-sink-failed" \
+        "the member $other_tag of the group of the sink did not take the entries over ($pending entries are pending)"
+    fi
+
+    # the member comes back and takes the work of the group again
+    start_sink "$victim" "$victim_port" > /dev/null
+    if ! wait_for_sink_ready "$victim_port" 60; then
+      chaos_log "restart-sink-failed" "the member $victim of the group of the sink did not come back"
+    fi
+
+    # the position of the group must not have gone back
+    local after
+    after=$(group_position)
+    if position_went_back "$before" "$after"; then
+      chaos_log "position-sink" "the position of the group of the sink did not go back ($before -> $after)"
+    else
+      chaos_log "position-sink-back" "the position of the group of the sink went back ($before -> $after)"
+    fi
+
+    # the members of the group take turns
+    if [ "$victim" = "a" ]; then victim="b"; else victim="a"; fi
+  done
+  printf 'sink_kills=%s\nsink_takeovers=%s\nsink_rounds=%s\n' "$kills" "$takeovers" "$rounds" \
+    > "$WORK/sink-chaos.stats"
+}
+
+# ---------------------------------------------------------------------------
 # the faults of the source
 # ---------------------------------------------------------------------------
 
@@ -658,6 +963,20 @@ CREATE TABLE demo.t_order (
   UNIQUE KEY uk_order_no(order_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- The table of the sink side: the rows of it are written once and never changed, so that the
+-- order in which the members of the group of the sink land them does not matter (the members of
+-- a consumer group share the work, and they do not keep the order of the messages of one key).
+DROP TABLE IF EXISTS demo.$SINK_TABLE;
+CREATE TABLE demo.$SINK_TABLE (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  order_no VARCHAR(64) NOT NULL,
+  amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000,
+  qty INT NOT NULL DEFAULT 0,
+  note VARCHAR(64) NULL,
+  PRIMARY KEY(id),
+  UNIQUE KEY uk_order_no(order_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE DATABASE IF NOT EXISTS cdc;
 CREATE TABLE IF NOT EXISTS cdc.cdc_offset (
   source_id       VARCHAR(191) NOT NULL,
@@ -691,6 +1010,8 @@ info "the fixture is ready"
 # 2. the sink and the two replicas
 # ---------------------------------------------------------------------------
 log "starting the sink"
+# The main sink reads the table of the source: the DDL of a table goes to the topic of the table
+# it belongs to, so the pattern holds the DDL of the source as well.
 CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_DIR" "$SINK_LAUNCHER" \
   --server.port="$SINK_PORT" \
   --cdc.sink.mq.type=redis \
@@ -698,9 +1019,16 @@ CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_DIR" "$SINK_LAUNCHER" \
   --cdc.sink.mq.options.port="$REDIS_PORT" \
   --cdc.sink.mq.options.key-prefix="$REDIS_PREFIX" \
   --cdc.sink.mq.env=PROD \
+  "--cdc.sink.mq.topic-pattern=^flink\\.demo\\.t_order\$" \
   --cdc.sink.instance-id=e2e > "$WORK/sink.log" 2>&1 &
 SINK_PID=$!
 PIDS+=("$SINK_PID")
+
+# The two members of the group of the sink side: they read the table of the sink side with the
+# same group id, so they share the work between them.
+log "starting the two members of the group of the sink side"
+start_sink a "$SINK_PORT_A" > /dev/null
+start_sink b "$SINK_PORT_B" > /dev/null
 
 log "starting the two replicas of the capture"
 start_capture a "$PORT_A" "$SERVER_ID_A" "$WORK/a.log" > /dev/null
@@ -739,6 +1067,9 @@ PIDS+=("$SCHEMA_PID")
 chaos_loop &
 CHAOS_PID=$!
 PIDS+=("$CHAOS_PID")
+sink_chaos_loop &
+SINK_CHAOS_PID=$!
+PIDS+=("$SINK_CHAOS_PID")
 watchdog_loop &
 WATCHDOG_PID=$!
 PIDS+=("$WATCHDOG_PID")
@@ -777,6 +1108,7 @@ log "the workload is over, the replicas are stopped"
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 kill -TERM "$SCHEMA_PID" 2>/dev/null || true
 kill -TERM "$CHAOS_PID" 2>/dev/null || true
+kill -TERM "$SINK_CHAOS_PID" 2>/dev/null || true
 # the watchdog stops here: the replicas are stopped on purpose below, and it must not start them
 # again
 kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
@@ -804,14 +1136,13 @@ for tag in a b; do
   [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
 done
 
-# the sink has to consume everything that was published
-log "waiting for the sink to drain"
+# the sinks have to consume everything that was published
+log "waiting for the sinks to drain"
 LAST=-1
 STABLE=0
 DEADLINE=$(( $(date +%s) + 120 ))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  HANDLED=$(curl -s --max-time 3 "localhost:$SINK_PORT/status" 2>/dev/null \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["counters"]["handled"])' 2>/dev/null || echo 0)
+  HANDLED="$(sink_handled "$SINK_PORT")$(sink_handled "$SINK_PORT_A")$(sink_handled "$SINK_PORT_B")"
   if [ "$HANDLED" = "$LAST" ]; then
     STABLE=$(( STABLE + 1 ))
     [ "$STABLE" -ge 6 ] && break
@@ -821,7 +1152,31 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   fi
   sleep 2
 done
-info "the sink handled $HANDLED messages"
+GROUP_HANDLED=$(( SINK_A_HANDLED + SINK_B_HANDLED + $(sink_handled "$SINK_PORT_A") + $(sink_handled "$SINK_PORT_B") ))
+info "the sink handled $(sink_handled "$SINK_PORT") messages, the group of the sink side handled $GROUP_HANDLED"
+
+# The group of the sink side: everything that was published has to be consumed and acknowledged.
+# An entry is acknowledged when it was landed, so a group without a pending entry has landed
+# everything that was published into its stream.
+if wait_for_group_pending_zero 90; then
+  pass "the group of the sink side has no entry that waits for its acknowledgement"
+else
+  fail "the group of the sink side still has entries that wait for their acknowledgement" \
+       "$(group_pending) entries are pending"
+fi
+
+# The position of the group has to be the end of the stream: every entry was delivered to it.
+POSITION=$(group_position)
+LAST_ID=$(stream_last_id)
+if [ -z "$LAST_ID" ]; then
+  fail "the stream of the sink side is empty" "the capture published nothing into it"
+elif position_went_back "$POSITION" "$LAST_ID"; then
+  pass "the group of the sink side consumed the whole stream" \
+       "the position of the group is $POSITION, the last entry of the stream is $LAST_ID"
+else
+  fail "the group of the sink side did not consume the whole stream" \
+       "the position of the group is $POSITION, the last entry of the stream is $LAST_ID"
+fi
 
 # the workload has to have written something: a run without a single row proves nothing
 INSERTED=$(sed -n 's/^inserted=//p' "$WORK/writer.stats" 2>/dev/null | tail -1)
@@ -843,11 +1198,18 @@ mysql_root -N -B -e "
   SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
   FROM demo.t_order ORDER BY id;" | cdc_key_column > "$WORK/source.tsv"
 
+# the state of the table of the sink side: its rows are the ones the members of the group of the
+# sink landed
+mysql_root -N -B -e "
+  SELECT id, id, order_no, amount, qty, IFNULL(note,'NULL')
+  FROM demo.$SINK_TABLE ORDER BY id;" | cdc_key_column > "$WORK/source-sink.tsv"
+
 # the statistics of the run
 {
   echo "duration=$DURATION"
   [ -f "$WORK/writer.stats" ] && cat "$WORK/writer.stats"
   [ -f "$WORK/chaos.stats" ] && cat "$WORK/chaos.stats"
+  [ -f "$WORK/sink-chaos.stats" ] && cat "$WORK/sink-chaos.stats"
   [ -f "$WORK/deaths.stats" ] && cat "$WORK/deaths.stats"
   [ -f "$WORK/faults.stats" ] && cat "$WORK/faults.stats"
   echo "schema_changes=$(cat "$WORK/schema.count" 2>/dev/null || echo 0)"
@@ -872,8 +1234,16 @@ PY
 log "the report"
 REPORT_ARGS=(
   --sink-log "$WORK/sink.log"
+  --sink-log "$WORK/sink-a.log"
+  --sink-log "$WORK/sink-b.log"
   --source-tsv "$WORK/source.tsv"
   --columns "$COLUMNS"
+  # the table of the source and the table of the sink side are compared one by one: the members
+  # of the group of the sink land the table of the sink side, and the order in which they land
+  # it does not matter
+  --table t_order
+  --sink-table "$SINK_TABLE"
+  --source-tsv-sink "$WORK/source-sink.tsv"
   --capture-status "$WORK/capture-status.json"
   --capture-log "$WORK/a.log"
   --capture-log "$WORK/b.log"

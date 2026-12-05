@@ -1404,7 +1404,8 @@ faults need docker: the toxiproxy runs in a container (the script starts one whe
 | Job | What it does |
 | --- | --- |
 | `build` | the build and the unit tests of every module |
-| `chaos` | the chaos test: ten minutes of writes, the jittered failovers, the schema changes and the verification of what the sink landed |
+| `docker` | the images: they are built, the capture and the sink run in a container of their own, they are ready, their health check succeeds, they run as the unprivileged user, and a row of the source lands in the destination through them |
+| `chaos` | the chaos test: ten minutes of writes, the jittered failovers, the schema changes, the kill of a member of the group of the sink and the verification of what the sink landed |
 | `ha-backends` | the four backends of the HA mode (the named lock of MySQL, the advisory lock of PostgreSQL, the ephemeral nodes of ZooKeeper, the hash and the lease of Redis) |
 | `ha-cluster` | the cluster of the capture: three replicas, two standbys, the takeover, the split brain and the minority |
 | `sink` | the landings of the sink: the rows of the source land in a MySQL (the generic JDBC landing) and in a PostgreSQL (the specialized landing), the state of the two destinations is compared with the state of the source, and a message that cannot be decoded does not block the partition |
@@ -1420,8 +1421,9 @@ job also keeps the report and the logs as an artifact of the run (`sink-e2e`), s
 be looked at later. The dead letter of the messages that could not be decoded is part of that
 artifact.
 
-The chaos test (`scripts/e2e-chaos.sh`) starts two replicas of the capture in the HA mode and one
-sink, and then runs four things in parallel for ten minutes:
+The chaos test (`scripts/e2e-chaos.sh`) starts two replicas of the capture in the HA mode, one
+sink and the two members of the group of the sink side, and then runs six things in parallel for
+ten minutes:
 
 - the **writer** inserts, updates and deletes rows every 250 ms;
 - the **chaos** kills the leader (a `SIGKILL`, without any cleanup) or the standby (a `SIGTERM`)
@@ -1432,7 +1434,9 @@ sink, and then runs four things in parallel for ten minutes:
   time;
 - the **watchdog** starts a replica again when it died on its own (a replica that gives up on its
   own takes its share of the work with it: the standby cannot take over when the leader dies). A
-  death like that is a defect of the capture, and the report says so.
+  death like that is a defect of the capture, and the report says so;
+- the **sink side** kills one of the two members of the group of the sink every 40 to 70 seconds
+  and starts it again (see below).
 
 At the end the final state of the source table is read and compared with the state the sink landed
 (the messages of the log of the sink are replayed). The comparison is the point of the test: the
@@ -1441,6 +1445,32 @@ survive its deletion and no value may differ. The summary is rendered into the s
 and the test fails when a row is missing, when a row survives its deletion, when a value differs,
 when the capture had to block on a row it cannot decode, when no failover happened at all or when a
 replica died on its own.
+
+#### The high availability of the sink
+
+The high availability of the sink is the other half of the pipeline: the sink is horizontally
+scalable, the members of the same consumer group share the work, and the group has to keep its
+position when a member dies. The chaos test covers it with **two members of one consumer group**
+(`cdc-chaos-e2e-sink`) that read the same stream of Redis:
+
+- the members read a table of their own (`t_order_sink`), whose rows are written once and never
+  changed: the members of a group share the work and they do not keep the order of the messages of
+  one key, so a table whose rows are updated would make the comparison flaky;
+- every 40 to 70 seconds one of the members is killed (a `SIGKILL`) and started again, and the two
+  of them take turns;
+- the entries that the dead member had read but not acknowledged are simulated by a **probe**, a
+  consumer that reads the entries of the group and does not acknowledge them: they wait in the
+  pending list of the group, the way the entries of a member that died wait there;
+- the member that is left has to **take the entries over** (it claims them after
+  `claim-min-idle-ms`), the pending list of the group has to become empty again;
+- the **position of the group must not go back**: a group that goes back to a position it has
+  passed reads the whole stream a second time, and the rows land twice.
+
+At the end of the run the test checks that the pending list of the group is empty (an entry is
+acknowledged when it was landed, so an empty list means that everything that was delivered was
+landed), that the position of the group is the end of the stream (everything that was published was
+delivered to it), and that the rows of the table of the sink side are the rows of the source. The
+summary of the run counts the kills of the members and the takeovers.
 
 ### The faults of the source
 
@@ -3256,6 +3286,7 @@ cdc/
 ├── scripts/rocketmq-e2e.sh the end-to-end verification of the RocketMQ implementation of the MQ
 ├── scripts/sink-e2e.sh     the end-to-end verification of the landings of the sink
 ├── scripts/sink-e2e-report.py the summary report of the end-to-end verification of the landings
+├── scripts/docker-e2e.sh   the end-to-end verification of the images (the capture and the sink run in a container)
 ├── scripts/matrix-e2e.sh   the end-to-end verification of the combinations (the queue, the HA mode, the landing)
 ├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
 ├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode) and the source of the run (the version of MySQL)
@@ -3338,3 +3369,16 @@ docker run -d --name cdc-sink \
   -e CDC_ARGS="--cdc.sink.sink.type=jdbc --cdc.sink.sink.options.url=jdbc:mysql://10.0.0.9:3306/demo" \
   -p 8091:8091 cdc-sink:0.1.0
 ```
+
+The images are built and verified by the continuous integration on every push and pull request of
+`main` (the job `docker`): the two of them are built, the capture and the sink run in a container
+of their own, they become ready, their health check succeeds, the process runs as the unprivileged
+user, and a row of the source lands in the destination through them. The script runs on a local
+machine as well:
+
+```bash
+./scripts/docker-e2e.sh
+```
+
+It needs docker, a running MySQL on 127.0.0.1:3306 (root/root), a running Redis on
+127.0.0.1:6379, the built jars and the mysql client.
