@@ -27,6 +27,11 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
  * send + flush first, then save the offset. The other way round (saving the offset before sending
  * the messages) would lose this batch for good on a crash.
  *
+ * <p><b>A failure of the offset write does not deliver the batch again</b>: the messages are in
+ * the MQ, so they are not sent a second time — only the write is retried. The two failures are
+ * told apart in the log as well: a delivery that failed says so, a write that failed says that
+ * too, and the operator does not go and look at the broker when the problem is the storage.
+ *
  * <p><b>The offset never moves past a batch that was not delivered</b>: when a batch is given up
  * (a failed delivery during the shutdown) the drain stops there and the batches that are still
  * queued are not delivered either. They are replayed by the next leader from the offset that is
@@ -90,12 +95,14 @@ public class CapturePublisher implements Runnable {
     private volatile boolean fenced;
 
     /**
-     * Whether a batch was given up without being delivered.
+     * Whether a batch was given up without being delivered, or without its offset being stored.
      *
      * <p>A batch that was polled from the queue and not delivered must not be followed by the
      * delivery of a later batch: the offset of the later batch would be persisted and the
-     * undelivered batch could never be replayed. The drain is skipped when this is set — the
-     * batches that are still queued are replayed by the next leader from the stored offset.
+     * undelivered batch could never be replayed. The same holds for a batch that was delivered
+     * but whose offset could not be stored: the offset of a later batch must not move past it.
+     * The drain is skipped when this is set — the batches that are still queued are replayed by
+     * the next leader from the stored offset.
      */
     private volatile boolean undelivered;
 
@@ -233,10 +240,12 @@ public class CapturePublisher implements Runnable {
         if (drainOnStop && !fenced && !undelivered) {
             drain();
         } else if (undelivered) {
-            // A batch was given up before it was delivered: the offset stays behind it, so the
-            // batches that are still queued are replayed by the next leader.
+            // A batch was given up before it was delivered, or its offset could not be stored:
+            // the offset stays behind it, so the batches that are still queued are replayed by the
+            // next leader.
             LOG.warning("the batches that are still queued are not delivered: a batch was given up"
-                    + " before it was delivered (they are replayed after a restart)");
+                    + " before it was delivered, or its offset could not be stored (they are replayed"
+                    + " after a restart)");
         }
     }
 
@@ -254,21 +263,79 @@ public class CapturePublisher implements Runnable {
                     producer.send(message);
                 }
                 producer.flush();
-                published.addAndGet(batch.size());
-                lastError = null;
-                this.lastDeliveryAt = System.currentTimeMillis();
-                if (batch.resumeOffset() != null) {
-                    this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
-                            + batch.resumeOffset().getPosition();
-                }
-                if (offsetStore != null) {
-                    offsetStore.save(batch.resumeOffset());
-                }
-                return;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 // The batch was not delivered: the offset must not move past it
                 this.undelivered = true;
+                return;
+            } catch (Exception e) {
+                failures.incrementAndGet();
+                lastError = e;
+                String message = "Failed to deliver to the MQ (attempt #" + attempt + "), retrying in " + backoff
+                        + "ms: records=" + batch.size() + " topics=" + topicsOf(batch) + ": " + e.getMessage();
+                if (attempt == 1) {
+                    // The first failure carries the stack trace: the message of the exception
+                    // (a timeout, a connection refused) rarely says which call failed. The
+                    // retries only carry the message, one stack trace per second would drown
+                    // the log.
+                    LOG.log(Level.WARNING, message, e);
+                } else {
+                    LOG.log(Level.WARNING, message);
+                }
+                // The loop of the publisher is blocked here, so the progress line is written from
+                // here: it is the heartbeat that tells the operator that the capture is alive but
+                // stuck (the queue grows, the failures are counted).
+                logProgress();
+                sleepQuietly(backoff);
+                backoff = Math.min(backoff * 2, RETRY_MAX_MS);
+                continue;
+            }
+            // The batch is delivered: the messages are in the MQ. The offset is written now, and
+            // a failure of the write is not a failure of the delivery: the batch is not delivered
+            // again (the messages are already there), only the write is retried.
+            published.addAndGet(batch.size());
+            lastError = null;
+            this.lastDeliveryAt = System.currentTimeMillis();
+            if (batch.resumeOffset() != null) {
+                this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
+                        + batch.resumeOffset().getPosition();
+            }
+            saveTheOffset(batch);
+            return;
+        }
+        // The process exited before this batch could be sent: the offset was not advanced, so after
+        // a restart it is replayed from the previous offset and no data is lost. The batches that
+        // are still queued must not be delivered either: their offset is behind this one, and
+        // saving it would skip this batch for good.
+        this.undelivered = true;
+        LOG.warning("Process exited with " + batch.size()
+                + " records not delivered (they will be replayed after a restart)");
+    }
+
+    /**
+     * Writes the offset of a batch that has been delivered.
+     *
+     * <p><b>A failure of the write is not a failure of the delivery.</b> The messages are in the
+     * MQ, so the batch is not delivered again: only the write is retried. The batch that waits in
+     * the queue is not delivered either, because the offset of a later batch must not move past a
+     * batch whose offset is not stored.
+     *
+     * @param batch the batch that has been delivered
+     */
+    private void saveTheOffset(RecordBatch batch) {
+        if (offsetStore == null) {
+            return;
+        }
+        long backoff = RETRY_BASE_MS;
+        int attempt = 0;
+        // Always try at least once: the offset of a delivered batch is written even when the
+        // process is exiting
+        boolean first = true;
+        while (first || running.get()) {
+            first = false;
+            attempt++;
+            try {
+                offsetStore.save(batch.resumeOffset());
                 return;
             } catch (OffsetFencedException e) {
                 // The leadership has been taken over: this process must not deliver anything
@@ -292,32 +359,24 @@ public class CapturePublisher implements Runnable {
             } catch (Exception e) {
                 failures.incrementAndGet();
                 lastError = e;
-                String message = "Failed to deliver to the MQ (attempt #" + attempt + "), retrying in " + backoff
-                        + "ms: records=" + batch.size() + " topics=" + topicsOf(batch) + ": " + e.getMessage();
+                String message = "Failed to save the offset (attempt #" + attempt + "), retrying in " + backoff
+                        + "ms: the batch is delivered, it is not delivered again: " + e.getMessage();
                 if (attempt == 1) {
-                    // The first failure carries the stack trace: the message of the exception
-                    // (a timeout, a connection refused) rarely says which call failed. The
-                    // retries only carry the message, one stack trace per second would drown
-                    // the log.
                     LOG.log(Level.WARNING, message, e);
                 } else {
                     LOG.log(Level.WARNING, message);
                 }
-                // The loop of the publisher is blocked here, so the progress line is written from
-                // here: it is the heartbeat that tells the operator that the capture is alive but
-                // stuck (the queue grows, the failures are counted).
                 logProgress();
                 sleepQuietly(backoff);
                 backoff = Math.min(backoff * 2, RETRY_MAX_MS);
             }
         }
-        // The process exited before this batch could be sent: the offset was not advanced, so after
-        // a restart it is replayed from the previous offset and no data is lost. The batches that
-        // are still queued must not be delivered either: their offset is behind this one, and
-        // saving it would skip this batch for good.
+        // The process exited before the offset could be written: the offset stays behind this
+        // batch, so the batch is replayed after a restart (it is delivered twice, which is the
+        // price of a delivery that cannot be recorded).
         this.undelivered = true;
         LOG.warning("Process exited with " + batch.size()
-                + " records not delivered (they will be replayed after a restart)");
+                + " records delivered but not stored (they will be replayed after a restart)");
     }
 
     /**
@@ -345,23 +404,6 @@ public class CapturePublisher implements Runnable {
                     producer.send(codec.encode(record, env));
                 }
                 producer.flush();
-                published.addAndGet(batch.size());
-                this.lastDeliveryAt = System.currentTimeMillis();
-                if (batch.resumeOffset() != null) {
-                    this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
-                            + batch.resumeOffset().getPosition();
-                }
-                if (offsetStore != null) {
-                    offsetStore.save(batch.resumeOffset());
-                }
-            } catch (OffsetFencedException e) {
-                this.fenced = true;
-                LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
-                return;
-            } catch (OffsetStoreResetException e) {
-                this.fenced = true;
-                LOG.log(Level.SEVERE, "The offset storage was reset while draining the queue: " + e.getMessage(), e);
-                return;
             } catch (Exception e) {
                 // The drain stops here: this batch was not delivered, so the offset must not move
                 // past it. Delivering the batches that are still queued would save their offset
@@ -375,6 +417,45 @@ public class CapturePublisher implements Runnable {
                                 + " after a restart)",
                         e);
                 return;
+            }
+            // The batch is delivered: the offset is written now. A failure of the write is not a
+            // failure of the delivery, but the drain stops all the same: the offset of a later
+            // batch must not move past a batch whose offset is not stored.
+            published.addAndGet(batch.size());
+            this.lastDeliveryAt = System.currentTimeMillis();
+            if (batch.resumeOffset() != null) {
+                this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
+                        + batch.resumeOffset().getPosition();
+            }
+            if (offsetStore != null) {
+                try {
+                    offsetStore.save(batch.resumeOffset());
+                } catch (OffsetFencedException e) {
+                    this.fenced = true;
+                    LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
+                    return;
+                } catch (OffsetStoreResetException e) {
+                    this.fenced = true;
+                    LOG.log(
+                            Level.SEVERE,
+                            "The offset storage was reset while draining the queue: " + e.getMessage(),
+                            e);
+                    return;
+                } catch (Exception e) {
+                    // The batch is delivered, but its offset is not stored: the offset stays behind
+                    // it and the batch is replayed after a restart. The drain stops here: the
+                    // offset of a later batch must not move past a batch whose offset is not
+                    // stored.
+                    this.undelivered = true;
+                    failures.incrementAndGet();
+                    LOG.log(
+                            Level.WARNING,
+                            "Failed to save the offset while draining the queue during shutdown: " + e.getMessage()
+                                    + " (the batch is delivered, the offset stays behind it: it is replayed after a"
+                                    + " restart)",
+                            e);
+                    return;
+                }
             }
         }
     }

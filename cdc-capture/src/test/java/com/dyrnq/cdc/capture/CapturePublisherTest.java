@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.capture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -171,6 +172,78 @@ class CapturePublisherTest {
             assertEquals(0, store.saveAttempts.get(), "the offset was moved by a term that lost the leadership");
         } finally {
             publisher.stop(1L, false);
+        }
+    }
+
+    @Test
+    @DisplayName("a failure of the offset write does not deliver the batch again")
+    void aFailedOffsetWriteDoesNotDeliverTheBatchAgain() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CountingProducer producer = new CountingProducer();
+        // the storage fails the first two writes, then it works
+        FailingOffsetStore store = new FailingOffsetStore(2);
+
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(() -> store.saved != null), "the offset was not saved");
+
+            // The messages are in the MQ: the failure of the write must not deliver them again.
+            assertEquals(1, producer.sends.get(), "the batch was delivered more than once");
+            assertEquals(3, store.saveAttempts.get(), "the write was not retried");
+            assertEquals(1, publisher.publishedCount(), "the records were counted more than once");
+        } finally {
+            publisher.stop(2_000L, true);
+        }
+    }
+
+    @Test
+    @DisplayName("a failure of the offset write is not reported as a failure of the delivery")
+    void aFailedOffsetWriteIsNotReportedAsAFailureOfTheDelivery() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CountingProducer producer = new CountingProducer();
+        FailingOffsetStore store = new FailingOffsetStore(1);
+
+        LogRecorder recorder = new LogRecorder();
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(() -> store.saved != null), "the offset was not saved");
+
+            String log = recorder.text();
+            assertTrue(log.contains("Failed to save the offset"), "the failure of the write is not told: " + log);
+            assertFalse(
+                    log.contains("Failed to deliver to the MQ"),
+                    "the failure is told as a failure of the delivery: " + log);
+        } finally {
+            publisher.stop(2_000L, true);
+            recorder.close();
+        }
+    }
+
+    @Test
+    @DisplayName("a failure of the delivery delivers the batch again")
+    void aFailedDeliveryDeliversTheBatchAgain() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        // the producer fails the first two flushes, then it works
+        FailingProducer producer = new FailingProducer(2);
+        FakeOffsetStore store = new FakeOffsetStore();
+
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(() -> store.saved != null), "the offset was not saved");
+
+            // The batch was not delivered: it is sent again, and the offset is written once, when
+            // the delivery finally succeeds.
+            assertEquals(3, producer.sends.get(), "the batch was not delivered again");
+            assertEquals(1, store.saveAttempts.get(), "the offset was written more than once");
+            assertEquals(1, publisher.publishedCount(), "the records were counted more than once");
+        } finally {
+            publisher.stop(2_000L, true);
         }
     }
 
@@ -386,6 +459,113 @@ class CapturePublisherTest {
         @Override
         public String type() {
             return "fake";
+        }
+    }
+
+    /**
+     * An offset storage whose write fails a few times before it works.
+     *
+     * <p>It stands for a storage that cannot be reached for a moment (a full disk, a hiccup of
+     * the database).
+     */
+    private static class FailingOffsetStore implements OffsetStore {
+
+        private final AtomicInteger failuresLeft;
+
+        private final AtomicInteger saveAttempts = new AtomicInteger();
+
+        private volatile BinlogOffset saved;
+
+        FailingOffsetStore(int failures) {
+            this.failuresLeft = new AtomicInteger(failures);
+        }
+
+        @Override
+        public BinlogOffset load() {
+            return saved;
+        }
+
+        @Override
+        public void save(BinlogOffset offset) {
+            saveAttempts.incrementAndGet();
+            if (failuresLeft.getAndDecrement() > 0) {
+                throw new IllegalStateException("failed to save the offset");
+            }
+            saved = offset;
+        }
+
+        @Override
+        public long beginTerm() {
+            return 1L;
+        }
+
+        @Override
+        public String type() {
+            return "failing";
+        }
+    }
+
+    /**
+     * A producer whose delivery fails a few times before it works.
+     */
+    private static class FailingProducer implements MqProducer {
+
+        private final AtomicInteger failuresLeft;
+
+        private final AtomicInteger sends = new AtomicInteger();
+
+        FailingProducer(int failures) {
+            this.failuresLeft = new AtomicInteger(failures);
+        }
+
+        @Override
+        public void send(MqMessage message) {
+            sends.incrementAndGet();
+        }
+
+        @Override
+        public void flush() {
+            if (failuresLeft.getAndDecrement() > 0) {
+                throw new IllegalStateException("simulated failure of the delivery");
+            }
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
+     * Records the lines that the publisher writes to the log.
+     */
+    private static class LogRecorder extends java.util.logging.Handler {
+
+        private final java.util.logging.Logger logger =
+                java.util.logging.Logger.getLogger(CapturePublisher.class.getName());
+
+        private final java.util.List<String> lines = Collections.synchronizedList(new ArrayList<>());
+
+        LogRecorder() {
+            logger.addHandler(this);
+        }
+
+        @Override
+        public void publish(java.util.logging.LogRecord record) {
+            lines.add(String.valueOf(record.getMessage()));
+        }
+
+        @Override
+        public void flush() {}
+
+        @Override
+        public void close() {
+            logger.removeHandler(this);
+        }
+
+        /**
+         * @return the lines that were written
+         */
+        String text() {
+            return String.join("\n", lines);
         }
     }
 }

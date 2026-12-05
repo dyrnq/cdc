@@ -2404,6 +2404,13 @@ the process is.
   Streams answer with an error object in the list of the pipeline. Both are checked one by one, so
   a batch that holds a record that was not delivered fails as a whole and is retried — the offset
   never moves past a message that was not delivered.
+- capture: a failure of the **offset write** is not a failure of the **delivery**: the messages are
+  already in the MQ, so the batch is **not sent again** — only the write is retried (with the same
+  backoff). The two failures are told apart in the log, so a storage that cannot be reached is not
+  mistaken for a broker that does not answer. While the write fails, the offset stays **behind** the
+  batch (the batches that are still queued are not delivered either, so that the offset of a later
+  batch does not move past it): the batch is replayed after a restart, which is the price of a
+  delivery that cannot be recorded.
 - capture: a row that **cannot be decoded** (the TABLE_MAP of its table is missing, or its schema
   does not match the binlog) is not consumed either: the offset does not move past it, the capture
   cuts the connection and reads the transaction again. The capture is blocked until the source can
@@ -2865,6 +2872,7 @@ operator needs:
 | `publisher progress: published=… failures=… queued=…/… lastOffset=…`        | the progress of the capture; **the size of the queue is the distance between the binlog thread and the broker** — a queue that grows means that the broker is slower than the source |
 | `Landing failed (retry #N) topic=… messages=… elapsed=…ms: …`                | a landing that fails: the topic, the size of the batch and how long it has been failing; the **first** failure carries the stack trace, the retries only the message |
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
+| `Failed to save the offset (attempt #N), retrying in …ms: the batch is delivered, it is not delivered again: …` | a **failure of the offset write** — the batch is already in the MQ, so it is not sent again, only the write is retried; the problem is the storage, not the broker |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |
 | `the rows of … cannot be decoded, the capture is blocked and the connection is cut: … reason=…` | a row that could not be decoded safely: the **reason** says why (the source does not send the column names of the position, the source does not send the whole row, or the schema of the table cannot be read). The row is **not lost** — the offset does not move past it, the transaction is read again — and the counters `schema.mismatch` / `schema.blocked` of `/status` count it |
