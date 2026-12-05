@@ -142,6 +142,20 @@ public class ZkLeaderElector implements LeaderElector {
      */
     private final ConnectionStateListener curatorConnectionListener = (client, newState) -> connectionChanged(newState);
 
+    /**
+     * The watch of the candidates.
+     *
+     * <p>It is <b>one object</b> for the whole life of the elector, and every read of the
+     * candidates registers it again. The client of ZooKeeper keeps the watchers of a path in a
+     * set, and a set holds one copy of an object: the same watcher is registered once, so the set
+     * stays of the size of one, and a change of the candidates is told once.
+     *
+     * <p>A watcher of its own for every read would fill the set: the set only grows, and a change
+     * would be told to every watcher that was ever registered (and every notification starts a
+     * thread that reads the candidates again, so the set would grow all the more).
+     */
+    private final Watcher candidatesWatcher = (Watcher) this::candidatesChanged;
+
     public ZkLeaderElector(CuratorFramework client, String electionPath, String sourceId, List<ACL> acl) {
         this(client, electionPath, sourceId, acl, "");
     }
@@ -591,9 +605,9 @@ public class ZkLeaderElector implements LeaderElector {
         // The watch is attached to the read: the candidates are read and their change is watched
         // in one go. A watch of ZooKeeper is one-shot, so the next read watches again - the poll
         // reads them anyway, and a notification that is lost costs one interval of the poll.
-        return client.getChildren()
-                .usingWatcher((Watcher) this::candidatesChanged)
-                .forPath(electionPath);
+        // The watcher is the same object every time, so the client of ZooKeeper keeps one watcher
+        // for the path and not one per read.
+        return client.getChildren().usingWatcher(candidatesWatcher).forPath(electionPath);
     }
 
     /**
@@ -610,7 +624,8 @@ public class ZkLeaderElector implements LeaderElector {
             return;
         }
         // A watch of ZooKeeper is one-shot: it is armed again, so that the next change is told as
-        // well. The read is what arms the watch.
+        // well. The read is what arms the watch, and it is the same watcher every time, so the
+        // client of ZooKeeper keeps one watcher for the path.
         watchAgain();
         LeaderElectorListener l = this.listener;
         if (l == null) {
