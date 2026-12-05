@@ -652,9 +652,18 @@ CREATE TABLE IF NOT EXISTS cdc.cdc_offset (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 DELETE FROM cdc.cdc_offset;
 
+CREATE TABLE IF NOT EXISTS cdc.cdc_offset_term (
+  source_id       VARCHAR(191) NOT NULL,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+DELETE FROM cdc.cdc_offset_term;
+
 CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
 GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
 GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset TO '$CDC_USER'@'%';
+GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset_term TO '$CDC_USER'@'%';
 FLUSH PRIVILEGES;
 SQL
 info "the fixture is ready"

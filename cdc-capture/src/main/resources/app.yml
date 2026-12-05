@@ -146,6 +146,9 @@ cdc:
     #            driver      (the JDBC driver to load, e.g. org.postgresql.Driver)
     #            schema      (the schema of the offset table, default cdc)
     #            table       (the name of the offset table, default cdc_offset)
+    #            term-table  (the name of the table of the terms, default <table>_term; the
+    #                         fencing token lives there, so that the restore of the offset does
+    #                         not move it)
     #            auto-create (whether the table is created when it does not exist, default true)
     # zookeeper: path        (the path of the znode, default /cdc/<host>:<port>/offset)
     #            connect     (the connection string of the ensemble, default 127.0.0.1:2181)
@@ -156,6 +159,9 @@ cdc:
     #            tls         (whether the connection is encrypted, default false)
     #            tls-ca-file, tls-cert-file, tls-key-file, tls-verify-hostname
     # redis:     key         (the key of the hash, default cdc:offset:<host>:<port>)
+    #            term-key    (the key of the fencing token, default cdc:term:<host>:<port>; the
+    #                         token lives in a key of its own, so that the restore of the offset
+    #                         does not move it)
     #            host, port, auth, username, database, timeout-ms, key-prefix
     #            tls         (whether the connection is encrypted, default false)
     #            tls-ca-file, tls-cert-file, tls-key-file, tls-verify-hostname

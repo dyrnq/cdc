@@ -57,10 +57,25 @@ public class MysqlDialect implements JdbcDialect {
     }
 
     @Override
+    public String createTermTableSql(String qualifiedTable) {
+        return "CREATE TABLE IF NOT EXISTS " + qualifiedTable + " ("
+                + "`source_id` VARCHAR(191) NOT NULL,"
+                + "`epoch` BIGINT NOT NULL DEFAULT 0,"
+                + "`updated_at` BIGINT NOT NULL DEFAULT 0,"
+                + "PRIMARY KEY (`source_id`)"
+                + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+    }
+
+    @Override
     public String insertIfAbsentSql(String qualifiedTable) {
         return "INSERT IGNORE INTO " + qualifiedTable
                 + " (source_id, binlog_file, binlog_position, gtid, event_ts, epoch, updated_at)"
                 + " VALUES (?, '', 0, '', 0, 0, 0)";
+    }
+
+    @Override
+    public String insertTermIfAbsentSql(String qualifiedTable) {
+        return "INSERT IGNORE INTO " + qualifiedTable + " (source_id, epoch, updated_at) VALUES (?, ?, 0)";
     }
 
     @Override

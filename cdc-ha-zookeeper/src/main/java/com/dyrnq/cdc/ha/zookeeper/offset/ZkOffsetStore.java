@@ -1,5 +1,6 @@
 package com.dyrnq.cdc.ha.zookeeper.offset;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -12,10 +13,12 @@ import org.apache.zookeeper.data.ACL;
 import org.apache.zookeeper.data.Stat;
 import com.dyrnq.cdc.ha.zookeeper.ZkAclException;
 import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
+import com.dyrnq.cdc.ha.zookeeper.ZkPaths;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -33,21 +36,34 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * (stale or missing) offset: it would either replay a part of the stream or skip a part of it.
  *
  * <p><b>Fencing</b>: every leadership term gets its own {@code epoch}, which is bumped when the
- * term starts. The epoch is stored in the payload of the znode, and a write is only accepted when
- * the epoch of the payload is still the current one. A leader that has been replaced can no longer
- * overwrite the offset of the new leader — the write is rejected with an
- * {@link OffsetFencedException}.
+ * term starts. The epoch of the payload says which term wrote the offset.
+ *
+ * <p><b>The token lives in a znode of its own</b>: the token is not the epoch of the payload, it is
+ * the number that the znode {@code /cdc/10.0.0.9:3306/offset-term} holds. The token has to
+ * outlive the backup and the restore of the offset: an operator who restores the znode of the
+ * offset from a backup would restore the epoch of the payload as well, and the leader that was
+ * fenced out would write again (the payload would match its epoch) while the real leader would be
+ * fenced out in return. With the token in a znode of its own, the restore of the offset does not
+ * move the token: the fenced out leader stays fenced out.
+ *
+ * <p>The znode of the token is also what tells <b>a reset</b> and <b>a first start</b> apart: the
+ * znode of the token is there and the znode of the offset is not, then the storage has been
+ * emptied (or restored) behind the back of the capture. The capture does not know where it is any
+ * more, so it does not write an offset and says what has to be repaired (see
+ * {@link OffsetStoreResetException}).
  *
  * <p><b>The compare-and-set</b>: the version of the data of a znode ({@code dataVersion}) is
  * incremented on every write and it can be used as a condition of a write. It is the counterpart
  * of the {@code UPDATE ... WHERE epoch = ?} of the MySQL storage:
  *
  * <ul>
- *     <li>{@link #beginTerm()} reads the payload and its version, bumps the epoch and writes it
- *         back <b>with the version it has read</b>. When the version has moved in the meantime the
- *         write is rejected by the server and the term is started again with the fresh state;</li>
- *     <li>{@link #save(BinlogOffset)} does the same, but it also checks that the epoch of the
- *         payload is still the one of this process.</li>
+ *     <li>{@link #beginTerm()} reads the znode of the token and its version, bumps the epoch and
+ *         writes it back <b>with the version it has read</b>. When the version has moved in the
+ *         meantime the write is rejected by the server and the term is started again with the
+ *         fresh state;</li>
+ *     <li>{@link #save(BinlogOffset)} writes the offset with the version of the znode of the
+ *         offset and checks the version of the znode of the token <b>in the same transaction</b>:
+ *         a leader that has been replaced cannot slip in between the check and the write.</li>
  * </ul>
  *
  * <p>Because the epoch is only bumped by a successful compare-and-set, it grows monotonically and
@@ -78,6 +94,12 @@ public class ZkOffsetStore implements OffsetStore {
 
     private final String offsetPath;
 
+    /**
+     * The znode that holds the token of the leadership. It is a sibling of the znode of the
+     * offset, so that the backup and the restore of the offset do not move the token.
+     */
+    private final String termPath;
+
     private final String sourceId;
 
     /**
@@ -91,9 +113,17 @@ public class ZkOffsetStore implements OffsetStore {
 
     private volatile long epoch;
 
+    /**
+     * The version of the znode of the token when the term was taken. It is the condition of the
+     * write of the offset: the version moves with every term, so a leader that has been replaced
+     * cannot write any more.
+     */
+    private volatile int termVersion = -1;
+
     public ZkOffsetStore(CuratorFramework client, String offsetPath, String sourceId, List<ACL> acl) {
         this.client = client;
         this.offsetPath = offsetPath;
+        this.termPath = ZkPaths.termPath(offsetPath);
         this.sourceId = sourceId;
         this.acl = acl == null || acl.isEmpty() ? ZooDefs.Ids.OPEN_ACL_UNSAFE : acl;
         this.mapper = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -148,10 +178,15 @@ public class ZkOffsetStore implements OffsetStore {
     }
 
     /**
-     * Saves the offset, fenced by the epoch of the current leadership term.
+     * Saves the offset, fenced by the token of the current leadership term.
+     *
+     * <p>The write is refused when the token of the storage is not the one of this process: the
+     * leader that has been replaced cannot overwrite the offset of the new leader.
      *
      * @param offset the offset; {@code null} means "ignore"
-     * @throws OffsetFencedException when another leader has taken over in the meantime
+     * @throws OffsetFencedException     when another leader has taken over in the meantime
+     * @throws OffsetStoreResetException when the storage has been reset (the znode of the offset
+     *                                   is gone and the token is still there)
      */
     @Override
     public void save(BinlogOffset offset) {
@@ -162,21 +197,16 @@ public class ZkOffsetStore implements OffsetStore {
             throw new IllegalStateException("beginTerm() must be called before the offset is saved");
         }
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-            Stat stat = new Stat();
-            byte[] data;
+            Stat offsetStat = new Stat();
             try {
-                data = client.getData().storingStatIn(stat).forPath(offsetPath);
+                client.getData().storingStatIn(offsetStat).forPath(offsetPath);
             } catch (KeeperException.NoNodeException e) {
-                throw new OffsetFencedException("The offset write was rejected: the node " + offsetPath + " of "
-                        + sourceId + " is gone, the leadership has been taken over");
+                // The record of the offset is gone: the storage has been reset. The offset is not
+                // written: the capture does not know where it is.
+                throw resetException();
             } catch (Exception e) {
                 throw new IllegalStateException(
                         "Failed to save the offset into " + offsetPath + ": " + e.getMessage(), e);
-            }
-            long stored = readEpoch(data);
-            if (stored != epoch) {
-                throw new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
-                        + " has been taken over (epoch " + epoch + " is not the current one, it is " + stored + ")");
             }
             ZkOffset payload = new ZkOffset(
                     epoch,
@@ -185,10 +215,33 @@ public class ZkOffsetStore implements OffsetStore {
                     offset.getGtid() == null ? "" : offset.getGtid(),
                     offset.getEventTs());
             try {
-                client.setData().withVersion(stat.getVersion()).forPath(offsetPath, write(payload));
+                // The check of the token and the write of the offset are one transaction: the
+                // leader that has been replaced cannot slip in between them.
+                client.inTransaction()
+                        .check()
+                        .withVersion(termVersion)
+                        .forPath(termPath)
+                        .and()
+                        .setData()
+                        .withVersion(offsetStat.getVersion())
+                        .forPath(offsetPath, write(payload))
+                        .and()
+                        .commit();
                 return;
+            } catch (KeeperException.NoNodeException e) {
+                // The znode of the token or the znode of the offset is gone: the storage has been
+                // reset.
+                throw resetException();
             } catch (KeeperException.BadVersionException e) {
-                // Somebody wrote in the meantime: the epoch may have moved on, so it is read again
+                // The token has moved on (the writer has been fenced), or the znode of the offset
+                // has been written in the meantime (the state is read again and the write is done
+                // again).
+                long current = readTermEpoch();
+                if (current != epoch) {
+                    throw new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
+                            + " has been taken over (epoch " + epoch + " is not the current one, it is " + current
+                            + ")");
+                }
                 continue;
             } catch (Exception e) {
                 throw new IllegalStateException(
@@ -202,52 +255,87 @@ public class ZkOffsetStore implements OffsetStore {
     /**
      * Starts a new leadership term: bumps the fencing token and keeps it locally.
      *
+     * <p>The token is bumped in the znode of the token, and the bump is a compare-and-set: two
+     * candidates that try to take over at the same time cannot both get the same token.
+     *
      * @return the new epoch
+     * @throws OffsetStoreResetException when the storage has been reset: the znode of the token is
+     *                                    there and the znode of the offset is not
      */
     @Override
     public long beginTerm() {
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-            Stat stat = new Stat();
-            byte[] data = null;
+            Stat termStat = new Stat();
+            byte[] termData = null;
             try {
-                data = client.getData().storingStatIn(stat).forPath(offsetPath);
+                termData = client.getData().storingStatIn(termStat).forPath(termPath);
             } catch (KeeperException.NoNodeException e) {
-                // the node does not exist yet
+                // the znode of the token does not exist yet
             } catch (Exception e) {
                 throw new IllegalStateException(
-                        "Failed to start a new leadership term on " + offsetPath + ": " + e.getMessage(), e);
+                        "Failed to start a new leadership term on " + termPath + ": " + e.getMessage(), e);
             }
-            // The offset itself is kept: only the epoch is bumped. The new leader has to resume
+            Stat offsetStat = new Stat();
+            byte[] offsetData = null;
+            try {
+                offsetData = client.getData().storingStatIn(offsetStat).forPath(offsetPath);
+            } catch (KeeperException.NoNodeException e) {
+                // the znode of the offset does not exist yet
+            } catch (Exception e) {
+                throw new IllegalStateException(
+                        "Failed to read the offset from " + offsetPath + ": " + e.getMessage(), e);
+            }
+            // The offset itself is kept: only the token is bumped. The new leader has to resume
             // from the position of the previous one, so clearing the payload here would make it
             // start from the current position of the server and skip the increment in between.
             // A payload that cannot be read stops the term: it must not be overwritten here (the
             // bytes of a broken payload are the evidence of the breakage, and the capture has to
             // decide what happens - the policy of a corrupted offset).
-            ZkOffset stored = read(data);
-            long next = (stored == null ? 0L : stored.epoch) + 1;
-            ZkOffset payload = new ZkOffset(
-                    next,
-                    stored == null ? "" : stored.file,
-                    stored == null ? 0L : stored.position,
-                    stored == null ? "" : stored.gtid,
-                    stored == null ? 0L : stored.eventTs);
+            ZkOffset stored = offsetData == null ? null : read(offsetData);
+            if (termData != null && offsetData == null) {
+                // The token is there and the offset is not: the storage has been emptied (or
+                // restored from a backup) behind the back of the capture. The offset must not be
+                // rebuilt here: the capture would not know where it is.
+                throw resetException();
+            }
+            // The token starts from the epoch of the offset, so that it does not go back when a
+            // deployment that ran the previous version is upgraded.
+            long current = termData == null ? 0L : readEpoch(termData);
+            if (termData == null && stored != null) {
+                current = stored.epoch;
+            }
+            long next = current + 1;
             try {
-                if (data == null) {
+                if (offsetData == null) {
+                    // the first start of this source: the znode of the offset is created empty
+                    createOffsetNode();
+                }
+                Stat written = new Stat();
+                if (termData == null) {
                     client.create()
                             .creatingParentsIfNeeded()
-                            .withMode(CreateMode.PERSISTENT)
-                            .forPath(offsetPath, write(payload));
+                            .storingStatIn(written)
+                            .forPath(termPath, writeTerm(next));
                     // The node was just created: this is the moment where the backend can tell
                     // that the ensemble accepted the identity of the client and applied the ACL.
-                    ZkAcls.verify(client, offsetPath, acl);
+                    ZkAcls.verify(client, termPath, acl);
                 } else {
-                    client.setData().withVersion(stat.getVersion()).forPath(offsetPath, write(payload));
+                    written =
+                            client.setData().withVersion(termStat.getVersion()).forPath(termPath, writeTerm(next));
                     // The node was created by a previous run: it keeps the ACL it was created
                     // with, so it can be more permissive than the one of the backend.
-                    ZkAcls.checkPermissive(client, offsetPath, acl);
+                    ZkAcls.checkPermissive(client, termPath, acl);
                 }
+                this.termVersion = written.getVersion();
                 this.epoch = next;
-                LOG.info("New leadership term: source=" + sourceId + " epoch=" + next + " node=" + offsetPath);
+                if (stored != null) {
+                    // The epoch of the payload says which term owns the offset. It fences the
+                    // replicas that run the previous version of the capture.
+                    ZkOffset payload = new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
+                    client.setData().withVersion(offsetStat.getVersion()).forPath(offsetPath, write(payload));
+                }
+                LOG.info("New leadership term: source=" + sourceId + " epoch=" + next + " node=" + offsetPath + " term="
+                        + termPath);
                 ZkAcls.checkParents(client, offsetPath, acl);
                 return next;
             } catch (KeeperException.BadVersionException | KeeperException.NodeExistsException e) {
@@ -261,11 +349,11 @@ public class ZkOffsetStore implements OffsetStore {
                 throw e;
             } catch (Exception e) {
                 throw new IllegalStateException(
-                        "Failed to start a new leadership term on " + offsetPath + ": " + e.getMessage(), e);
+                        "Failed to start a new leadership term on " + termPath + ": " + e.getMessage(), e);
             }
         }
         throw new IllegalStateException(
-                "Failed to start a new leadership term on " + offsetPath + ": the node keeps changing");
+                "Failed to start a new leadership term on " + termPath + ": the node keeps changing");
     }
 
     /**
@@ -288,6 +376,13 @@ public class ZkOffsetStore implements OffsetStore {
      */
     public String offsetPath() {
         return offsetPath;
+    }
+
+    /**
+     * @return the path of the znode that holds the token of the leadership
+     */
+    public String termPath() {
+        return termPath;
     }
 
     @Override
@@ -313,12 +408,76 @@ public class ZkOffsetStore implements OffsetStore {
     }
 
     /**
+     * Creates the znode of the offset when it does not exist yet.
+     *
+     * @throws Exception when the znode cannot be created
+     */
+    private void createOffsetNode() throws Exception {
+        try {
+            client.create()
+                    .creatingParentsIfNeeded()
+                    .withMode(CreateMode.PERSISTENT)
+                    .forPath(offsetPath, write(new ZkOffset(0L, "", 0L, "", 0L)));
+            ZkAcls.verify(client, offsetPath, acl);
+        } catch (KeeperException.NodeExistsException e) {
+            // somebody else created it in the meantime: nothing to do
+        }
+    }
+
+    /**
+     * Reads the token that the znode of the token holds.
+     *
+     * @return the token, or {@code -1} when the znode is gone
+     */
+    private long readTermEpoch() {
+        try {
+            byte[] data = client.getData().forPath(termPath);
+            return readEpoch(data);
+        } catch (KeeperException.NoNodeException e) {
+            return -1L;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
+            return -1L;
+        }
+    }
+
+    /**
      * @param data the payload of the znode
      * @return the epoch of the payload (0 when it cannot be read)
      */
     private long readEpoch(byte[] data) {
-        ZkOffset offset = read(data);
-        return offset == null ? 0L : offset.epoch;
+        if (data == null || data.length == 0) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(new String(data, StandardCharsets.UTF_8).trim());
+        } catch (NumberFormatException e) {
+            LOG.log(Level.WARNING, "The token of " + sourceId + " is not a number: " + e.getMessage());
+            return 0L;
+        }
+    }
+
+    /**
+     * @param epoch the token of the term
+     * @return the payload of the znode of the token
+     */
+    private byte[] writeTerm(long epoch) {
+        return String.valueOf(epoch).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The reason why the storage cannot be used: the znode of the offset is gone and the znode of
+     * the token is still there, so the storage has been emptied (or restored) behind the back of
+     * the capture.
+     *
+     * @return the exception
+     */
+    private OffsetStoreResetException resetException() {
+        return new OffsetStoreResetException("The offset of " + sourceId + " is gone from " + offsetPath
+                + " while the term " + epoch + " is still the current one: the storage has been reset (it was"
+                + " emptied, or it was restored from a backup). The offset is not written: the capture does not know"
+                + " where it is. Restore the record of the offset, or empty the record of the term as well (the"
+                + " capture then starts from the beginning, and the window that was lost is lost).");
     }
 
     /**

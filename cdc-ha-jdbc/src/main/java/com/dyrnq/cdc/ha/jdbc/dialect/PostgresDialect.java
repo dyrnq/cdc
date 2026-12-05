@@ -66,10 +66,26 @@ public class PostgresDialect implements JdbcDialect {
     }
 
     @Override
+    public String createTermTableSql(String qualifiedTable) {
+        return "CREATE TABLE IF NOT EXISTS " + qualifiedTable + " ("
+                + "\"source_id\" VARCHAR(191) NOT NULL,"
+                + "\"epoch\" BIGINT NOT NULL DEFAULT 0,"
+                + "\"updated_at\" BIGINT NOT NULL DEFAULT 0,"
+                + "PRIMARY KEY (\"source_id\")"
+                + ")";
+    }
+
+    @Override
     public String insertIfAbsentSql(String qualifiedTable) {
         return "INSERT INTO " + qualifiedTable
                 + " (source_id, binlog_file, binlog_position, gtid, event_ts, epoch, updated_at)"
                 + " VALUES (?, '', 0, '', 0, 0, 0) ON CONFLICT (source_id) DO NOTHING";
+    }
+
+    @Override
+    public String insertTermIfAbsentSql(String qualifiedTable) {
+        return "INSERT INTO " + qualifiedTable
+                + " (source_id, epoch, updated_at) VALUES (?, ?, 0) ON CONFLICT (source_id) DO NOTHING";
     }
 
     @Override

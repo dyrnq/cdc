@@ -718,6 +718,8 @@ run_cell() {
   CELL_PREFIX="mx-${mq}-${ha}-${sink}${suffix}:"
   # The table of the shared offset of the jdbc backend.
   OFFSET_TABLE="cdc_offset_${mq}_${ha}_${sink}${suffix}"
+  # The table of the terms of the jdbc backend: the fencing token lives there.
+  OFFSET_TERM_TABLE="${OFFSET_TABLE}_term"
   # The name of the lock of the election.
   LOCK_NAME="cdc-mx-${mq}-${ha}-${sink}${suffix}"
   SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
@@ -727,6 +729,7 @@ run_cell() {
   # The paths of the zookeeper backend.
   ZK_ROOT="/cdc-mx/${mq}-${ha}-${sink}${suffix}"
   ZK_OFFSET_PATH="$ZK_ROOT/offset"
+  ZK_TERM_PATH="$ZK_OFFSET_PATH-term"
   ZK_ELECTION_PATH="$ZK_ROOT/election"
   # The keys of the Redis of the HA mode.
   REDIS_LOCK_KEY="${CELL_PREFIX}cdc:lock:${LOCK_NAME}"

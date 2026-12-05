@@ -1,12 +1,14 @@
 package com.dyrnq.cdc.ha.jdbc.offset;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.stream.Stream;
@@ -20,6 +22,7 @@ import com.dyrnq.cdc.ha.jdbc.TestDatabases;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Tests of {@link JdbcOffsetStore}, the shared offset storage of a JDBC database.
@@ -316,14 +319,128 @@ class JdbcOffsetStoreTest {
      * @param values   the values of the broken record
      */
     private static void breakTheRecord(TestDatabases.Database database, String values) {
-        String qualified = "mysql".equals(database.name())
-                ? "`" + database.schema() + "`.`" + database.table() + "`"
-                : "\"" + database.schema() + "\".\"" + database.table() + "\"";
         try (Connection c = TestDatabases.connect(database);
                 Statement st = c.createStatement()) {
-            st.executeUpdate("UPDATE " + qualified + " SET " + values + " WHERE source_id = '" + TEST_SOURCE + "'");
+            st.executeUpdate("UPDATE " + qualified(database, database.table()) + " SET " + values
+                    + " WHERE source_id = '" + TEST_SOURCE + "'");
         } catch (SQLException e) {
             throw new IllegalStateException("failed to break the record of the offset: " + e.getMessage(), e);
         }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a storage that was reset is not rebuilt with the epoch of the writer")
+    void aResetStorageIsNotRebuilt(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore leader = store(database);
+        leader.beginTerm();
+        leader.save(new BinlogOffset("mysql-bin.000004", 100));
+
+        // The record of the offset is gone: the storage has been emptied (or restored from a
+        // backup) behind the back of the capture.
+        deleteTheOffsetRow(database);
+
+        // The term does not rebuild the record with the epoch of the writer: the capture does not
+        // know where it is, so it says what has to be repaired.
+        OffsetStoreResetException e = assertThrows(OffsetStoreResetException.class, leader::beginTerm);
+        assertTrue(e.getMessage().contains("reset"), e.getMessage());
+
+        // The write of the offset is refused as well.
+        assertThrows(OffsetStoreResetException.class, () -> leader.save(new BinlogOffset("mysql-bin.000004", 200)));
+
+        // The record of the offset is still gone: it was not rebuilt.
+        assertFalse(theOffsetRowExists(database), "the record of the offset must not be rebuilt");
+        leader.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("an offset that is restored does not give the write right back")
+    void aRestoredOffsetDoesNotGiveTheWriteRightBack(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore leader = store(database);
+        leader.beginTerm();
+        leader.save(new BinlogOffset("mysql-bin.000004", 100));
+
+        // another replica takes over: the token moves on
+        JdbcOffsetStore standby = store(database);
+        standby.beginTerm();
+        assertEquals(2L, standby.epoch());
+
+        // The operator restores the record of the offset from a backup: the epoch of the record
+        // goes back to the epoch of the leader that was replaced.
+        restoreTheEpochOfTheOffset(database, 1L);
+
+        // The leader that was replaced cannot write any more: the token of the leadership lives in
+        // a record of its own, and the restore of the offset does not move it.
+        assertThrows(OffsetFencedException.class, () -> leader.save(new BinlogOffset("mysql-bin.000004", 200)));
+
+        // The real leader writes.
+        standby.save(new BinlogOffset("mysql-bin.000004", 300));
+        BinlogOffset loaded = standby.load();
+        assertNotNull(loaded);
+        assertEquals(300L, loaded.getPosition());
+        leader.close();
+        standby.close();
+    }
+
+    /**
+     * Removes the record of the source from the table of the offset.
+     *
+     * @param database the database
+     */
+    private static void deleteTheOffsetRow(TestDatabases.Database database) {
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement()) {
+            st.executeUpdate("DELETE FROM " + qualified(database, database.table()) + " WHERE source_id = '"
+                    + TEST_SOURCE + "'");
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to remove the record of the offset: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Writes the epoch of the leader that was replaced back into the record of the offset, the way
+     * a restore of a backup would.
+     *
+     * @param database the database
+     * @param epoch    the epoch of the backup
+     */
+    private static void restoreTheEpochOfTheOffset(TestDatabases.Database database, long epoch) {
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement()) {
+            st.executeUpdate("UPDATE " + qualified(database, database.table()) + " SET epoch = " + epoch
+                    + " WHERE source_id = '" + TEST_SOURCE + "'");
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to restore the record of the offset: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * @param database the database
+     * @return whether the record of the source is in the table of the offset
+     */
+    private static boolean theOffsetRowExists(TestDatabases.Database database) {
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT 1 FROM " + qualified(database, database.table())
+                    + " WHERE source_id = '" + TEST_SOURCE + "'")) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to read the record of the offset: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * @param database the database
+     * @param table    the name of the table
+     * @return the qualified name of the table, quoted the way the database wants it
+     */
+    private static String qualified(TestDatabases.Database database, String table) {
+        return "mysql".equals(database.name())
+                ? "`" + database.schema() + "`.`" + table + "`"
+                : "\"" + database.schema() + "\".\"" + table + "\"";
     }
 }

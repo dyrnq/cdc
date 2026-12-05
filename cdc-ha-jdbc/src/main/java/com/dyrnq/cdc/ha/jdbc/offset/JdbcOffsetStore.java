@@ -15,6 +15,7 @@ import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Shared offset storage: one row per source in a table of a JDBC database.
@@ -27,7 +28,7 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
  *   binlog_position BIGINT       NOT NULL,
  *   gtid            VARCHAR(4096) NOT NULL DEFAULT '',
  *   event_ts        BIGINT       NOT NULL DEFAULT 0,
- *   epoch           BIGINT       NOT NULL DEFAULT 0,   -- fencing token
+ *   epoch           BIGINT       NOT NULL DEFAULT 0,   -- the term that wrote this offset
  *   updated_at      BIGINT       NOT NULL DEFAULT 0,
  *   PRIMARY KEY (source_id)
  * );
@@ -46,6 +47,30 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
  * term starts. The offset is written with {@code WHERE epoch = ?}: a leader that has been replaced
  * can no longer overwrite the offset of the new leader — the write is rejected with an
  * {@link OffsetFencedException}.
+ *
+ * <p><b>The token lives in a record of its own</b>: the epoch is not the epoch column of the offset
+ * row, it is the epoch of a row of the table of the terms:
+ *
+ * <pre>{@code
+ * CREATE TABLE cdc.cdc_offset_term (
+ *   source_id  VARCHAR(191) NOT NULL,
+ *   epoch      BIGINT       NOT NULL DEFAULT 0,   -- the fencing token
+ *   updated_at BIGINT       NOT NULL DEFAULT 0,
+ *   PRIMARY KEY (source_id)
+ * );
+ * }</pre>
+ *
+ * <p>The token has to outlive the backup and the restore of the offset: an operator who restores
+ * the table of the offset from a backup would restore the epoch of the offset as well, and the
+ * leader that was fenced out would write again (the row would match its epoch) while the real
+ * leader would be fenced out in return. With the token in a record of its own, the restore of the
+ * offset does not move the token: the fenced out leader stays fenced out.
+ *
+ * <p>The record of the term is also what tells <b>a reset</b> and <b>a first start</b> apart: the
+ * record of the term is there and the record of the offset is not, then the storage has been
+ * emptied (or restored) behind the back of the capture. The capture does not know where it is
+ * any more, so it does not write an offset and says what has to be repaired (see
+ * {@link OffsetStoreResetException}).
  *
  * <p>The table lives in its own schema (the metadata of the capture job does not belong into the
  * schema of the captured data). The connection itself has no default database, so the table is
@@ -79,6 +104,11 @@ public class JdbcOffsetStore implements OffsetStore {
      */
     private final String table;
 
+    /**
+     * The name of the table that holds the terms, without the schema.
+     */
+    private final String termTable;
+
     private final String schema;
 
     private final String sourceId;
@@ -90,7 +120,7 @@ public class JdbcOffsetStore implements OffsetStore {
     private volatile JdbcDialect dialect;
 
     /**
-     * Whether the schema and the table have been created already (they are created once).
+     * Whether the schema and the tables have been created already (they are created once).
      */
     private volatile boolean ensured;
 
@@ -104,8 +134,23 @@ public class JdbcOffsetStore implements OffsetStore {
             String table,
             String sourceId,
             boolean autoCreate) {
+        this(jdbcUrl, username, password, schema, table, defaultTermTable(table), sourceId, autoCreate);
+    }
+
+    public JdbcOffsetStore(
+            String jdbcUrl,
+            String username,
+            String password,
+            String schema,
+            String table,
+            String termTable,
+            String sourceId,
+            boolean autoCreate) {
         if (table == null || !IDENTIFIER.matcher(table).matches()) {
             throw new IllegalArgumentException("Invalid offset table name: " + table);
+        }
+        if (termTable == null || !IDENTIFIER.matcher(termTable).matches()) {
+            throw new IllegalArgumentException("Invalid term table name: " + termTable);
         }
         if (schema != null && !schema.isBlank() && !IDENTIFIER.matcher(schema).matches()) {
             throw new IllegalArgumentException("Invalid offset schema name: " + schema);
@@ -115,8 +160,19 @@ public class JdbcOffsetStore implements OffsetStore {
         this.password = password;
         this.schema = schema == null ? "" : schema.trim();
         this.table = table;
+        this.termTable = termTable;
         this.sourceId = sourceId;
         this.autoCreate = autoCreate;
+    }
+
+    /**
+     * The default name of the table that holds the terms.
+     *
+     * @param table the name of the table of the offset
+     * @return the name of the table of the terms
+     */
+    public static String defaultTermTable(String table) {
+        return table + "_term";
     }
 
     /**
@@ -135,7 +191,7 @@ public class JdbcOffsetStore implements OffsetStore {
     public BinlogOffset load() {
         // The table may not exist yet (the first term creates it): then there is no offset, and
         // the answer is "none" instead of a failure.
-        ensureTable();
+        ensureTables();
         String sql =
                 "SELECT binlog_file, binlog_position, gtid, event_ts FROM " + qualifiedTable() + " WHERE source_id = ?";
         try {
@@ -180,11 +236,16 @@ public class JdbcOffsetStore implements OffsetStore {
     }
 
     /**
-     * Saves the offset, fenced by the epoch of the current leadership term.
+     * Saves the offset, fenced by the token of the current leadership term.
+     *
+     * <p>The write is refused when the token of the storage is not the one of this process: the
+     * leader that has been replaced cannot overwrite the offset of the new leader.
      *
      * @param offset the offset; {@code null} means "ignore"
-     * @throws OffsetFencedException  when another leader has taken over in the meantime
-     * @throws IllegalStateException when the offset cannot be written
+     * @throws OffsetFencedException       when another leader has taken over in the meantime
+     * @throws OffsetStoreResetException   when the storage has been reset (the record of the offset
+     *                                     is gone and the token is still there)
+     * @throws IllegalStateException       when the offset cannot be written
      */
     @Override
     public void save(BinlogOffset offset) {
@@ -194,9 +255,12 @@ public class JdbcOffsetStore implements OffsetStore {
         if (epoch <= 0) {
             throw new IllegalStateException("beginTerm() must be called before the offset is saved");
         }
+        // The write is fenced by the record of the term: the token of the leadership lives there,
+        // and it does not travel with the backup of the offset. The check and the write are one
+        // statement, so a leader that has been replaced cannot slip in between them.
         String update = "UPDATE " + qualifiedTable()
-                + " SET binlog_file = ?, binlog_position = ?, gtid = ?, event_ts = ?, updated_at = ?"
-                + " WHERE source_id = ? AND epoch = ?";
+                + " SET binlog_file = ?, binlog_position = ?, gtid = ?, event_ts = ?, epoch = ?, updated_at = ?"
+                + " WHERE source_id = ? AND (SELECT epoch FROM " + qualifiedTermTable() + " WHERE source_id = ?) = ?";
         try {
             Connection c = open();
             try (PreparedStatement ps = c.prepareStatement(update)) {
@@ -204,19 +268,14 @@ public class JdbcOffsetStore implements OffsetStore {
                 ps.setLong(2, offset.getPosition());
                 ps.setString(3, offset.getGtid() == null ? "" : offset.getGtid());
                 ps.setLong(4, offset.getEventTs());
-                ps.setLong(5, System.currentTimeMillis());
-                ps.setString(6, sourceId);
-                ps.setLong(7, epoch);
+                ps.setLong(5, epoch);
+                ps.setLong(6, System.currentTimeMillis());
+                ps.setString(7, sourceId);
+                ps.setString(8, sourceId);
+                ps.setLong(9, epoch);
                 if (ps.executeUpdate() == 1) {
                     return;
                 }
-                // 0 rows: either the row does not exist (it was deleted) or the epoch has moved
-                if (!rowExists()) {
-                    insert(offset);
-                    return;
-                }
-                throw new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
-                        + " has been taken over (epoch " + epoch + " is not the current one)");
             }
         } catch (SQLException e) {
             LOG.log(Level.WARNING, "Failed to save the offset into " + table + ": " + e.getMessage(), e);
@@ -227,30 +286,53 @@ public class JdbcOffsetStore implements OffsetStore {
             // the same way).
             throw new IllegalStateException("Failed to save the offset into " + table + ": " + e.getMessage(), e);
         }
+        // 0 rows: the token has moved on, or the record of the offset is gone
+        throw rejectedWrite();
     }
 
     /**
      * Starts a new leadership term: bumps the fencing token and keeps it locally.
      *
+     * <p>The token is bumped in the record of the term, and the bump is atomic: two candidates
+     * that try to take over at the same time cannot both get the same token.
+     *
      * @return the new epoch
+     * @throws OffsetStoreResetException when the storage has been reset: the record of the term is
+     *                                    there and the record of the offset is not
      */
     @Override
     public long beginTerm() {
-        ensureTable();
+        ensureTables();
         try {
             Connection c = open();
             JdbcDialect d = dialect();
-            try (PreparedStatement ps = c.prepareStatement(d.insertIfAbsentSql(qualifiedTable()))) {
+            boolean termExists = termRowExists();
+            boolean offsetExists = rowExists();
+            if (termExists && !offsetExists) {
+                // The token is there and the offset is not: the storage has been emptied (or
+                // restored from a backup) behind the back of the capture. The offset must not be
+                // rebuilt here: the capture would not know where it is.
+                throw resetException();
+            }
+            if (!offsetExists) {
+                // the first start of this source: the row of the offset is created empty
+                try (PreparedStatement ps = c.prepareStatement(d.insertIfAbsentSql(qualifiedTable()))) {
+                    ps.setString(1, sourceId);
+                    ps.executeUpdate();
+                }
+            }
+            // The record of the term starts from the epoch of the offset, so that the token does
+            // not go back when a deployment that ran the previous version is upgraded.
+            try (PreparedStatement ps = c.prepareStatement(d.insertTermIfAbsentSql(qualifiedTermTable()))) {
                 ps.setString(1, sourceId);
+                ps.setLong(2, readOffsetEpoch());
                 ps.executeUpdate();
             }
-            try (PreparedStatement ps = c.prepareStatement(
-                    "UPDATE " + qualifiedTable() + " SET epoch = epoch + 1, updated_at = ? WHERE source_id = ?")) {
-                ps.setLong(1, System.currentTimeMillis());
-                ps.setString(2, sourceId);
-                ps.executeUpdate();
-            }
-            long current = readEpoch();
+            long current = bumpTerm();
+            // The epoch column of the offset says which term owns the record. It fences the
+            // replicas that run the previous version of the capture (they write the offset with
+            // "WHERE epoch = ?").
+            updateOffsetEpoch(current);
             this.epoch = current;
             LOG.info("New leadership term: source=" + sourceId + " epoch=" + current);
             return current;
@@ -344,7 +426,89 @@ public class JdbcOffsetStore implements OffsetStore {
         return d;
     }
 
-    private long readEpoch() throws SQLException {
+    /**
+     * Bumps the token of the term.
+     *
+     * <p>The bump and the read of the token are one transaction: the row is locked while the
+     * transaction runs, so two candidates that try to take over at the same time cannot get the
+     * same token (the one that waits gets the next one).
+     *
+     * <p>The transaction runs on a connection of its own: the connection of the store is shared
+     * with the writes of the offset, and a transaction that would commit or roll back the writes
+     * of another thread would be a surprise.
+     *
+     * @return the new epoch
+     * @throws SQLException when the token cannot be bumped
+     */
+    private long bumpTerm() throws SQLException {
+        try (Connection c = DriverManager.getConnection(JdbcUrls.withTimeouts(jdbcUrl), username, password)) {
+            c.setAutoCommit(false);
+            try {
+                long current;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT epoch FROM " + qualifiedTermTable() + " WHERE source_id = ? FOR UPDATE")) {
+                    ps.setString(1, sourceId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        current = rs.next() ? rs.getLong(1) : 0L;
+                    }
+                }
+                long next = current + 1;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "UPDATE " + qualifiedTermTable() + " SET epoch = ?, updated_at = ? WHERE source_id = ?")) {
+                    ps.setLong(1, next);
+                    ps.setLong(2, System.currentTimeMillis());
+                    ps.setString(3, sourceId);
+                    ps.executeUpdate();
+                }
+                c.commit();
+                return next;
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        }
+    }
+
+    /**
+     * @return the token of the term that is stored right now (0 when there is no record of the term)
+     * @throws SQLException when the token cannot be read
+     */
+    private long readTermEpoch() throws SQLException {
+        Connection c = open();
+        try (PreparedStatement ps =
+                c.prepareStatement("SELECT epoch FROM " + qualifiedTermTable() + " WHERE source_id = ?")) {
+            ps.setString(1, sourceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return 0L;
+                }
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    /**
+     * @return whether the record of the term exists
+     * @throws SQLException when the record cannot be read
+     */
+    private boolean termRowExists() throws SQLException {
+        Connection c = open();
+        try (PreparedStatement ps =
+                c.prepareStatement("SELECT 1 FROM " + qualifiedTermTable() + " WHERE source_id = ?")) {
+            ps.setString(1, sourceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /**
+     * @return the epoch that the record of the offset carries
+     * @throws SQLException when the record cannot be read
+     */
+    private long readOffsetEpoch() throws SQLException {
         Connection c = open();
         try (PreparedStatement ps =
                 c.prepareStatement("SELECT epoch FROM " + qualifiedTable() + " WHERE source_id = ?")) {
@@ -358,6 +522,23 @@ public class JdbcOffsetStore implements OffsetStore {
         }
     }
 
+    /**
+     * Writes the token of the term into the epoch column of the record of the offset.
+     *
+     * @param epoch the token of the term
+     * @throws SQLException when the record cannot be written
+     */
+    private void updateOffsetEpoch(long epoch) throws SQLException {
+        Connection c = open();
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE " + qualifiedTable() + " SET epoch = ?, updated_at = ? WHERE source_id = ?")) {
+            ps.setLong(1, epoch);
+            ps.setLong(2, System.currentTimeMillis());
+            ps.setString(3, sourceId);
+            ps.executeUpdate();
+        }
+    }
+
     private boolean rowExists() throws SQLException {
         Connection c = open();
         try (PreparedStatement ps = c.prepareStatement("SELECT 1 FROM " + qualifiedTable() + " WHERE source_id = ?")) {
@@ -368,40 +549,54 @@ public class JdbcOffsetStore implements OffsetStore {
         }
     }
 
-    private void insert(BinlogOffset offset) throws SQLException {
-        String sql = "INSERT INTO " + qualifiedTable()
-                + " (source_id, binlog_file, binlog_position, gtid, event_ts, epoch, updated_at)"
-                + " VALUES (?, ?, ?, ?, ?, ?, ?)";
-        Connection c = open();
-        try (PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setString(1, sourceId);
-            ps.setString(2, offset.getFile());
-            ps.setLong(3, offset.getPosition());
-            ps.setString(4, offset.getGtid() == null ? "" : offset.getGtid());
-            ps.setLong(5, offset.getEventTs());
-            ps.setLong(6, epoch);
-            ps.setLong(7, System.currentTimeMillis());
-            ps.executeUpdate();
+    /**
+     * The reason why the write of the offset was refused.
+     *
+     * <p>The write touches no row when the token of the storage is not the one of this process, or
+     * when the record of the offset is gone. The two cases are told apart by reading the token
+     * again: a token that is not the one of this process means that another leader has taken over,
+     * a token that is still the one of this process means that the record of the offset is gone
+     * and that the storage has been reset.
+     *
+     * @return the exception of the refused write
+     */
+    private RuntimeException rejectedWrite() {
+        long current;
+        try {
+            current = readTermEpoch();
         } catch (SQLException e) {
-            // Somebody else created the row in the meantime: the epoch has to be re-read, the
-            // write is either accepted (same term) or rejected (the term has moved on)
-            long current = readEpoch();
-            if (current != epoch) {
-                throw new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
-                        + " has been taken over (epoch " + epoch + " is not the current one)");
-            }
-            throw e;
+            return new IllegalStateException("Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
         }
+        if (current != 0L && current != epoch) {
+            return new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
+                    + " has been taken over (epoch " + epoch + " is not the current one, it is " + current + ")");
+        }
+        return resetException();
     }
 
     /**
-     * Creates the schema and the table when they do not exist yet.
+     * The reason why the storage cannot be used: the record of the offset is gone and the record
+     * of the term is still there, so the storage has been emptied (or restored) behind the back
+     * of the capture.
      *
-     * <p>A failure is only a warning: the table usually exists already and the account is not
+     * @return the exception
+     */
+    private OffsetStoreResetException resetException() {
+        return new OffsetStoreResetException("The offset of " + sourceId + " is gone from " + table
+                + " while the term " + epoch + " is still the current one: the storage has been reset (it was"
+                + " emptied, or it was restored from a backup). The offset is not written: the capture does not know"
+                + " where it is. Restore the record of the offset, or empty the record of the term as well (the"
+                + " capture then starts from the beginning, and the window that was lost is lost).");
+    }
+
+    /**
+     * Creates the schema and the tables when they do not exist yet.
+     *
+     * <p>A failure is only a warning: the tables usually exist already and the account is not
      * allowed to create schemas or tables. The first write then fails loudly (the capture does not
      * take over without a usable offset storage).
      */
-    private void ensureTable() {
+    private void ensureTables() {
         if (!autoCreate || ensured) {
             return;
         }
@@ -418,17 +613,17 @@ public class JdbcOffsetStore implements OffsetStore {
                                     + " (create it manually if the account is not allowed to): " + e.getMessage());
                 }
             }
-            String ddl = d.createTableSql(d.qualifiedName(schema, table));
             try (Statement st = c.createStatement()) {
-                st.execute(ddl);
+                st.execute(d.createTableSql(d.qualifiedName(schema, table)));
+                st.execute(d.createTermTableSql(d.qualifiedName(schema, termTable)));
             }
         } catch (SQLException e) {
             LOG.log(
                     Level.WARNING,
-                    "Failed to create the offset table " + table
-                            + " (create it manually if the account is not allowed to): " + e.getMessage());
+                    "Failed to create the offset tables " + table + " and " + termTable
+                            + " (create them manually if the account is not allowed to): " + e.getMessage());
         }
-        // The attempt is enough: when the table could not be created, the first read reports it.
+        // The attempt is enough: when the tables could not be created, the first read reports it.
         ensured = true;
     }
 
@@ -440,6 +635,19 @@ public class JdbcOffsetStore implements OffsetStore {
     private String qualifiedTable() {
         try {
             return dialect().qualifiedName(schema, table);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read the dialect of " + jdbcUrl + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * The fully qualified name of the table of the terms, quoted the way the dialect wants it.
+     *
+     * @return the qualified name, e.g. {@code `cdc`.`cdc_offset_term`} or {@code "cdc"."cdc_offset_term"}
+     */
+    private String qualifiedTermTable() {
+        try {
+            return dialect().qualifiedName(schema, termTable);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to read the dialect of " + jdbcUrl + ": " + e.getMessage(), e);
         }

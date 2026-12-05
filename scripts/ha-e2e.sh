@@ -170,8 +170,13 @@ done
 SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
 OFFSET_SCHEMA=${OFFSET_SCHEMA:-cdc}
 OFFSET_TABLE=${OFFSET_TABLE:-cdc_offset}
+# the table of the terms: the fencing token lives there, so that the restore of the offset does
+# not move it
+OFFSET_TERM_TABLE=${OFFSET_TERM_TABLE:-${OFFSET_TABLE}_term}
 # the key of the hash that holds the offset in the redis combination
 REDIS_OFFSET_KEY="${REDIS_PREFIX}cdc:offset:${SOURCE_ID}"
+# the key of the fencing token in the redis combination
+REDIS_TERM_KEY="${REDIS_PREFIX}cdc:term:${SOURCE_ID}"
 # the key of the lock of the election in the redis combination
 REDIS_LOCK_KEY="${REDIS_PREFIX}cdc:lock:cdc-capture:${SOURCE_ID}"
 ZK_CONNECT=${ZK_CONNECT:-127.0.0.1:2181}
@@ -522,7 +527,7 @@ fi
 rm -rf "$WORK"
 mkdir -p "$LIB_DIR"
 # the keys of a previous run would keep its entries and its epoch
-redis_del "$MQ_STREAM_KEY" "$TOPIC_REGISTRY_KEY" "$REDIS_OFFSET_KEY" "$REDIS_LOCK_KEY"
+redis_del "$MQ_STREAM_KEY" "$TOPIC_REGISTRY_KEY" "$REDIS_OFFSET_KEY" "$REDIS_TERM_KEY" "$REDIS_LOCK_KEY"
 
 # the backends of the HA mode are add-on jars: the capture only finds them when they are on the
 # classpath, and the launcher only puts the lib/ directory on it
@@ -585,8 +590,17 @@ CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TABLE (
   PRIMARY KEY (source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TERM_TABLE (
+  source_id       VARCHAR(191) NOT NULL,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID';
+DELETE FROM $OFFSET_SCHEMA.$OFFSET_TERM_TABLE WHERE source_id = '$SOURCE_ID';
 GRANT SELECT, INSERT, UPDATE ON $OFFSET_SCHEMA.$OFFSET_TABLE TO '$CDC_USER'@'%';
+GRANT SELECT, INSERT, UPDATE ON $OFFSET_SCHEMA.$OFFSET_TERM_TABLE TO '$CDC_USER'@'%';
 FLUSH PRIVILEGES;
 SQL
       ;;
@@ -601,7 +615,13 @@ SQL
                   epoch           BIGINT       NOT NULL DEFAULT 0,
                   updated_at      BIGINT       NOT NULL DEFAULT 0,
                   PRIMARY KEY (source_id));"
+      psql_cmd "CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TERM_TABLE (
+                  source_id       VARCHAR(191) NOT NULL,
+                  epoch           BIGINT       NOT NULL DEFAULT 0,
+                  updated_at      BIGINT       NOT NULL DEFAULT 0,
+                  PRIMARY KEY (source_id));"
       psql_cmd "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID';"
+      psql_cmd "DELETE FROM $OFFSET_SCHEMA.$OFFSET_TERM_TABLE WHERE source_id = '$SOURCE_ID';"
       ;;
   esac
 elif [ "$OFFSET_STORE" = "zookeeper" ]; then

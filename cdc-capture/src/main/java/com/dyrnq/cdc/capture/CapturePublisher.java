@@ -14,6 +14,7 @@ import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Publisher thread: delivers the change batches from the queue to the MQ.
@@ -35,6 +36,12 @@ import com.dyrnq.cdc.spi.offset.OffsetStore;
  * been replaced ({@link OffsetFencedException}). The publisher then stops immediately — it is no
  * longer the owner of the stream, delivering more messages would duplicate the data of the new
  * leader.
+ *
+ * <p><b>A storage that was reset stops the delivery too</b>: when the storage says that it has been
+ * reset ({@link OffsetStoreResetException} — the record of the offset is gone and the record of the
+ * token is still there), the capture does not know where it is any more: it writes no offset and
+ * stops the delivery. The batch that was not delivered is replayed by the next leader, once the
+ * operator has repaired the storage.
  */
 public class CapturePublisher implements Runnable {
 
@@ -263,6 +270,16 @@ public class CapturePublisher implements Runnable {
                 LOG.log(Level.SEVERE, "The leadership was lost, the delivery stops: " + e.getMessage(), e);
                 running.set(false);
                 return;
+            } catch (OffsetStoreResetException e) {
+                // The offset storage has been reset: the capture does not know where it is any
+                // more, so it must not write an offset. The delivery stops here: the batch that
+                // is not delivered is replayed by the next leader, once the storage is repaired.
+                this.fenced = true;
+                this.lastError = e;
+                failures.incrementAndGet();
+                LOG.log(Level.SEVERE, "The offset storage was reset, the delivery stops: " + e.getMessage(), e);
+                running.set(false);
+                return;
             } catch (Exception e) {
                 failures.incrementAndGet();
                 lastError = e;
@@ -330,6 +347,10 @@ public class CapturePublisher implements Runnable {
             } catch (OffsetFencedException e) {
                 this.fenced = true;
                 LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
+                return;
+            } catch (OffsetStoreResetException e) {
+                this.fenced = true;
+                LOG.log(Level.SEVERE, "The offset storage was reset while draining the queue: " + e.getMessage(), e);
                 return;
             } catch (Exception e) {
                 // The drain stops here: this batch was not delivered, so the offset must not move

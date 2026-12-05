@@ -3,12 +3,16 @@ package com.dyrnq.cdc.ha.redis;
 /**
  * The layout of the Redis keys.
  *
- * <p>Two kinds of keys are used:
+ * <p>Three kinds of keys are used:
  *
  * <pre>{@code
  * cdc:offset:10.0.0.9:3306     the shared offset (a hash)
+ * cdc:term:10.0.0.9:3306       the token of the leadership (a number)
  * cdc:lock:cdc-capture:10.0.0.9:3306    the lock of the election (a string with a lease)
  * }</pre>
+ *
+ * <p>The token of the leadership is a key of its own, so that it does not travel with the backup
+ * of the offset.
  *
  * <p>Redis keys are binary safe, so the identity of a source ({@code 10.0.0.9:3306}) and the name
  * of the lock ({@code cdc-capture:10.0.0.9:3306}) are used as they are - only the characters that
@@ -20,6 +24,11 @@ public final class RedisKeys {
      * The prefix of the keys that hold an offset.
      */
     public static final String OFFSET_PREFIX = "cdc:offset:";
+
+    /**
+     * The prefix of the keys that hold the token of the leadership.
+     */
+    public static final String TERM_PREFIX = "cdc:term:";
 
     /**
      * The prefix of the keys that hold a lock.
@@ -36,6 +45,16 @@ public final class RedisKeys {
      */
     public static String offsetKey(String sourceId) {
         return OFFSET_PREFIX + segment(sourceId);
+    }
+
+    /**
+     * Builds the key of the token of the leadership of a source.
+     *
+     * @param sourceId the identity of the stream, e.g. {@code 10.0.0.9:3306}
+     * @return the key, e.g. {@code cdc:term:10.0.0.9:3306}
+     */
+    public static String termKey(String sourceId) {
+        return TERM_PREFIX + segment(sourceId);
     }
 
     /**

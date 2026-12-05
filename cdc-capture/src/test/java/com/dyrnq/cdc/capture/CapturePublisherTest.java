@@ -25,6 +25,7 @@ import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Unit tests of {@link CapturePublisher}, in particular the handling of a fenced offset write
@@ -110,6 +111,30 @@ class CapturePublisherTest {
 
             // the batch was delivered once, but the offset write was rejected: the publisher
             // must not retry forever, it does not own the stream anymore
+            assertEquals(1, producer.sends.get());
+            assertEquals(1, store.saveAttempts.get());
+        } finally {
+            publisher.stop(2_000L, false);
+        }
+    }
+
+    @Test
+    @DisplayName("a storage that was reset stops the delivery immediately")
+    void aResetStorageStopsThePublisher() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CountingProducer producer = new CountingProducer();
+        FakeOffsetStore store = new FakeOffsetStore();
+        store.reset = true;
+
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(publisher::isFenced), "the publisher was not stopped by the reset of the storage");
+
+            // The capture does not know where it is any more: it writes no offset and it does not
+            // deliver any more. The batch is replayed by the next leader, once the storage is
+            // repaired.
             assertEquals(1, producer.sends.get());
             assertEquals(1, store.saveAttempts.get());
         } finally {
@@ -334,6 +359,8 @@ class CapturePublisherTest {
 
         private volatile boolean fenced;
 
+        private volatile boolean reset;
+
         @Override
         public BinlogOffset load() {
             return saved;
@@ -342,6 +369,9 @@ class CapturePublisherTest {
         @Override
         public void save(BinlogOffset offset) {
             saveAttempts.incrementAndGet();
+            if (reset) {
+                throw new OffsetStoreResetException("the storage has been reset");
+            }
             if (fenced) {
                 throw new OffsetFencedException("the leadership has been taken over");
             }

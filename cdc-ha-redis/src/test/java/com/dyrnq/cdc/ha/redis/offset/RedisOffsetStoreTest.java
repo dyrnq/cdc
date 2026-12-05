@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.ha.redis.offset;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -18,11 +19,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.ha.redis.RedisClients;
+import com.dyrnq.cdc.ha.redis.RedisKeys;
 import com.dyrnq.cdc.ha.redis.RedisOptions;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
@@ -58,7 +61,9 @@ class RedisOffsetStoreTest {
         Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            jedis.del(prefix + "cdc:offset:" + SOURCE_ID);
+            // The token of the leadership has to go as well: a token that is left behind would
+            // make the next test look like a storage that has been reset.
+            jedis.del(offsetKey(), termKey());
         }
     }
 
@@ -69,15 +74,29 @@ class RedisOffsetStoreTest {
         }
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            jedis.del(prefix + "cdc:offset:" + SOURCE_ID);
+            jedis.del(offsetKey(), termKey());
         }
+    }
+
+    /**
+     * @return the key of the hash that holds the offset
+     */
+    private static String offsetKey() {
+        return prefix + RedisKeys.OFFSET_PREFIX + SOURCE_ID;
+    }
+
+    /**
+     * @return the key that holds the token of the leadership
+     */
+    private static String termKey() {
+        return prefix + RedisKeys.TERM_PREFIX + SOURCE_ID;
     }
 
     private static RedisOffsetStore store() {
         RedisOptions options = RedisOptions.from(
                 SpiOptions.of(Map.of("host", HOST, "port", String.valueOf(PORT), "key-prefix", prefix)));
         return new RedisOffsetStore(
-                RedisClients.createPool(options), options.key("cdc:offset:" + SOURCE_ID), SOURCE_ID);
+                RedisClients.createPool(options), options.key(RedisKeys.offsetKey(SOURCE_ID)), SOURCE_ID);
     }
 
     @Test
@@ -261,6 +280,59 @@ class RedisOffsetStoreTest {
         }
     }
 
+    @Test
+    @DisplayName("a storage that was reset is not rebuilt with the epoch of the writer")
+    void aResetStorageIsNotRebuilt() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore leader = store()) {
+            leader.beginTerm();
+            leader.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // The record of the offset is gone: the storage has been emptied behind the back of the
+            // capture.
+            removeTheRecordOfTheOffset();
+
+            // The term does not rebuild the record with the epoch of the writer: the capture does
+            // not know where it is, so it says what has to be repaired.
+            assertThrows(OffsetStoreResetException.class, leader::beginTerm);
+            // The write of the offset is refused as well.
+            assertThrows(
+                    OffsetStoreResetException.class, () -> leader.save(new BinlogOffset("mysql-bin.000007", 50000L)));
+            // The record of the offset is still gone: it was not rebuilt.
+            assertFalse(theRecordOfTheOffsetExists(), "the record of the offset must not be rebuilt");
+        }
+    }
+
+    @Test
+    @DisplayName("an offset that is restored does not give the write right back")
+    void aRestoredOffsetDoesNotGiveTheWriteRightBack() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (RedisOffsetStore leader = store();
+                RedisOffsetStore standby = store()) {
+            leader.beginTerm();
+            leader.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // another replica takes over: the token moves on
+            assertEquals(2L, standby.beginTerm());
+
+            // The operator restores the record of the offset from a backup: the epoch of the
+            // record goes back to the epoch of the leader that was replaced.
+            restoreTheEpochOfTheOffset(1L);
+
+            // The leader that was replaced cannot write any more: the token of the leadership lives
+            // in a key of its own, and the restore of the offset does not move it.
+            assertThrows(OffsetFencedException.class, () -> leader.save(new BinlogOffset("mysql-bin.000007", 50000L)));
+
+            // The real leader writes.
+            standby.save(new BinlogOffset("mysql-bin.000007", 60000L));
+            BinlogOffset loaded = standby.load();
+            assertNotNull(loaded);
+            assertEquals(60000L, loaded.getPosition());
+        }
+    }
+
     /**
      * Writes a record of the offset into the hash, as if something else had written it.
      *
@@ -269,7 +341,41 @@ class RedisOffsetStoreTest {
     private static void writeTheRecord(Map<String, String> fields) {
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            jedis.hset(prefix + "cdc:offset:" + SOURCE_ID, fields);
+            jedis.hset(offsetKey(), fields);
+        }
+    }
+
+    /**
+     * Removes the record of the offset, as if the storage had been emptied behind the back of the
+     * capture.
+     */
+    private static void removeTheRecordOfTheOffset() {
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.del(offsetKey());
+        }
+    }
+
+    /**
+     * Writes the epoch of the leader that was replaced back into the record of the offset, the way
+     * a restore of a backup would.
+     *
+     * @param epoch the epoch of the backup
+     */
+    private static void restoreTheEpochOfTheOffset(long epoch) {
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.hset(offsetKey(), RedisOffsetStore.FIELD_EPOCH, String.valueOf(epoch));
+        }
+    }
+
+    /**
+     * @return whether the record of the offset is in the Redis
+     */
+    private static boolean theRecordOfTheOffsetExists() {
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            return jedis.exists(offsetKey());
         }
     }
 

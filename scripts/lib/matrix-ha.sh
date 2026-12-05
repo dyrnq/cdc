@@ -54,6 +54,12 @@ redis_offset_key() {
   echo "${CELL_PREFIX}cdc:offset:$(capture_source_id)"
 }
 
+# The key of the fencing token of the cell: it lives in a key of its own, so that the restore of
+# the offset does not move it.
+redis_term_key() {
+  echo "${CELL_PREFIX}cdc:term:$(capture_source_id)"
+}
+
 # The options of the capture for the HA mode of the cell: ha_capture_args <ha>
 # (the result is in HA_ARGS).
 ha_capture_args() {
@@ -272,12 +278,16 @@ ha_prepare() {
       ;;
     jdbc)
       mysql_root -e "DROP TABLE IF EXISTS cdc.$OFFSET_TABLE;" 2>/dev/null || true
+      # The table of the terms goes as well: a token that is left behind would make the cell look
+      # like a storage that has been reset.
+      mysql_root -e "DROP TABLE IF EXISTS cdc.$OFFSET_TERM_TABLE;" 2>/dev/null || true
       ;;
     zookeeper)
       zk_delete "$ZK_OFFSET_PATH"
+      zk_delete "$ZK_TERM_PATH"
       ;;
     redis)
-      redis_cmd del --key "$(redis_offset_key)" --key "$REDIS_LOCK_KEY" >/dev/null 2>&1 || true
+      redis_cmd del --key "$(redis_offset_key)" --key "$(redis_term_key)" --key "$REDIS_LOCK_KEY" >/dev/null 2>&1 || true
       ;;
   esac
 }

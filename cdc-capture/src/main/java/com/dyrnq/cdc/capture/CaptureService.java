@@ -44,6 +44,7 @@ import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreContext;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreFactory;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Main service of the capture side: wires binlog capture, offset resume and MQ delivery together.
@@ -294,7 +295,9 @@ public class CaptureService implements LifecycleBean {
                 if (election.isLeader()) {
                     CapturePublisher p = this.publisher;
                     if (p != null && p.isFenced()) {
-                        LOG.severe("The offset write was fenced: another leader has taken over");
+                        Throwable reason = p.lastError();
+                        LOG.severe("The offset write was refused, the capture goes back to standby: "
+                                + (reason == null ? "another leader has taken over" : reason.getMessage()));
                         becomeStandby();
                         continue;
                     }
@@ -368,6 +371,15 @@ public class CaptureService implements LifecycleBean {
             this.leader = false;
             election.release();
             Solon.stop(1);
+        } catch (OffsetStoreResetException e) {
+            // The offset storage has been reset: the capture does not know where it is, so it
+            // does not take over. The reason is in the log, and the takeover is tried again: the
+            // capture resumes by itself once the operator has repaired the storage.
+            LOG.log(Level.SEVERE, "The capture does not take over: " + e.getMessage(), e);
+            this.leader = false;
+            rollbackPipeline();
+            election.release();
+            sleepQuietly(config.ha.retryInterval);
         } catch (Exception e) {
             LOG.log(Level.SEVERE, "Failed to take over the capture: " + e.getMessage(), e);
             this.leader = false;
@@ -375,6 +387,9 @@ public class CaptureService implements LifecycleBean {
             // leave a producer, a publisher thread or a source behind.
             rollbackPipeline();
             election.release();
+            // The loop of the election waits before it tries again: a takeover that fails right
+            // away (a storage that is not usable, a source that does not answer) must not spin.
+            sleepQuietly(config.ha.retryInterval);
         }
     }
 

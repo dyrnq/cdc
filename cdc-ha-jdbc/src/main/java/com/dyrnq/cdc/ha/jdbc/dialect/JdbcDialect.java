@@ -67,6 +67,17 @@ public interface JdbcDialect {
     String createTableSql(String qualifiedTable);
 
     /**
+     * The statement that creates the table of the terms when it does not exist yet.
+     *
+     * <p>The table of the terms holds the fencing token of the leadership. It is a table of its
+     * own, so that the token does not travel with the backup of the offset.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @return the statement
+     */
+    String createTermTableSql(String qualifiedTable);
+
+    /**
      * The statement that inserts the empty row of a source when it does not exist yet.
      *
      * <p>The single parameter of the statement is the identity of the source; the other columns
@@ -76,6 +87,17 @@ public interface JdbcDialect {
      * @return the statement
      */
     String insertIfAbsentSql(String qualifiedTable);
+
+    /**
+     * The statement that inserts the row of the term of a source when it does not exist yet.
+     *
+     * <p>The parameters of the statement are the identity of the source and the epoch the term
+     * starts from (the epoch of the offset, so that the token does not go back after an upgrade).
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @return the statement
+     */
+    String insertTermIfAbsentSql(String qualifiedTable);
 
     /**
      * Tries to take the lock, without waiting.

@@ -312,6 +312,14 @@ CREATE TABLE cdc.$OFFSET_TABLE (
   updated_at      BIGINT       NOT NULL DEFAULT 0,
   PRIMARY KEY (source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+DROP TABLE IF EXISTS cdc.$OFFSET_TERM_TABLE;
+CREATE TABLE cdc.$OFFSET_TERM_TABLE (
+  source_id       VARCHAR(191) NOT NULL,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 SQL
   mysql_root -e "GRANT SELECT, INSERT, UPDATE ON cdc.* TO '$CDC_USER'@'%';" 2>/dev/null || true
 }

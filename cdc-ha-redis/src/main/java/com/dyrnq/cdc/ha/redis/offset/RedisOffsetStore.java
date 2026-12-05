@@ -4,10 +4,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import com.dyrnq.cdc.ha.redis.RedisKeys;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 
@@ -29,13 +31,30 @@ import redis.clients.jedis.JedisPool;
  * leader that has been replaced can no longer overwrite the offset of the new leader - the write
  * is rejected with an {@link OffsetFencedException}.
  *
+ * <p><b>The token lives in a key of its own</b>: the epoch is not the epoch field of the hash, it
+ * is the number that the key {@code cdc:term:<sourceId>} holds. The token has to outlive the
+ * backup and the restore of the offset: an operator who restores the hash from a backup would
+ * restore the epoch of the hash as well, and the leader that was fenced out would write again
+ * (the hash would match its epoch) while the real leader would be fenced out in return. With the
+ * token in a key of its own, the restore of the hash does not move the token: the fenced out
+ * leader stays fenced out.
+ *
+ * <p>The key of the token is also what tells <b>a reset</b> and <b>a first start</b> apart: the
+ * key of the token is there and the hash of the offset is not, then the storage has been emptied
+ * (or restored) behind the back of the capture. The capture does not know where it is any more, so
+ * it does not write an offset and says what has to be repaired (see
+ * {@link OffsetStoreResetException}).
+ *
  * <p><b>The compare-and-set</b>: the check of the epoch and the write of the offset have to happen
  * in one step, otherwise two leaders could both pass the check and both write. Redis runs a Lua
  * script atomically, so the check and the write are one command:
  *
  * <pre>{@code
- * if HGET key epoch ~= ARGV[1] then return -1 end
- * HSET key file ... position ... gtid ... eventTs ...
+ * local epoch = redis.call('GET', KEYS[2])
+ * if not epoch then return -3 end
+ * if tonumber(epoch) ~= tonumber(ARGV[1]) then return -1 end
+ * if redis.call('EXISTS', KEYS[1]) == 0 then return -2 end
+ * redis.call('HSET', KEYS[1], 'file', ARGV[2], 'position', ARGV[3], 'gtid', ARGV[4], 'eventTs', ARGV[5])
  * return 1
  * }</pre>
  *
@@ -58,7 +77,7 @@ public class RedisOffsetStore implements OffsetStore {
     private static final Logger LOG = Logger.getLogger(RedisOffsetStore.class.getName());
 
     /**
-     * The field that holds the fencing token.
+     * The field that holds the term that wrote this offset.
      */
     public static final String FIELD_EPOCH = "epoch";
 
@@ -83,22 +102,45 @@ public class RedisOffsetStore implements OffsetStore {
     public static final String FIELD_EVENT_TS = "eventTs";
 
     /**
-     * The script that writes the offset, but only when the epoch is still the current one.
+     * The script that writes the offset, but only when the token of the leadership is still the
+     * one of the writer.
      *
-     * <p>It returns {@code 1} when the offset was written, {@code -1} when the epoch does not
-     * match (the writer has been fenced) and {@code 0} when there is no epoch at all (the term
-     * was not started).
+     * <p>It returns {@code 1} when the offset was written, {@code -1} when the token does not
+     * match (the writer has been fenced), {@code -2} when the record of the offset is gone (the
+     * storage has been reset) and {@code -3} when the record of the token is gone (the storage has
+     * been reset as well).
      */
-    private static final String SAVE_SCRIPT = "local epoch = redis.call('HGET', KEYS[1], 'epoch') "
-            + "if not epoch then return 0 end "
+    private static final String SAVE_SCRIPT = "local epoch = redis.call('GET', KEYS[2]) "
+            + "if not epoch then return -3 end "
             + "if tonumber(epoch) ~= tonumber(ARGV[1]) then return -1 end "
+            + "if redis.call('EXISTS', KEYS[1]) == 0 then return -2 end "
             + "redis.call('HSET', KEYS[1], 'file', ARGV[2], 'position', ARGV[3], "
-            + "'gtid', ARGV[4], 'eventTs', ARGV[5]) "
+            + "'gtid', ARGV[4], 'eventTs', ARGV[5], 'epoch', ARGV[1]) "
             + "return 1";
+
+    /**
+     * The script that starts a term: it bumps the token and keeps the record of the offset.
+     *
+     * <p>It returns the new epoch, or {@code -2} when the record of the token is there and the
+     * record of the offset is not: the storage has been reset (emptied, or restored from a backup)
+     * behind the back of the capture.
+     *
+     * <p>The token starts from the epoch of the offset (the first argument), so that it does not go
+     * back when a deployment that ran the previous version is upgraded.
+     */
+    private static final String BEGIN_TERM_SCRIPT = "local epoch = redis.call('GET', KEYS[1]) "
+            + "if epoch and redis.call('EXISTS', KEYS[2]) == 0 then return -2 end "
+            + "if redis.call('EXISTS', KEYS[2]) == 0 then redis.call('HSET', KEYS[2], 'epoch', ARGV[1]) end "
+            + "if not epoch then redis.call('SET', KEYS[1], ARGV[1]) end "
+            + "local next = redis.call('INCR', KEYS[1]) "
+            + "redis.call('HSET', KEYS[2], 'epoch', next) "
+            + "return next";
 
     private final JedisPool pool;
 
     private final String key;
+
+    private final String termKey;
 
     private final String sourceId;
 
@@ -110,8 +152,37 @@ public class RedisOffsetStore implements OffsetStore {
      * @param sourceId the identity of the stream
      */
     public RedisOffsetStore(JedisPool pool, String key, String sourceId) {
+        this(pool, key, termKeyOf(key, sourceId), sourceId);
+    }
+
+    /**
+     * Derives the key of the token from the key of the offset: the two keys belong together, they
+     * live in the same namespace (the prefix of the deployment) and only the name of the key
+     * changes.
+     *
+     * @param offsetKey the key of the hash that holds the offset
+     * @param sourceId  the identity of the stream
+     * @return the key of the token
+     */
+    private static String termKeyOf(String offsetKey, String sourceId) {
+        String suffix = RedisKeys.segment(sourceId);
+        String offsetSuffix = RedisKeys.OFFSET_PREFIX + suffix;
+        if (offsetKey != null && offsetKey.endsWith(offsetSuffix)) {
+            return offsetKey.substring(0, offsetKey.length() - offsetSuffix.length()) + RedisKeys.TERM_PREFIX + suffix;
+        }
+        return RedisKeys.termKey(sourceId);
+    }
+
+    /**
+     * @param pool     the connection pool
+     * @param key      the key of the hash that holds the offset
+     * @param termKey  the key that holds the token of the leadership
+     * @param sourceId the identity of the stream
+     */
+    public RedisOffsetStore(JedisPool pool, String key, String termKey, String sourceId) {
         this.pool = pool;
         this.key = key;
+        this.termKey = termKey;
         this.sourceId = sourceId;
     }
 
@@ -163,10 +234,15 @@ public class RedisOffsetStore implements OffsetStore {
     }
 
     /**
-     * Saves the offset, fenced by the epoch of the current leadership term.
+     * Saves the offset, fenced by the token of the current leadership term.
+     *
+     * <p>The write is refused when the token of the storage is not the one of this process: the
+     * leader that has been replaced cannot overwrite the offset of the new leader.
      *
      * @param offset the offset; {@code null} means "ignore"
-     * @throws OffsetFencedException when another leader has taken over in the meantime
+     * @throws OffsetFencedException     when another leader has taken over in the meantime
+     * @throws OffsetStoreResetException when the storage has been reset (the record of the offset
+     *                                   is gone and the token is still there)
      */
     @Override
     public void save(BinlogOffset offset) {
@@ -180,7 +256,7 @@ public class RedisOffsetStore implements OffsetStore {
         try (Jedis jedis = pool.getResource()) {
             result = (Long) jedis.eval(
                     SAVE_SCRIPT,
-                    List.of(key),
+                    List.of(key, termKey),
                     List.of(
                             String.valueOf(epoch),
                             offset.getFile(),
@@ -193,9 +269,10 @@ public class RedisOffsetStore implements OffsetStore {
         if (result == 1L) {
             return;
         }
-        if (result == 0L) {
-            throw new IllegalStateException(
-                    "The offset write was rejected: the term of " + sourceId + " was not started (beginTerm)");
+        if (result == -2L || result == -3L) {
+            // The record of the offset is gone (or the record of the token is gone): the storage
+            // has been reset. The offset is not written: the capture does not know where it is.
+            throw resetException();
         }
         throw new OffsetFencedException("The offset write was rejected: the leadership of " + sourceId
                 + " has been taken over (epoch " + epoch + " is not the current one)");
@@ -204,24 +281,69 @@ public class RedisOffsetStore implements OffsetStore {
     /**
      * Starts a new leadership term: bumps the fencing token and keeps it locally.
      *
-     * <p>The offset itself is kept: only the epoch is bumped. The new leader has to resume from
+     * <p>The offset itself is kept: only the token is bumped. The new leader has to resume from
      * the position of the previous one, so clearing the offset here would make it start from the
      * current position of the server and skip the increment in between.
      *
      * @return the new epoch
+     * @throws OffsetStoreResetException when the storage has been reset: the record of the token is
+     *                                    there and the record of the offset is not
      */
     @Override
     public long beginTerm() {
-        long next;
+        long result;
         try (Jedis jedis = pool.getResource()) {
-            next = jedis.hincrBy(key, FIELD_EPOCH, 1L);
+            result =
+                    (Long) jedis.eval(BEGIN_TERM_SCRIPT, List.of(termKey, key), List.of(String.valueOf(storedEpoch())));
         } catch (Exception e) {
             throw new IllegalStateException(
-                    "Failed to start a new leadership term on " + key + ": " + e.getMessage(), e);
+                    "Failed to start a new leadership term on " + termKey + ": " + e.getMessage(), e);
         }
-        this.epoch = next;
-        LOG.info("New leadership term: source=" + sourceId + " epoch=" + next + " key=" + key);
-        return next;
+        if (result == -2L) {
+            throw resetException();
+        }
+        this.epoch = result;
+        LOG.info("New leadership term: source=" + sourceId + " epoch=" + result + " key=" + key + " term=" + termKey);
+        return result;
+    }
+
+    /**
+     * The epoch that the record of the offset carries.
+     *
+     * <p>It is the value the token starts from when it is created: the token must not go back when
+     * a deployment that ran the previous version (which kept the epoch in the hash) is upgraded.
+     *
+     * @return the epoch of the record of the offset (0 when there is none)
+     */
+    private long storedEpoch() {
+        try (Jedis jedis = pool.getResource()) {
+            String value = jedis.hget(key, FIELD_EPOCH);
+            if (value == null || value.isBlank()) {
+                return 0L;
+            }
+            try {
+                return Long.parseLong(value.trim());
+            } catch (NumberFormatException e) {
+                return 0L;
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * The reason why the storage cannot be used: the record of the offset is gone and the record
+     * of the token is still there, so the storage has been emptied (or restored) behind the back
+     * of the capture.
+     *
+     * @return the exception
+     */
+    private OffsetStoreResetException resetException() {
+        return new OffsetStoreResetException("The offset of " + sourceId + " is gone from " + key
+                + " while the term " + epoch + " is still the current one: the storage has been reset (it was"
+                + " emptied, or it was restored from a backup). The offset is not written: the capture does not know"
+                + " where it is. Restore the record of the offset, or empty the record of the term as well (the"
+                + " capture then starts from the beginning, and the window that was lost is lost).");
     }
 
     /**
@@ -244,6 +366,13 @@ public class RedisOffsetStore implements OffsetStore {
      */
     public String offsetKey() {
         return key;
+    }
+
+    /**
+     * @return the key that holds the token of the leadership
+     */
+    public String termKey() {
+        return termKey;
     }
 
     @Override

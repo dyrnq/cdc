@@ -23,6 +23,9 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreProvider;
  *         Redis (default: none)</li>
  *     <li>{@code key} — the key of the hash that holds the offset (default
  *         {@code cdc:offset:<sourceId>})</li>
+ *     <li>{@code term-key} — the key that holds the token of the leadership (default
+ *         {@code cdc:term:<sourceId>}): the token lives in a key of its own, so that it does not
+ *         travel with the backup of the offset</li>
  * </ul>
  */
 public class RedisOffsetStoreProvider implements OffsetStoreProvider {
@@ -45,6 +48,16 @@ public class RedisOffsetStoreProvider implements OffsetStoreProvider {
         if (key == null || key.isBlank()) {
             key = RedisKeys.offsetKey(context.sourceId());
         }
-        return new RedisOffsetStore(RedisClients.createPool(redisOptions), redisOptions.key(key), context.sourceId());
+        // The token of the leadership lives in a key of its own, so that it does not travel with
+        // the backup of the offset.
+        String termKey = options.get("term-key", "");
+        if (termKey == null || termKey.isBlank()) {
+            termKey = RedisKeys.termKey(context.sourceId());
+        }
+        return new RedisOffsetStore(
+                RedisClients.createPool(redisOptions),
+                redisOptions.key(key),
+                redisOptions.key(termKey),
+                context.sourceId());
     }
 }

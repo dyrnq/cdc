@@ -845,12 +845,21 @@ CREATE TABLE cdc.cdc_offset (
   binlog_position BIGINT       NOT NULL DEFAULT 0,
   gtid            VARCHAR(4096) NOT NULL DEFAULT '',
   event_ts        BIGINT       NOT NULL DEFAULT 0,
+  epoch           BIGINT       NOT NULL DEFAULT 0,   -- the term that wrote this offset
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- the fencing token lives in a table of its own: it must not travel with the backup of the offset
+CREATE TABLE cdc.cdc_offset_term (
+  source_id       VARCHAR(191) NOT NULL,
   epoch           BIGINT       NOT NULL DEFAULT 0,   -- the fencing token
   updated_at      BIGINT       NOT NULL DEFAULT 0,
   PRIMARY KEY (source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset TO 'cdc'@'%';
+GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset_term TO 'cdc'@'%';
 ```
 
 ```sql
@@ -867,13 +876,22 @@ CREATE TABLE cdc.cdc_offset (
   PRIMARY KEY (source_id)
 );
 
+CREATE TABLE cdc.cdc_offset_term (
+  source_id       VARCHAR(191) NOT NULL,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+);
+
 GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset TO 'cdc';
+GRANT SELECT, INSERT, UPDATE ON cdc.cdc_offset_term TO 'cdc';
 ```
 
-The schema and the table are created automatically when the account is allowed to
+The schema and the tables are created automatically when the account is allowed to
 (`offset-options.auto-create=true`); with the grant above the DDL has to be done once by an
 administrator. The name of the schema (`cdc`) and of the table (`cdc_offset`) are configurable
-(`offset-options.schema` / `offset-options.table`).
+(`offset-options.schema` / `offset-options.table`), and so is the name of the table of the terms
+(`offset-options.term-table`, `cdc_offset_term` by default).
 
 ### The fencing token
 
@@ -882,6 +900,28 @@ written with `WHERE epoch = ?`: a leader that has been replaced **cannot** overw
 the new leader — the write is rejected and the publisher stops delivering immediately. Without it a
 late write of the old leader could move the offset backwards and the new leader would replay a part
 of the stream.
+
+**The token lives in a record of its own** (`cdc_offset_term` in the JDBC backend, `cdc:term:<id>`
+in Redis, `<path>-term` in ZooKeeper). It has to: an operator who restores the table of the offset
+from a backup would restore the epoch of the offset as well, and the leader that was fenced out
+would write again (the row would match its epoch) while the real leader would be fenced out in
+return. With the token in a record of its own, the restore of the offset does not move it: the
+fenced out leader stays fenced out. The check and the write are one operation in every backend (a
+subquery in the `UPDATE` of MySQL, a Lua script in Redis, a transaction in ZooKeeper), so a leader
+that has been replaced cannot slip in between them.
+
+The token only grows. It is bumped by an atomic increment (a `SELECT ... FOR UPDATE` in a
+transaction, an `INCR` in a Lua script, a compare-and-set in ZooKeeper), so two candidates that try
+to take over at the same time cannot both get the same token. When the record of the term is
+created, it starts from the epoch of the offset: the token does not go back when a deployment that
+ran an older version is upgraded.
+
+**A storage that was reset is not rebuilt.** The record of the term is there and the record of the
+offset is not: the storage has been emptied (or restored) behind the back of the capture. The
+capture does not know where it is any more, so it does not write an offset: the write is refused,
+the log says what has to be repaired and the delivery stops (the batch is replayed by the next
+leader, once the storage is repaired). To start over from the beginning, the record of the term
+has to be emptied as well — the window that was lost is lost then.
 
 The term is taken **only when the leadership is still held**. The resolution of the start position
 takes a while (the source is queried, the storage is read), and the leadership can be lost in the
@@ -919,12 +959,14 @@ cdc:
 - **the shared offset** is one persistent znode that holds the offset and the epoch as JSON. The
   `dataVersion` of the znode is the counterpart of the `WHERE epoch = ?` of MySQL: it is the token
   of a compare-and-set, so a leader that has been replaced cannot overwrite the offset of the new
-  one either.
+  one either. The fencing token itself lives in a znode of its own (`<path>-term`), so that the
+  restore of the offset does not move it.
 
 ```text
   /cdc/10.0.0.9:3306/election/c-0000000001     the leader (ephemeral)
   /cdc/10.0.0.9:3306/election/c-0000000002     a standby (ephemeral)
   /cdc/10.0.0.9:3306/offset                    {"epoch":7,"file":"mysql-bin.000004","position":25969}
+  /cdc/10.0.0.9:3306/offset-term               7   (the fencing token)
 ```
 
 **The nodes are protected** by the ACL of the backend: with a credential (`username` / `auth`), the
@@ -970,10 +1012,12 @@ cdc:
 - **the shared offset** is one hash (`cdc:offset:<sourceId>`) with the fields `epoch`, `file`,
   `position`, `gtid` and `eventTs`. The write is a compare-and-set in a Lua script: the epoch of
   the hash has to be the one of the term of the leader, otherwise the write is rejected — the same
-  fencing as the `WHERE epoch = ?` of MySQL.
+  fencing as the `WHERE epoch = ?` of MySQL. The token itself lives in a key of its own
+  (`cdc:term:<sourceId>`), so that the restore of the offset does not move it.
 
 ```text
   cdc:offset:10.0.0.9:3306              a hash: {epoch: 7, file: mysql-bin.000004, position: 25969, ...}
+  cdc:term:10.0.0.9:3306                the fencing token (a number)
   cdc:lock:cdc-capture:10.0.0.9:3306     the lease of the leader (a string with a TTL)
 ```
 
@@ -1009,6 +1053,8 @@ cdc:
     offset-options:
       schema: cdc
       table: cdc_offset
+      # the table of the terms (the fencing token), it must not be restored with the offset
+      # term-table: cdc_offset_term
       auto-create: true
       # url: jdbc:postgresql://10.0.0.9:5432/cdc
       # username: cdc

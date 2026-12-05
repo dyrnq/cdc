@@ -79,6 +79,9 @@ MQ_STREAM_KEY="${REDIS_PREFIX}${TOPIC}"
 # the coordination: the shared offset and the lock of the election
 OFFSET_SCHEMA=${OFFSET_SCHEMA:-cdc}
 OFFSET_TABLE=${OFFSET_TABLE:-cdc_offset_cluster}
+# the table of the terms: the fencing token lives there, so that the restore of the offset does
+# not move it
+OFFSET_TERM_TABLE=${OFFSET_TERM_TABLE:-${OFFSET_TABLE}_term}
 # the identity of the stream: the address of the source
 SOURCE_ID="$MYSQL_HOST:$MYSQL_PORT"
 # the name of the lock: it is the one of this test, so a run of another test (which coordinates
@@ -475,8 +478,17 @@ CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TABLE (
   PRIMARY KEY (source_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS $OFFSET_SCHEMA.$OFFSET_TERM_TABLE (
+  source_id       VARCHAR(191) NOT NULL,
+  epoch           BIGINT       NOT NULL DEFAULT 0,
+  updated_at      BIGINT       NOT NULL DEFAULT 0,
+  PRIMARY KEY (source_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 DELETE FROM $OFFSET_SCHEMA.$OFFSET_TABLE WHERE source_id = '$SOURCE_ID';
+DELETE FROM $OFFSET_SCHEMA.$OFFSET_TERM_TABLE WHERE source_id = '$SOURCE_ID';
 GRANT SELECT, INSERT, UPDATE ON $OFFSET_SCHEMA.$OFFSET_TABLE TO '$CDC_USER'@'%';
+GRANT SELECT, INSERT, UPDATE ON $OFFSET_SCHEMA.$OFFSET_TERM_TABLE TO '$CDC_USER'@'%';
 FLUSH PRIVILEGES;
 SQL
 # the keys of a previous run would keep its entries and its epoch

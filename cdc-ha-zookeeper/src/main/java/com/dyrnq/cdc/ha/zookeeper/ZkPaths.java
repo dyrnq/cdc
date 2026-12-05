@@ -7,8 +7,12 @@ package com.dyrnq.cdc.ha.zookeeper;
  *
  * <pre>{@code
  * /cdc/<sourceId>/offset          the shared offset (a persistent znode)
+ * /cdc/<sourceId>/offset-term     the token of the leadership (a persistent znode)
  * /cdc-capture:<host>:<port>/    the candidates of the election (ephemeral sequential znodes)
  * }</pre>
+ *
+ * <p>The token of the leadership is a znode of its own, so that it does not travel with the backup
+ * of the offset.
  *
  * <p>The path of the offset node is an option of the offset storage, the root of the election is
  * the name of the lock (the contract level name of the resource that is competed for: the name of
@@ -26,6 +30,11 @@ public final class ZkPaths {
      */
     public static final String OFFSET_NODE = "offset";
 
+    /**
+     * The suffix of the node that holds the token of the leadership.
+     */
+    public static final String TERM_SUFFIX = "-term";
+
     private ZkPaths() {}
 
     /**
@@ -36,6 +45,22 @@ public final class ZkPaths {
      */
     public static String defaultOffsetPath(String sourceId) {
         return DEFAULT_ROOT + "/" + segment(sourceId) + "/" + OFFSET_NODE;
+    }
+
+    /**
+     * Builds the path of the node that holds the token of the leadership of an offset node.
+     *
+     * <p>The node is a sibling of the offset node: the token has to be a record of its own, so
+     * that the backup and the restore of the offset do not move it.
+     *
+     * @param offsetPath the path of the node of the offset
+     * @return the path of the node of the token, e.g. {@code /cdc/10.0.0.9:3306/offset-term}
+     */
+    public static String termPath(String offsetPath) {
+        if (offsetPath == null || offsetPath.isBlank()) {
+            throw new IllegalArgumentException("The path of the offset node must not be empty");
+        }
+        return offsetPath + TERM_SUFFIX;
     }
 
     /**

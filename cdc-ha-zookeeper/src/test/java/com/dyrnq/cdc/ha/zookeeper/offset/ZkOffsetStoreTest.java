@@ -22,10 +22,12 @@ import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.ha.zookeeper.ZkClients;
 import com.dyrnq.cdc.ha.zookeeper.ZkOptions;
+import com.dyrnq.cdc.ha.zookeeper.ZkPaths;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
+import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
 
 /**
  * Tests of {@link ZkOffsetStore}, the shared offset storage of ZooKeeper.
@@ -65,6 +67,20 @@ class ZkOffsetStoreTest {
         } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
             // there was nothing to remove
         }
+        try {
+            // The token of the leadership has to go as well: a token that is left behind would
+            // make the next test look like a storage that has been reset.
+            admin.delete().forPath(termPath());
+        } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
+            // there was nothing to remove
+        }
+    }
+
+    /**
+     * @return the path of the znode that holds the token of the leadership
+     */
+    private static String termPath() {
+        return ZkPaths.termPath(TEST_PATH);
     }
 
     @AfterAll
@@ -266,6 +282,73 @@ class ZkOffsetStoreTest {
             assertNotNull(loaded);
             assertEquals(45678L, loaded.getPosition());
         }
+    }
+
+    @Test
+    @DisplayName("a storage that was reset is not rebuilt with the epoch of the writer")
+    void aResetStorageIsNotRebuilt() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore leader = store()) {
+            leader.beginTerm();
+            leader.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // The node of the offset is gone: the storage has been emptied behind the back of the
+            // capture.
+            admin.delete().forPath(TEST_PATH);
+
+            // The term does not rebuild the node with the epoch of the writer: the capture does not
+            // know where it is, so it says what has to be repaired.
+            assertThrows(OffsetStoreResetException.class, leader::beginTerm);
+            // The write of the offset is refused as well.
+            assertThrows(
+                    OffsetStoreResetException.class, () -> leader.save(new BinlogOffset("mysql-bin.000007", 50000L)));
+            // The node of the offset is still gone: it was not rebuilt.
+            assertThrows(
+                    org.apache.zookeeper.KeeperException.NoNodeException.class,
+                    () -> admin.getData().forPath(TEST_PATH));
+        }
+    }
+
+    @Test
+    @DisplayName("an offset that is restored does not give the write right back")
+    void aRestoredOffsetDoesNotGiveTheWriteRightBack() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore leader = store();
+                ZkOffsetStore standby = store()) {
+            leader.beginTerm();
+            leader.save(new BinlogOffset("mysql-bin.000007", 45678L));
+
+            // another replica takes over: the token moves on
+            assertEquals(2L, standby.beginTerm());
+
+            // The operator restores the node of the offset from a backup: the epoch of the payload
+            // goes back to the epoch of the leader that was replaced.
+            writeThePayload(payloadWithEpoch(1L));
+
+            // The leader that was replaced cannot write any more: the token of the leadership lives
+            // in a znode of its own, and the restore of the offset does not move it.
+            assertThrows(OffsetFencedException.class, () -> leader.save(new BinlogOffset("mysql-bin.000007", 50000L)));
+
+            // The real leader writes.
+            standby.save(new BinlogOffset("mysql-bin.000007", 60000L));
+            BinlogOffset loaded = standby.load();
+            assertNotNull(loaded);
+            assertEquals(60000L, loaded.getPosition());
+        }
+    }
+
+    /**
+     * Builds the payload of an offset, the way the storage writes it.
+     *
+     * @param epoch the epoch of the term that wrote the offset
+     * @return the bytes of the payload
+     */
+    private static byte[] payloadWithEpoch(long epoch) {
+        return ("{\"epoch\":" + epoch
+                        + ",\"file\":\"mysql-bin.000007\",\"position\":45678,\"gtid\":\"\",\"eventTs\":0}")
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     /**
