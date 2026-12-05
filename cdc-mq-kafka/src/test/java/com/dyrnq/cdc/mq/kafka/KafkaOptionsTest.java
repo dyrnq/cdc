@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Map;
 import java.util.Properties;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -73,6 +74,22 @@ class KafkaOptionsTest {
         Properties props = KafkaMqConsumer.buildProps(secured(), "cdc-sink");
         assertEquals("SSL", props.get("security.protocol"));
         assertEquals("PLAIN", props.get("sasl.mechanism"));
+    }
+
+    @Test
+    @DisplayName("the consumer gets the client id of the implementation")
+    void theConsumerGetsTheClientId() {
+        // Without a client id, the client of Kafka builds one out of the group id
+        // ("consumer-<group>-<n>"), and the option of the implementation would do nothing
+        Properties props = KafkaMqConsumer.buildProps(options(Map.of()), "cdc-sink");
+        assertEquals("cdc-sink", props.get(ConsumerConfig.CLIENT_ID_CONFIG));
+    }
+
+    @Test
+    @DisplayName("the client id of the consumer is the one of the configuration")
+    void theClientIdOfTheConsumerIsTheOneOfTheConfiguration() {
+        Properties props = KafkaMqConsumer.buildProps(options(Map.of("client-id", "my-sink")), "cdc-sink");
+        assertEquals("my-sink", props.get(ConsumerConfig.CLIENT_ID_CONFIG));
     }
 
     @Test

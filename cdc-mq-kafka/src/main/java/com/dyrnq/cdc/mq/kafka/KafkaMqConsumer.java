@@ -80,6 +80,7 @@ public class KafkaMqConsumer implements MqConsumer {
         // the options below are the ones of the implementation, they win over the passthrough
         p.putAll(options.clientProperties());
         p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, options.bootstrapServers());
+        p.put(ConsumerConfig.CLIENT_ID_CONFIG, options.clientId("cdc-sink"));
         p.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
