@@ -104,6 +104,33 @@ class DdlDetectorTest {
     }
 
     @Test
+    @DisplayName("the table of an index is named after the ON")
+    void parsesTheTableOfAnIndex() {
+        // the table of an index used to be lost: the DDL was published as a DDL of the database,
+        // so the filters of the tables did not apply to it and the landing could not rewrite the
+        // name of the table
+        assertArrayEquals(new String[] {null, "t_order"}, DdlDetector.targetOf("CREATE INDEX idx_x ON t_order (a)"));
+        assertArrayEquals(
+                new String[] {"demo", "t_order"},
+                DdlDetector.targetOf("CREATE UNIQUE INDEX idx_x ON demo.t_order (a)"));
+        assertArrayEquals(new String[] {null, "t_order"}, DdlDetector.targetOf("DROP INDEX idx_x ON t_order"));
+        assertArrayEquals(
+                new String[] {"demo", "t_order"},
+                DdlDetector.targetOf("CREATE FULLTEXT INDEX idx_x ON demo.t_order (a)"));
+        // the name of the index may be quoted, and so may the name of the table
+        assertArrayEquals(
+                new String[] {null, "order-items"}, DdlDetector.targetOf("CREATE INDEX `my idx` ON `order-items` (a)"));
+    }
+
+    @Test
+    @DisplayName("a DDL that names no table at all has no target")
+    void parsesNoTableForTheOtherDdl() {
+        // a view and a user are not tables: they stay DDLs of the database
+        assertNull(DdlDetector.targetOf("CREATE VIEW v AS SELECT 1"));
+        assertNull(DdlDetector.targetOf("CREATE USER 'x'@'%'"));
+    }
+
+    @Test
     @DisplayName("the database name is null when only the table name is given")
     void parsesTableOnly() {
         String[] target = DdlDetector.targetOf("DROP TABLE t_order");

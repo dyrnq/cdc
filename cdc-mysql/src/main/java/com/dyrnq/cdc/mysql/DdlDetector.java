@@ -49,7 +49,7 @@ public final class DdlDetector {
     private static final Pattern RENAME_TARGET = Pattern.compile("^RENAME\\s+TABLE\\s+", Pattern.CASE_INSENSITIVE);
 
     /**
-     * The start of the name of the database of a database-level DDL
+     * The start of the name of the table of a database-level DDL
      * ({@code CREATE DATABASE} / {@code DROP DATABASE} ...).
      *
      * <p>Such a DDL has no table, what it parses to is {@code {db, ""}}.
@@ -57,6 +57,16 @@ public final class DdlDetector {
     private static final Pattern DATABASE_TARGET = Pattern.compile(
             "^(?:CREATE|DROP|ALTER)\\s+(?:DATABASE|SCHEMA)\\b\\s*(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?",
             Pattern.CASE_INSENSITIVE);
+
+    /**
+     * The start of the name of the index of an index DDL.
+     *
+     * <p>The table of an index is not named right after the keyword: the name of the index comes
+     * first, and the table is named after the keyword {@code ON}
+     * ({@code CREATE INDEX idx_x ON t_order (a)}).
+     */
+    private static final Pattern INDEX_TARGET = Pattern.compile(
+            "^(?:CREATE\\s+(?:(?:UNIQUE|FULLTEXT|SPATIAL)\\s+)?INDEX|DROP\\s+INDEX)\\s+", Pattern.CASE_INSENSITIVE);
 
     private DdlDetector() {}
 
@@ -104,6 +114,13 @@ public final class DdlDetector {
         if (matcher.find()) {
             return readQualifiedName(stripped, matcher.end());
         }
+        matcher = INDEX_TARGET.matcher(stripped);
+        if (matcher.find()) {
+            String[] index = readIndexTarget(stripped, matcher.end());
+            if (index != null) {
+                return index;
+            }
+        }
         matcher = DATABASE_TARGET.matcher(stripped);
         if (matcher.find()) {
             // Database-level DDL: only the database name, no table
@@ -143,6 +160,34 @@ public final class DdlDetector {
             }
         }
         return new String[] {null, first};
+    }
+
+    /**
+     * Reads the table of an index DDL.
+     *
+     * <p>The name of the index comes first, and the table is named after the keyword {@code ON}:
+     * {@code CREATE INDEX idx_x ON t_order (a)}.
+     *
+     * @param sql the SQL
+     * @param from the position where the name of the index starts
+     * @return {@code {db, table}}, {@code null} when the table cannot be read
+     */
+    static String[] readIndexTarget(String sql, int from) {
+        int[] end = new int[1];
+        String index = readIdentifier(sql, from, end);
+        if (index == null) {
+            return null;
+        }
+        int i = end[0];
+        int n = sql.length();
+        while (i < n && Character.isWhitespace(sql.charAt(i))) {
+            i++;
+        }
+        if (!sql.regionMatches(true, i, "ON", 0, 2)) {
+            // the table is not named after an ON: the name of the index may be missing
+            return null;
+        }
+        return readQualifiedName(sql, i + 2);
     }
 
     /**

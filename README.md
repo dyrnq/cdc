@@ -352,7 +352,7 @@ come after it). The snapshot belongs to the operator — the procedure is in
 ```bash
 flink.<db>.<table>            env=PROD
 flink.test.<db>.<table>      env=TEST
-flink.<db>.ddl               database-level DDL (CREATE/DROP DATABASE, no target table)
+flink.<db>.ddl               a DDL that names no table (CREATE/DROP DATABASE, CREATE VIEW, ...)
 ```
 
 The topic space is the same for every implementation. A broker that does not accept dots in the
