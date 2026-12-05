@@ -204,6 +204,9 @@ public class BinlogEventRouter {
                 case EXT_DELETE_ROWS:
                     handleDelete((DeleteRowsEventData) data, header, ts, out);
                     break;
+                case TRANSACTION_PAYLOAD:
+                    handleTransactionPayload();
+                    break;
                 default:
                     break;
             }
@@ -211,6 +214,12 @@ public class BinlogEventRouter {
             // The rows of this event cannot be decoded: the transaction is not complete, so the
             // records that were decoded until now are dropped. The position does not move (the
             // line below is not reached), so the transaction is read again from its beginning.
+            tx.reset();
+            throw e;
+        } catch (CompressedTransactionException e) {
+            // The transaction is not complete either: the records that were decoded until now are
+            // dropped, and the position does not move (the line below is not reached), so the
+            // transaction is read again from its beginning.
             tx.reset();
             throw e;
         }
@@ -368,6 +377,24 @@ public class BinlogEventRouter {
             blockedRows.addAndGet(data.getRows().size());
             throw e;
         }
+    }
+
+    /**
+     * Refuses a compressed transaction.
+     *
+     * <p>The events of a compressed transaction are inside the event of the binlog (the type 40,
+     * {@code TRANSACTION_PAYLOAD}), and the connector decodes them with its own deserializers: the
+     * rows of the transaction would be decoded by other rules than the ones of this project (the
+     * precision of the TIME and the DATETIME, for instance). The transaction is not consumed: the
+     * capture is blocked on it (the position does not move past it) and reads it again when the
+     * source stops compressing its transactions.
+     *
+     * @throws CompressedTransactionException always: the transaction cannot be read
+     */
+    private void handleTransactionPayload() {
+        throw new CompressedTransactionException("the transaction is compressed (the source runs with"
+                + " binlog_transaction_compression=ON), the capture cannot read it. Set"
+                + " binlog_transaction_compression=OFF on the source (it needs no restart)");
     }
 
     /**

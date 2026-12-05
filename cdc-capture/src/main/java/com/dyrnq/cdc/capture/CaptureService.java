@@ -207,6 +207,9 @@ public class CaptureService implements LifecycleBean {
         this.lockName = resolveLockName();
         // The source has to send the whole row: the capture does not start otherwise
         checkRowImage(sourceConfig);
+        // The source that compresses its transactions cannot be read at all: the capture does not
+        // start either
+        checkTransactionCompression(sourceConfig);
         // The source that writes the JSON columns as a difference is read, but a row whose JSON
         // column carries a difference cannot be decoded: the operator has to know it
         checkPartialJson(sourceConfig);
@@ -1087,6 +1090,48 @@ public class CaptureService implements LifecycleBean {
         throw new IllegalStateException(problem + ": the columns that did not change are not in the image of the"
                 + " rows, and the landing would overwrite them with NULL. The source has to run with"
                 + " binlog_row_image=FULL (SET GLOBAL binlog_row_image='FULL' is enough, and it needs no restart)");
+    }
+
+    /**
+     * Refuses a source that compresses its transactions.
+     *
+     * <p>The source that runs with {@code binlog_transaction_compression=ON} writes a whole
+     * transaction as one event of the binlog (the type 40), and the rows of the transaction are
+     * inside it. The capture cannot read them, so it does not start: it would publish nothing and
+     * the position would move past the transactions that it cannot read.
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void checkTransactionCompression(MySqlSourceConfig sourceConfig) {
+        String problem =
+                transactionCompressionProblem(readGlobalVariable(sourceConfig, "binlog_transaction_compression"));
+        if (problem == null) {
+            return;
+        }
+        throw new IllegalStateException(problem + ": the rows of a compressed transaction are inside the event of"
+                + " the binlog and the capture cannot decode them. Set binlog_transaction_compression=OFF on the"
+                + " source (it needs no restart)");
+    }
+
+    /**
+     * The reason why the source compresses its transactions, {@code null} when it does not.
+     *
+     * @param mode the mode of the compression of the source (ON or OFF), {@code null} when it is
+     *              not known
+     * @return the reason, {@code null} when the source does not compress its transactions (and
+     *     when the mode is not known: the check cannot be done then)
+     */
+    static String transactionCompressionProblem(String mode) {
+        if (mode == null || mode.isBlank()) {
+            // The mode is not known: the check cannot be done (a server before 8.0.20 does not
+            // have the option at all, so it cannot compress its transactions)
+            return null;
+        }
+        String value = mode.trim();
+        if ("OFF".equalsIgnoreCase(value)) {
+            return null;
+        }
+        return "the source compresses its transactions (binlog_transaction_compression=" + value + ")";
     }
 
     /**

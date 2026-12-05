@@ -2443,6 +2443,26 @@ instead of publishing rows that destroy the values of the destination.
 > survive one, though: use `SET PERSIST binlog_row_image='FULL'` (or the `my.cnf` of the server)
 > when the source is restarted — otherwise the capture does not start any more.
 
+#### The transactions of the source
+
+The source that runs with `binlog_transaction_compression=ON` (MySQL 8.0.20 and newer) writes a whole
+transaction as **one event** of the binlog (the type 40), and the rows of the transaction are
+inside it. The capture cannot decode them, so it **does not start**: the mode is read from the
+source when the capture starts, and the process goes away with a clear message instead of
+publishing nothing while the position moves past the transactions it cannot read.
+
+If the option is turned on while the capture runs, the capture is blocked on that transaction (the
+offset does not move past it, the transaction is read again) and it says so in its log:
+
+```
+SEVERE: a compressed transaction cannot be read, the capture is blocked and the connection is cut:
+        the transaction is compressed (the source runs with binlog_transaction_compression=ON),
+        the capture cannot read it. Set binlog_transaction_compression=OFF on the source (it needs no restart)
+```
+
+> The setting is a global variable of MySQL: `SET GLOBAL binlog_transaction_compression=OFF` is
+> enough, and it needs no restart. The option is off by default.
+
 ### The logs
 
 Both applications log with `java.util.logging` (the default level is `INFO`). The lines an
@@ -2662,6 +2682,15 @@ log of the `log` landing, which the end-to-end test parses.
     server write the documents in full (the option takes the single value `PARTIAL_JSON`). The
     capture reads the option of the source when it starts and warns when it is on, so the risk is
     in its log before the first row is published.
+25. **A source that compresses its transactions cannot be read**: with
+    `binlog_transaction_compression=ON` (MySQL 8.0.20 and newer) the server writes a whole
+    transaction as one event of the binlog (the type 40), and the rows of the transaction are
+    inside it. The capture cannot decode them, so it does not start: the mode is read from the
+    source when the capture starts and the reason is in its log. If the option is turned on while
+    the capture runs, the capture is blocked on that transaction (the offset does not move past it,
+    the transaction is not lost) and says so. The option is off by default, and
+    `SET GLOBAL binlog_transaction_compression=OFF` makes the server write the transactions in
+    full.
 
 ---
 

@@ -690,6 +690,20 @@ public class MySqlBinlogSource implements Closeable {
             cutByCapture = true;
             cutConnection();
             return;
+        } catch (CompressedTransactionException e) {
+            // The transaction is compressed: the rows of it are inside the event of the binlog
+            // and they cannot be decoded by the capture. They must not be consumed: the offset
+            // would move past them and they would never be read again. The connection is cut,
+            // and the capture reads the transaction again from its beginning - the rows are
+            // published as soon as the source stops compressing its transactions.
+            blocked = true;
+            logBlocked(
+                    "a compressed transaction cannot be read, the capture is blocked and the connection is cut: "
+                            + e.getMessage(),
+                    e);
+            cutByCapture = true;
+            cutConnection();
+            return;
         }
         if (!records.isEmpty() && recordListener != null) {
             recordListener.onRecords(records);
