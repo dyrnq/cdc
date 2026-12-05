@@ -313,6 +313,14 @@ Two things differ from Kafka on the wire, and both are handled by the implementa
   The implementation selects the queue by the key (the primary key of the row), so **the changes
   of one row keep their order** — the same guarantee the partition assignment gives in Kafka.
 
+**The answer of the broker is checked.** The send is synchronous, so the broker has answered when
+it returns, but the answer can be that the message was **not stored**: the master did not flush it
+to the disk in time (`FLUSH_DISK_TIMEOUT`), or it did not wait for the slave
+(`FLUSH_SLAVE_TIMEOUT`, `SLAVE_NOT_AVAILABLE`). The client does not send such a message again
+(the option `retryAnotherBrokerWhenNotStoreOK` is off by default), and it is lost when the master
+dies. The implementation treats such an answer as a **failure**: the batch is sent again and the
+offset does not move past it. The message is then delivered twice instead of being lost.
+
 The consumer of the sink takes the topics from the name server, so a topic that appears while the
 sink runs is picked up by the periodic refresh (a poll of the name server every ten seconds). A
 topic that was just created only reaches the name server when the broker registers it (every

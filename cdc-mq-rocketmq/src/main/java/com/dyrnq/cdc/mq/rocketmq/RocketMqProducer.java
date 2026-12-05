@@ -6,6 +6,8 @@ import java.util.logging.Logger;
 import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.client.producer.MessageQueueSelector;
+import org.apache.rocketmq.client.producer.SendResult;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageQueue;
 import com.dyrnq.cdc.spi.mq.MqMessage;
@@ -20,8 +22,10 @@ import com.dyrnq.cdc.spi.mq.MqProducer;
  *         puts the messages of the same key into the same queue: a queue is consumed in the
  *         order it was written, so the changes of a single row keep their order (the same
  *         guarantee the Kafka implementation gets from the partition of the record key);</li>
- *     <li>the send is synchronous, so the message is already durable on the broker when
- *         {@link #send(MqMessage)} returns - {@link #flush()} therefore has nothing left to do;</li>
+ *     <li>the send is synchronous, so the broker has answered when {@link #send(MqMessage)}
+ *         returns - {@link #flush()} therefore has nothing left to do. The answer of the broker
+ *         is checked: a message that it did not store (the disk was not flushed in time, the
+ *         slave was not available) is a failure, and the batch is sent again;</li>
  *     <li>the headers of the message become the user properties of the RocketMQ message; the
  *         ones with an empty value are left out, because the client rejects a blank property.</li>
  * </ul>
@@ -52,9 +56,17 @@ public class RocketMqProducer implements MqProducer {
      * @param options the options of the implementation
      */
     public RocketMqProducer(RocketMqOptions options) {
+        this(options, buildProducer(options));
+    }
+
+    /**
+     * @param options  the options of the implementation
+     * @param producer the producer, for the tests
+     */
+    RocketMqProducer(RocketMqOptions options, DefaultMQProducer producer) {
         this.options = options;
         this.separator = options.topicSeparator();
-        this.producer = buildProducer(options);
+        this.producer = producer;
         LOG.info("the RocketMQ producer is created: nameServer=" + options.namesrv()
                 + " group=" + options.producerGroup("cdc-capture")
                 + " tls=" + options.tls()
@@ -108,16 +120,44 @@ public class RocketMqProducer implements MqProducer {
         }
 
         if (key != null && !key.isEmpty()) {
-            producer.send(msg, QUEUE_SELECTOR, key);
+            check(producer.send(msg, QUEUE_SELECTOR, key));
         } else {
             // Without a key the order of the messages does not matter, so any queue will do
-            producer.send(msg);
+            check(producer.send(msg));
         }
+    }
+
+    /**
+     * Checks the status of a delivery.
+     *
+     * <p>The send is synchronous, so the broker has answered when it returns, but the answer can
+     * be that the message was <b>not stored</b>: the master did not flush it to the disk in time
+     * ({@code FLUSH_DISK_TIMEOUT}), or it did not wait for the slave ({@code FLUSH_SLAVE_TIMEOUT},
+     * {@code SLAVE_NOT_AVAILABLE}). The message is then lost when the master dies, and the client
+     * does not send it again (the option {@code retryAnotherBrokerWhenNotStoreOK} of the client is
+     * off by default).
+     *
+     * <p>Such a delivery is a failure: the publisher sends the batch again, and the offset does
+     * not move past it. The message is then delivered twice instead of being lost.
+     *
+     * @param result the result of the send
+     * @throws RocketMqNotStoredException when the broker did not store the message
+     */
+    private static void check(SendResult result) {
+        SendStatus status = result == null ? null : result.getSendStatus();
+        if (status == SendStatus.SEND_OK) {
+            return;
+        }
+        String detail = "the broker did not store the message (status=" + status
+                + (result == null ? "" : ", msgId=" + result.getMsgId()) + ")";
+        LOG.severe(detail);
+        throw new RocketMqNotStoredException(detail);
     }
 
     @Override
     public void flush() {
-        // The send is synchronous: the message is already stored on the broker when it returns
+        // The send is synchronous: the broker has answered when it returns, and a message that it
+        // did not store is a failure of the send itself (see check()).
     }
 
     @Override
