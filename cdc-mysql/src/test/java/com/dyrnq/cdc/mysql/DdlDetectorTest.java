@@ -68,6 +68,42 @@ class DdlDetectorTest {
     }
 
     @Test
+    @DisplayName("a quoted name is read as a whole: it may hold any character")
+    void parsesQuotedNamesThatAreNotWords() {
+        // a name that is not a word used to be cut at the first character that was not a word:
+        // the DDL of the table `order-items` was published for the table `order`
+        assertArrayEquals(
+                new String[] {null, "order-items"}, DdlDetector.targetOf("CREATE TABLE `order-items` (id INT)"));
+        assertArrayEquals(
+                new String[] {null, "order-items"}, DdlDetector.targetOf("ALTER TABLE `order-items` ADD COLUMN x INT"));
+        assertArrayEquals(new String[] {null, "my table"}, DdlDetector.targetOf("DROP TABLE `my table`"));
+        assertArrayEquals(
+                new String[] {"db-name", "order-items"},
+                DdlDetector.targetOf("CREATE TABLE `db-name`.`order-items` (id INT)"));
+        // a back quote inside a quoted name is escaped by doubling it
+        assertArrayEquals(
+                new String[] {null, "weird`name"}, DdlDetector.targetOf("CREATE TABLE `weird``name` (id INT)"));
+        assertArrayEquals(
+                new String[] {null, "order-items"},
+                DdlDetector.targetOf("RENAME TABLE `order-items` TO `order-items-2`"));
+    }
+
+    @Test
+    @DisplayName("an unquoted name stops at the first character that cannot be part of it")
+    void parsesUnquotedNames() {
+        // an unquoted identifier of MySQL holds no hyphen: the name stops there
+        assertArrayEquals(new String[] {null, "order"}, DdlDetector.targetOf("CREATE TABLE order (id INT)"));
+        assertArrayEquals(new String[] {null, "order"}, DdlDetector.targetOf("DROP TABLE order-items"));
+    }
+
+    @Test
+    @DisplayName("the keyword TABLE of a TRUNCATE is optional")
+    void parsesTruncateWithoutTheTableKeyword() {
+        assertArrayEquals(new String[] {"demo", "t_order"}, DdlDetector.targetOf("TRUNCATE demo.t_order"));
+        assertArrayEquals(new String[] {"demo", "t_order"}, DdlDetector.targetOf("TRUNCATE TABLE demo.t_order"));
+    }
+
+    @Test
     @DisplayName("the database name is null when only the table name is given")
     void parsesTableOnly() {
         String[] target = DdlDetector.targetOf("DROP TABLE t_order");

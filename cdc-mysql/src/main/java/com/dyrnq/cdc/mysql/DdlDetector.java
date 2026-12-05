@@ -14,28 +14,48 @@ import java.util.regex.Pattern;
  *         are decoded against the old column set, which causes <b>silent misalignment</b>
  *         (a newly added column is read as the value of another column).</li>
  * </ol>
+ *
+ * <p>The name of the target is <b>read</b>, not matched with a pattern: a name that is quoted
+ * with back quotes may hold any character (a back quote is escaped by doubling it), and an
+ * unquoted name ends at the first character that cannot be part of an identifier.
  */
 public final class DdlDetector {
 
     private static final Pattern DDL_PATTERN =
             Pattern.compile("^(CREATE|ALTER|DROP|RENAME|TRUNCATE)\\b", Pattern.CASE_INSENSITIVE);
 
+    /**
+     * The start of the name of the table of a DDL.
+     *
+     * <p>The name itself is not part of the match: it is read afterwards, with the rules of the
+     * identifiers of MySQL (see {@link #readIdentifier}).
+     */
     private static final Pattern TABLE_TARGET = Pattern.compile(
-            "^(?:CREATE|ALTER|DROP|TRUNCATE)\\s+(?:TEMPORARY\\s+)?TABLE\\s+"
-                    + "(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?([`\\w.$]+)",
+            "^(?:CREATE|ALTER|DROP)\\s+(?:TEMPORARY\\s+)?TABLE\\s+" + "(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?",
             Pattern.CASE_INSENSITIVE);
 
-    private static final Pattern RENAME_TARGET =
-            Pattern.compile("^RENAME\\s+TABLE\\s+([`\\w.$]+)", Pattern.CASE_INSENSITIVE);
+    /**
+     * The start of the name of the table of a {@code TRUNCATE}.
+     *
+     * <p>The keyword {@code TABLE} is optional in MySQL ({@code TRUNCATE t} is the same as
+     * {@code TRUNCATE TABLE t}).
+     */
+    private static final Pattern TRUNCATE_TARGET =
+            Pattern.compile("^TRUNCATE\\s+(?:TABLE\\s+)?", Pattern.CASE_INSENSITIVE);
 
     /**
-     * The target database of a database-level DDL
+     * The start of the name of the table of a {@code RENAME}.
+     */
+    private static final Pattern RENAME_TARGET = Pattern.compile("^RENAME\\s+TABLE\\s+", Pattern.CASE_INSENSITIVE);
+
+    /**
+     * The start of the name of the database of a database-level DDL
      * ({@code CREATE DATABASE} / {@code DROP DATABASE} ...).
      *
      * <p>Such a DDL has no table, what it parses to is {@code {db, ""}}.
      */
     private static final Pattern DATABASE_TARGET = Pattern.compile(
-            "^(?:CREATE|DROP|ALTER)\\s+(?:DATABASE|SCHEMA)\\b\\s*(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?([`\\w.$]+)",
+            "^(?:CREATE|DROP|ALTER)\\s+(?:DATABASE|SCHEMA)\\b\\s*(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?",
             Pattern.CASE_INSENSITIVE);
 
     private DdlDetector() {}
@@ -74,18 +94,127 @@ public final class DdlDetector {
         }
         Matcher matcher = TABLE_TARGET.matcher(stripped);
         if (matcher.find()) {
-            return splitName(matcher.group(1));
+            return readQualifiedName(stripped, matcher.end());
+        }
+        matcher = TRUNCATE_TARGET.matcher(stripped);
+        if (matcher.find()) {
+            return readQualifiedName(stripped, matcher.end());
         }
         matcher = RENAME_TARGET.matcher(stripped);
         if (matcher.find()) {
-            return splitName(matcher.group(1));
+            return readQualifiedName(stripped, matcher.end());
         }
         matcher = DATABASE_TARGET.matcher(stripped);
         if (matcher.find()) {
             // Database-level DDL: only the database name, no table
-            return new String[] {matcher.group(1).replace("`", "").trim(), ""};
+            String db = readIdentifier(stripped, matcher.end());
+            return db == null ? null : new String[] {db, ""};
         }
         return null;
+    }
+
+    /**
+     * Reads the name of a table at a position of a SQL.
+     *
+     * <p>The name may be qualified: {@code db.table}. The database is {@code null} when the name
+     * is not qualified.
+     *
+     * @param sql  the SQL
+     * @param from the position where the name starts
+     * @return {@code {db, table}}, {@code null} when there is no name at that position
+     */
+    static String[] readQualifiedName(String sql, int from) {
+        int[] end = new int[1];
+        String first = readIdentifier(sql, from, end);
+        if (first == null) {
+            return null;
+        }
+        int i = end[0];
+        int n = sql.length();
+        while (i < n && Character.isWhitespace(sql.charAt(i))) {
+            i++;
+        }
+        if (i < n && sql.charAt(i) == '.') {
+            // the name is qualified: the database and the table are read one after the other
+            int[] tableEnd = new int[1];
+            String table = readIdentifier(sql, i + 1, tableEnd);
+            if (table != null) {
+                return new String[] {first, table};
+            }
+        }
+        return new String[] {null, first};
+    }
+
+    /**
+     * Reads the name of an object (a table, a database) at a position of a SQL.
+     *
+     * <p>A name is either quoted with back quotes - then it may hold any character, and a back
+     * quote is escaped by doubling it - or a run of the characters of an unquoted identifier
+     * (letters, digits, {@code _} and {@code $}).
+     *
+     * @param sql the SQL
+     * @param from the position where the name starts
+     * @return the name, {@code null} when there is no name at that position
+     */
+    static String readIdentifier(String sql, int from) {
+        int[] end = new int[1];
+        return readIdentifier(sql, from, end);
+    }
+
+    /**
+     * Reads the name of an object (a table, a database) at a position of a SQL.
+     *
+     * @param sql the SQL
+     * @param from the position where the name starts
+     * @param end  the position right after the name
+     * @return the name, {@code null} when there is no name at that position
+     */
+    private static String readIdentifier(String sql, int from, int[] end) {
+        int i = from;
+        int n = sql.length();
+        while (i < n && Character.isWhitespace(sql.charAt(i))) {
+            i++;
+        }
+        if (i >= n) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (sql.charAt(i) == '`') {
+            // a quoted name: it ends at the next back quote, and two back quotes are an escaped
+            // back quote
+            i++;
+            while (i < n) {
+                char c = sql.charAt(i);
+                if (c == '`') {
+                    if (i + 1 < n && sql.charAt(i + 1) == '`') {
+                        sb.append('`');
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    break;
+                }
+                sb.append(c);
+                i++;
+            }
+        } else {
+            while (i < n && isIdentifierChar(sql.charAt(i))) {
+                sb.append(sql.charAt(i));
+                i++;
+            }
+        }
+        end[0] = i;
+        return sb.length() == 0 ? null : sb.toString();
+    }
+
+    /**
+     * Whether a character can be part of an unquoted identifier of MySQL.
+     *
+     * @param c the character
+     * @return whether it can be part of an unquoted identifier
+     */
+    private static boolean isIdentifierChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
     }
 
     /**
@@ -130,21 +259,6 @@ public final class DdlDetector {
             break;
         }
         return sql.substring(i);
-    }
-
-    /**
-     * Splits {@code db.table} into two parts and removes the back quotes.
-     *
-     * @param raw the raw table name
-     * @return {@code {db, table}}
-     */
-    static String[] splitName(String raw) {
-        String name = raw.replace("`", "").trim();
-        int dot = name.indexOf('.');
-        if (dot < 0) {
-            return new String[] {null, name};
-        }
-        return new String[] {name.substring(0, dot), name.substring(dot + 1)};
     }
 
     /**
