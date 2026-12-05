@@ -40,6 +40,14 @@ class TableSchemaCacheTest {
 
     private static final String CHARSET_TABLE = "t_charset";
 
+    /**
+     * A table whose name holds a {@code _}: the name is a pattern for the JDBC metadata, so the
+     * columns of {@link #POLLUTED_BY} come back with it.
+     */
+    private static final String POLLUTED_TABLE = "t_polluted";
+
+    private static final String POLLUTED_BY = "txpolluted";
+
     private static Connection admin;
 
     @BeforeAll
@@ -80,6 +88,16 @@ class TableSchemaCacheTest {
                     + "utf VARCHAR(64) CHARACTER SET utf8mb4 NULL, "
                     + "qty INT NOT NULL DEFAULT 0, "
                     + "PRIMARY KEY(id)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            st.execute("CREATE TABLE " + POLLUTED_TABLE + " ("
+                    + "id BIGINT NOT NULL, "
+                    + "note VARCHAR(32) NULL, "
+                    + "PRIMARY KEY(id)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            st.execute("CREATE TABLE " + POLLUTED_BY + " ("
+                    + "code VARCHAR(16) NOT NULL, "
+                    + "extra INT NULL, "
+                    + "PRIMARY KEY(code)"
                     + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         } catch (SQLException e) {
             admin = null;
@@ -215,6 +233,24 @@ class TableSchemaCacheTest {
             assertEquals(1, cache.size());
             cache.get(DB, TABLE);
             assertEquals(1, cache.size());
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "the name of the table of the JDBC metadata is a pattern: the columns of the other tables are not read")
+    void doesNotMixTheColumnsOfAnotherTable() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            // the name of the table holds a "_", which is a wildcard of the pattern of the JDBC
+            // metadata: the columns of "txpolluted" came back with the ones of "t_polluted"
+            TableSchema schema = cache.get(DB, POLLUTED_TABLE);
+            assertNotNull(schema);
+            assertEquals(2, schema.size(), "the columns of another table came back: " + schema.getColumns());
+            assertEquals("id", schema.column(0).getName());
+            assertEquals("note", schema.column(1).getName());
+            assertEquals(List.of("id"), schema.getPrimaryKeys(), "the primary key of another table came back");
         }
     }
 

@@ -182,11 +182,11 @@ public class TableSchemaCache implements Closeable {
 
     private List<ColumnMeta> readColumns(DatabaseMetaData meta, String db, String table) throws SQLException {
         List<ColumnMeta> columns = new ArrayList<>();
-        collectColumns(meta, db, null, table, columns);
+        collectColumns(meta, db, null, db, table, columns);
         if (columns.isEmpty()) {
             // A few drivers / versions are stricter about the distinction between catalog and
             // schema, so try once more
-            collectColumns(meta, null, db, table, columns);
+            collectColumns(meta, null, db, db, table, columns);
         }
         if (!columns.isEmpty()) {
             // The JDBC getColumns() has no COLUMN_TYPE column, the candidate values of ENUM/SET
@@ -333,13 +333,50 @@ public class TableSchemaCache implements Closeable {
             String charset) {}
 
     private void collectColumns(
-            DatabaseMetaData meta, String catalog, String schemaPattern, String table, List<ColumnMeta> out)
+            DatabaseMetaData meta, String catalog, String schemaPattern, String db, String table, List<ColumnMeta> out)
             throws SQLException {
         try (ResultSet rs = meta.getColumns(catalog, schemaPattern, table, "%")) {
             while (rs.next()) {
+                if (!belongsTo(rs, db, table)) {
+                    // the name of the table of getColumns() is a pattern: the columns of the
+                    // other tables came back as well
+                    continue;
+                }
                 out.add(toColumnMeta(rs));
             }
         }
+    }
+
+    /**
+     * Whether a row of the metadata of the database belongs to the table that was asked for.
+     *
+     * <p>The name of the table of {@code DatabaseMetaData.getColumns()} and of
+     * {@code DatabaseMetaData.getPrimaryKeys()} is a <b>pattern</b>, not a name: the driver of
+     * MySQL puts it in a {@code LIKE}, so the {@code _} of a table name is a wildcard (the
+     * {@code %} is one too) and the columns of the other tables come back as well. The driver
+     * also ignores the schema of the pattern, so the table of the same name in another database
+     * comes back too. The schema of another table must never be the schema of this one: the rows
+     * are decoded against the columns of the schema, and the wrong columns are the wrong values.
+     *
+     * @param rs    the row of the metadata
+     * @param db    the database of the table
+     * @param table the table
+     * @return whether the row belongs to that table of that database
+     */
+    private static boolean belongsTo(ResultSet rs, String db, String table) throws SQLException {
+        String name = rs.getString("TABLE_NAME");
+        if (name != null && !name.equals(table)) {
+            return false;
+        }
+        if (db == null || db.isEmpty()) {
+            return true;
+        }
+        String catalog = rs.getString("TABLE_CAT");
+        if (db.equals(catalog)) {
+            return true;
+        }
+        // a driver that tells the database in the schema and not in the catalog
+        return db.equals(rs.getString("TABLE_SCHEM"));
     }
 
     private ColumnMeta toColumnMeta(ResultSet rs) throws SQLException {
@@ -423,18 +460,23 @@ public class TableSchemaCache implements Closeable {
     private List<String> readPrimaryKeys(DatabaseMetaData meta, String db, String table) throws SQLException {
         Map<Short, String> keys = new TreeMap<>();
         try (ResultSet rs = meta.getPrimaryKeys(db, null, table)) {
-            collectPrimaryKeys(rs, keys);
+            collectPrimaryKeys(rs, keys, db, table);
         }
         if (keys.isEmpty()) {
             try (ResultSet rs = meta.getPrimaryKeys(null, db, table)) {
-                collectPrimaryKeys(rs, keys);
+                collectPrimaryKeys(rs, keys, db, table);
             }
         }
         return new ArrayList<>(keys.values());
     }
 
-    private void collectPrimaryKeys(ResultSet rs, Map<Short, String> keys) throws SQLException {
+    private void collectPrimaryKeys(ResultSet rs, Map<Short, String> keys, String db, String table)
+            throws SQLException {
         while (rs.next()) {
+            if (!belongsTo(rs, db, table)) {
+                // the name of the table of getPrimaryKeys() is a pattern too
+                continue;
+            }
             keys.put(rs.getShort("KEY_SEQ"), rs.getString("COLUMN_NAME"));
         }
     }
