@@ -2471,7 +2471,11 @@ log of the `log` landing, which the end-to-end test parses.
    The registry of the topics (`cdc:topics`) is a sorted set whose score is the time of the last
    message of the topic; the topics that have not been published for `registry-ttl-seconds`
    (seven days by default) are dropped from it, and a subscription that only followed the pattern
-   is dropped with them (as long as the stream has no pending entry).
+   is dropped with them. The subscription is only dropped when the stream of the topic holds
+   nothing that has to be read any more: neither an entry that was delivered but not acknowledged
+   (the pending list of the group), nor an entry that was never delivered at all (the end of the
+   stream is ahead of the last id the group delivered). A subscription that is dropped too early
+   leaves the messages of the backlog in the stream for ever, and they are never read.
 6. **The configuration keys of Solon are NOT prefixed with `solon.`**: the HTTP port is
    `server.port`, not `solon.server.port` (writing it wrong is silently ignored and the port falls
    back to 8080).

@@ -21,6 +21,7 @@ import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.params.XAutoClaimParams;
 import redis.clients.jedis.params.XReadGroupParams;
 import redis.clients.jedis.resps.StreamEntry;
+import redis.clients.jedis.resps.StreamGroupInfo;
 import redis.clients.jedis.resps.StreamPendingSummary;
 
 /**
@@ -48,7 +49,9 @@ import redis.clients.jedis.resps.StreamPendingSummary;
  * resolved from the registry of the topics (the sorted set the producers write into) and the
  * subscription is refreshed periodically. A topic that is not published any more leaves the
  * registry and its subscription is dropped, so that neither the registry nor the list of the
- * subscribed streams grows with every table that ever existed.
+ * subscribed streams grows with every table that ever existed. A subscription is only dropped
+ * when its stream holds nothing that has to be read any more: the entries that were delivered
+ * but not acknowledged, and the entries that were never delivered at all.
  */
 public class RedisMqConsumer implements MqConsumer {
 
@@ -390,8 +393,8 @@ public class RedisMqConsumer implements MqConsumer {
      *
      * <p>A topic that left the registry is not published any more, so the subscription to it is
      * dropped: otherwise the list of the subscribed streams grows with every table that ever
-     * existed. A topic that still has entries waiting (delivered but not acknowledged) keeps its
-     * subscription - those entries still have to be delivered.
+     * existed. A topic that still has something to read keeps its subscription: the entries that
+     * were delivered but not acknowledged, and the entries that were never delivered at all.
      *
      * @param jedis the connection
      */
@@ -411,7 +414,7 @@ public class RedisMqConsumer implements MqConsumer {
             }
         }
         for (String topic : stale) {
-            if (pending(jedis, topic)) {
+            if (!drained(jedis, topic)) {
                 continue;
             }
             synchronized (lock) {
@@ -419,6 +422,66 @@ public class RedisMqConsumer implements MqConsumer {
             }
             LOG.info("the topic " + topic + " is not published any more, the subscription is dropped");
         }
+    }
+
+    /**
+     * Whether the stream of the topic holds nothing that has to be read any more.
+     *
+     * <p>The pending list of the group holds the entries that were delivered but not acknowledged.
+     * It does not hold the entries that were never delivered: those wait in the stream, and a
+     * subscription that is dropped while they wait leaves them there for ever - they are never
+     * read and the changes of the source are lost without a trace.
+     *
+     * <p>The entries that were never delivered are the ones whose id is greater than the id of the
+     * last entry the group delivered. When that cannot be read (the group is gone, the command
+     * fails), the subscription is kept: a subscription that is too many is a smaller problem than
+     * a subscription that is missing.
+     *
+     * @param jedis the connection
+     * @param topic the CDC topic
+     * @return whether nothing is left to read in the stream of the topic
+     */
+    private boolean drained(Jedis jedis, String topic) {
+        if (pending(jedis, topic)) {
+            // the entries that were delivered but not acknowledged are still to be read
+            return false;
+        }
+        String streamKey = options.streamKey(topic);
+        try {
+            StreamGroupInfo group = group(jedis, streamKey);
+            if (group == null) {
+                // The group is gone: the entries of the stream were never delivered to anybody,
+                // so they are still to be read.
+                return false;
+            }
+            StreamEntryID delivered = group.getLastDeliveredId();
+            StreamEntryID last = jedis.xinfoStream(streamKey).getLastGeneratedId();
+            if (delivered == null || last == null) {
+                // the position of the group is not known: the subscription is kept
+                return false;
+            }
+            // The entries whose id is greater than the last delivered one were never delivered.
+            return delivered.compareTo(last) >= 0;
+        } catch (JedisDataException e) {
+            // the stream does not exist (any more): there is nothing to read
+            return true;
+        }
+    }
+
+    /**
+     * The consumer group of a stream.
+     *
+     * @param jedis     the connection
+     * @param streamKey the key of the stream
+     * @return the group, {@code null} when the stream has no such group
+     */
+    private StreamGroupInfo group(Jedis jedis, String streamKey) {
+        for (StreamGroupInfo group : jedis.xinfoGroups(streamKey)) {
+            if (groupId.equals(group.getName())) {
+                return group;
+            }
+        }
+        return null;
     }
 
     /**

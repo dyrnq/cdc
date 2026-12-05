@@ -305,12 +305,83 @@ class RedisMqIntegrationTest {
             consumer.subscribeByPattern("^flink\\..*");
             assertTrue(consumer.subscribedTopics().contains(TOPIC), "the topic was not subscribed");
 
+            // the message is read and acknowledged: the stream holds nothing that has to be read
+            // any more
+            assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty(), "the message was not delivered");
+            consumer.commit();
+
             // the topic is not published any more: it leaves the registry and its subscription
             // is dropped, so that neither the registry nor the list of the subscribed streams
             // grows with every table that ever existed
             Thread.sleep(1_100L);
             consumer.refresh();
             assertFalse(consumer.subscribedTopics().contains(TOPIC), "the topic did not leave the subscription");
+        }
+    }
+
+    @Test
+    @DisplayName("a topic that has entries that were never delivered keeps its subscription")
+    void aTopicThatHasUndeliveredEntriesKeepsItsSubscription() throws Exception {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of("registry-ttl-seconds", "1"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            MqMessage message = new MqMessage();
+            message.setTopic(TOPIC);
+            message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
+            producer.send(message);
+            producer.flush();
+        }
+
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribeByPattern("^flink\\..*");
+            assertTrue(consumer.subscribedTopics().contains(TOPIC), "the topic was not subscribed");
+
+            // The message is not read: it waits in the stream, and it is not in the pending list
+            // of the group. The subscription has to stay, otherwise the message is never read
+            // and the change of the source is lost.
+            Thread.sleep(1_100L);
+            consumer.refresh();
+            assertTrue(
+                    consumer.subscribedTopics().contains(TOPIC),
+                    "the subscription of a topic that has entries to read was dropped");
+        }
+    }
+
+    @Test
+    @DisplayName("a topic whose stream is ahead of its group keeps its subscription")
+    void aTopicThatIsAheadOfItsGroupKeepsItsSubscription() throws Exception {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        RedisOptions options = options(Map.of("registry-ttl-seconds", "1"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            MqMessage message = new MqMessage();
+            message.setTopic(TOPIC);
+            message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
+            producer.send(message);
+            producer.flush();
+        }
+
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribeByPattern("^flink\\..*");
+            // the first message is read and acknowledged: the pending list of the group is empty
+            assertFalse(consumer.poll(Duration.ofMillis(2000)).isEmpty(), "the message was not delivered");
+            consumer.commit();
+            assertEquals(0L, consumer.pendingMessages().getOrDefault(TOPIC, 0L), "the entry was not acknowledged");
+
+            // An entry that is written by hand: the topic is not published any more, so it stays
+            // out of the registry. The end of the stream is ahead of the last id the group
+            // delivered.
+            try (JedisPool pool = pool();
+                    Jedis jedis = pool.getResource()) {
+                jedis.xadd(prefix + TOPIC, StreamEntryID.NEW_ENTRY, Map.of(RedisMqProducer.FIELD_BODY, "{\"op\":1}"));
+            }
+
+            Thread.sleep(1_100L);
+            consumer.refresh();
+            assertTrue(
+                    consumer.subscribedTopics().contains(TOPIC),
+                    "the subscription was dropped while the stream held entries that were never delivered");
         }
     }
 
