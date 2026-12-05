@@ -97,6 +97,12 @@ public final class EventDeserializerFactory {
         deserializers.put(EventType.EXT_UPDATE_ROWS, extUpdate);
         deserializers.put(EventType.EXT_DELETE_ROWS, extDelete);
 
+        // The "partial" UPDATE event (the type 39): MySQL 8.0.21 and newer write it instead of
+        // the ordinary UPDATE event when the server runs with
+        // binlog_row_value_options=PARTIAL_JSON. Its image after the change starts with the
+        // value options, so it needs a deserializer of its own.
+        deserializers.put(EventType.PARTIAL_UPDATE_ROWS_EVENT, new PrecisePartialUpdateRowsDeserializer(tableMaps));
+
         deserializers.put(EventType.ROWS_QUERY, new RowsQueryEventDataDeserializer());
         deserializers.put(EventType.GTID, new GtidEventDataDeserializer());
         // GTID_TAGGED (MySQL 8.4+ with gtid tagging): the tagged gtid of the transaction.

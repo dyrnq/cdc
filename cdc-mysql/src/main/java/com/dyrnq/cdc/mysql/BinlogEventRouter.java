@@ -197,6 +197,7 @@ public class BinlogEventRouter {
                     break;
                 case UPDATE_ROWS:
                 case EXT_UPDATE_ROWS:
+                case PARTIAL_UPDATE_ROWS_EVENT:
                     handleUpdate((UpdateRowsEventData) data, header, ts, out);
                     break;
                 case DELETE_ROWS:

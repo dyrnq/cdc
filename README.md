@@ -2649,6 +2649,19 @@ log of the `log` landing, which the end-to-end test parses.
     instead of before the consumption starts. The sink never stays up and consumes nothing in
     that case either. The built-in landings (the log, the JDBC, the PostgreSQL and the
     Elasticsearch one) implement it.
+24. **A JSON column that the source writes as a difference cannot be decoded**: with
+    `binlog_row_value_options=PARTIAL_JSON` (MySQL 8.0.21 and newer) the server writes an UPDATE
+    as the "partial" event of the binlog (the type 39), and a JSON column of it can carry the
+    **difference** between the old and the new document instead of the document itself. The
+    capture reads that event, but a row whose JSON column carries a difference is refused: the
+    difference cannot be turned into a document without the document it applies to, so the
+    capture blocks on the row (the offset does not move past it, the row is not lost) and says so
+    in its log. A JSON column that did not change (the difference is empty) is decoded: the
+    document of the image before the change is the document of the image after it. The option is
+    off by default (its value is empty), and `SET GLOBAL binlog_row_value_options=''` makes the
+    server write the documents in full (the option takes the single value `PARTIAL_JSON`). The
+    capture reads the option of the source when it starts and warns when it is on, so the risk is
+    in its log before the first row is published.
 
 ---
 

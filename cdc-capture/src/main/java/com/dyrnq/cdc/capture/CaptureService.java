@@ -207,6 +207,9 @@ public class CaptureService implements LifecycleBean {
         this.lockName = resolveLockName();
         // The source has to send the whole row: the capture does not start otherwise
         checkRowImage(sourceConfig);
+        // The source that writes the JSON columns as a difference is read, but a row whose JSON
+        // column carries a difference cannot be decoded: the operator has to know it
+        checkPartialJson(sourceConfig);
         this.running.set(true);
 
         this.schemaCache = new TableSchemaCache(
@@ -1107,22 +1110,75 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
+     * Warns when the source writes the JSON columns as a difference.
+     *
+     * <p>The source that runs with {@code binlog_row_value_options=PARTIAL_JSON} writes the UPDATE
+     * as the "partial" event of the binlog (the type 39), and a JSON column of it can carry the
+     * difference between the old and the new document instead of the document itself. The capture
+     * reads that event, but a row whose JSON column carries a difference cannot be decoded: the
+     * capture blocks on that row (the row is not lost, it is read again) and says so.
+     *
+     * <p>The option is off by default (its value is empty), so most of the sources do not write
+     * those events at all.
+     *
+     * @param sourceConfig the source configuration
+     */
+    private void checkPartialJson(MySqlSourceConfig sourceConfig) {
+        String problem = partialJsonProblem(readGlobalVariable(sourceConfig, "binlog_row_value_options"));
+        if (problem == null) {
+            return;
+        }
+        LOG.warning(problem + ": the capture reads those UPDATE events, but a row whose JSON column carries a"
+                + " difference cannot be decoded, so the capture blocks on that row (the row is not lost)."
+                + " Set binlog_row_value_options='' on the source to write the documents in full");
+    }
+
+    /**
+     * The reason why the source writes the JSON columns as a difference, {@code null} when it does
+     * not.
+     *
+     * @param value the value of the option on the source (the empty value when it is off)
+     * @return the reason, {@code null} when the source writes the documents in full (and when the
+     *     value is not known: the check cannot be done then)
+     */
+    static String partialJsonProblem(String value) {
+        if (value == null || value.isBlank()) {
+            // The option is off (its default value is the empty one): the source writes the
+            // documents in full
+            return null;
+        }
+        return "the source writes the JSON columns as a difference (binlog_row_value_options=" + value.trim() + ")";
+    }
+
+    /**
      * The mode of the row image of the source.
      *
      * @param sourceConfig the source configuration
      * @return the mode (FULL, MINIMAL or NOBLOB), {@code null} when it cannot be read
      */
     private String readRowImageMode(MySqlSourceConfig sourceConfig) {
+        // The mode that is not known does not stop the capture: the rows are protected anyway, the
+        // capture blocks on a row that does not carry the whole image of the row.
+        return readGlobalVariable(sourceConfig, "binlog_row_image");
+    }
+
+    /**
+     * Reads a global variable of the source.
+     *
+     * @param sourceConfig the source configuration
+     * @param name         the name of the variable
+     * @return the value, {@code null} when it cannot be read
+     */
+    private String readGlobalVariable(MySqlSourceConfig sourceConfig, String name) {
         try (Connection conn = DriverManager.getConnection(
                         sourceJdbcUrl(sourceConfig), sourceConfig.getUsername(), sourceConfig.getPassword());
                 Statement st = conn.createStatement();
-                ResultSet rs = st.executeQuery("SELECT @@global.binlog_row_image")) {
+                ResultSet rs = st.executeQuery("SELECT @@global." + name)) {
             return rs.next() ? rs.getString(1) : null;
         } catch (SQLException e) {
             // The source does not answer, or it does not know the variable (a server before 5.6):
-            // the check cannot be done. The rows are protected anyway: the capture blocks on a row
-            // that does not carry the whole image of the row.
-            LOG.log(Level.WARNING, "The row image of the source cannot be read: " + e.getMessage());
+            // the check cannot be done.
+            LOG.log(Level.WARNING, "The " + name + " of the source cannot be read: " + e.getMessage());
             return null;
         }
     }
