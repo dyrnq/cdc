@@ -61,6 +61,6 @@ public class ZkOffsetStoreProvider implements OffsetStoreProvider {
         ZkOptions zkOptions = ZkOptions.from(options);
         String path = options.get("path", ZkPaths.defaultOffsetPath(context.sourceId()));
         List<ACL> acl = ZkAcls.of(zkOptions);
-        return new ZkOffsetStore(ZkClients.create(zkOptions, acl), path, context.sourceId(), acl);
+        return new ZkOffsetStore(ZkClients.create(zkOptions, acl), path, context.sourceId(), acl, zkOptions.connect());
     }
 }

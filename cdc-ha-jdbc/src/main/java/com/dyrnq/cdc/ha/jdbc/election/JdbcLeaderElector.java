@@ -9,6 +9,7 @@ import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialect;
 import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialects;
 import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 
 /**
  * Leader election of the capture side, based on the advisory lock of a JDBC database.
@@ -48,6 +49,13 @@ public class JdbcLeaderElector implements LeaderElector {
 
     private final String lockName;
 
+    /**
+     * The id of the session that holds the lock. The lock of a JDBC database is scoped to the
+     * session, so the id of the session identifies the holder of the lock: the storage of the
+     * offset reads it and checks that the lock is still held by the same session.
+     */
+    private volatile String sessionId = "";
+
     private volatile Connection connection;
 
     private volatile JdbcDialect dialect;
@@ -73,13 +81,17 @@ public class JdbcLeaderElector implements LeaderElector {
             boolean acquired = dialect().tryAcquire(c, lockName);
             this.leader = acquired;
             if (acquired) {
+                this.sessionId = dialect().sessionId(c);
                 LOG.info("Acquired the lock " + lockName);
+            } else {
+                this.sessionId = "";
             }
             return acquired;
         } catch (SQLException e) {
             LOG.log(Level.WARNING, "Failed to acquire the lock " + lockName + ": " + e.getMessage());
             closeQuietly();
             this.leader = false;
+            this.sessionId = "";
             return false;
         }
     }
@@ -102,6 +114,7 @@ public class JdbcLeaderElector implements LeaderElector {
             boolean held = dialect().verify(c, lockName);
             if (!held) {
                 this.leader = false;
+                this.sessionId = "";
                 return false;
             }
             return true;
@@ -109,6 +122,7 @@ public class JdbcLeaderElector implements LeaderElector {
             LOG.log(Level.WARNING, "Failed to verify the lock " + lockName + ": " + e.getMessage());
             closeQuietly();
             this.leader = false;
+            this.sessionId = "";
             return false;
         }
     }
@@ -128,6 +142,7 @@ public class JdbcLeaderElector implements LeaderElector {
             }
         }
         this.leader = false;
+        this.sessionId = "";
     }
 
     /**
@@ -151,6 +166,24 @@ public class JdbcLeaderElector implements LeaderElector {
      */
     public String lockName() {
         return lockName;
+    }
+
+    /**
+     * The lock of this election: the named lock of MySQL (or the advisory lock of PostgreSQL) is
+     * scoped to the session that took it, so the lock is identified by the name of the lock and by
+     * the id of that session. The storage of the offset checks it in the same transaction that
+     * takes the fencing token of a term.
+     *
+     * <p>The lock is described even when this process does not hold it (the id of the session is
+     * then empty): a process that does not hold the lock may not take a term, and the storage can
+     * only tell that from the description.
+     *
+     * @return the lock of this election
+     */
+    @Override
+    public LeadershipLock lock() {
+        String session = this.sessionId;
+        return new LeadershipLock("jdbc", jdbcUrl, lockName, session == null ? "" : session);
     }
 
     @Override

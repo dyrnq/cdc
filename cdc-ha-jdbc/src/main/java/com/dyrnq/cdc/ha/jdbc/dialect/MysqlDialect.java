@@ -124,4 +124,29 @@ public class MysqlDialect implements JdbcDialect {
             LOG.log(Level.FINE, "Failed to release the lock " + lockName, e);
         }
     }
+
+    @Override
+    public String sessionId(Connection connection) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT CONNECTION_ID()");
+                ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? String.valueOf(rs.getLong(1)) : "";
+        }
+    }
+
+    @Override
+    public boolean lockHeldBy(Connection connection, String lockName, String sessionId) throws SQLException {
+        if (sessionId == null || sessionId.isEmpty()) {
+            return false;
+        }
+        try (PreparedStatement ps = connection.prepareStatement("SELECT IS_USED_LOCK(?)")) {
+            ps.setString(1, lockName);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return false;
+                }
+                long holder = rs.getLong(1);
+                return !rs.wasNull() && String.valueOf(holder).equals(sessionId);
+            }
+        }
+    }
 }

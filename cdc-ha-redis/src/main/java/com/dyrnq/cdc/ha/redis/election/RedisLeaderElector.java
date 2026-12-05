@@ -5,6 +5,7 @@ import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.params.SetParams;
@@ -80,6 +81,12 @@ public class RedisLeaderElector implements LeaderElector {
     private final String key;
 
     /**
+     * The identity of the place where the lock lives: the address of the Redis and the namespace of
+     * its keys. The offset storage checks the lock only when it lives there as well.
+     */
+    private final String instance;
+
+    /**
      * The lease of the lock (ms).
      */
     private final long leaseMs;
@@ -97,8 +104,19 @@ public class RedisLeaderElector implements LeaderElector {
      * @param leaseMs the lease of the lock (ms)
      */
     public RedisLeaderElector(JedisPool pool, String key, long leaseMs) {
+        this(pool, key, "", leaseMs);
+    }
+
+    /**
+     * @param pool     the connection pool
+     * @param key      the key of the lock
+     * @param instance the identity of the place where the lock lives
+     * @param leaseMs  the lease of the lock (ms)
+     */
+    public RedisLeaderElector(JedisPool pool, String key, String instance, long leaseMs) {
         this.pool = pool;
         this.key = key;
+        this.instance = instance;
         this.leaseMs = leaseMs;
         this.token = UUID.randomUUID().toString();
     }
@@ -182,6 +200,17 @@ public class RedisLeaderElector implements LeaderElector {
     @Override
     public String type() {
         return "redis";
+    }
+
+    /**
+     * The lock of this election: the key of the lock holds the token of the owner, so the offset
+     * storage can check it in the same script that takes the fencing token of a term.
+     *
+     * @return the lock of this election
+     */
+    @Override
+    public LeadershipLock lock() {
+        return new LeadershipLock("redis", instance, key, token);
     }
 
     /**

@@ -6,6 +6,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.ha.redis.RedisKeys;
 import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
@@ -136,6 +137,19 @@ public class RedisOffsetStore implements OffsetStore {
             + "redis.call('HSET', KEYS[2], 'epoch', next) "
             + "return next";
 
+    /**
+     * The script that starts a term while the lock of the election is held.
+     *
+     * <p>It is the script above with the check of the lock in front of it: the key of the lock has
+     * to hold the token of this process. A process that has lost the leadership does not bump the
+     * token of the term, so it cannot push the token above the one of the leader that replaced it
+     * (that leader would be fenced out by a process that does not lead any more).
+     *
+     * <p>It returns {@code -1} when the lock is not held anymore.
+     */
+    private static final String BEGIN_TERM_LOCKED_SCRIPT =
+            "if redis.call('GET', KEYS[3]) ~= ARGV[2] then return -1 end " + BEGIN_TERM_SCRIPT;
+
     private final JedisPool pool;
 
     private final String key;
@@ -144,7 +158,18 @@ public class RedisOffsetStore implements OffsetStore {
 
     private final String sourceId;
 
+    /**
+     * The identity of the place where the keys live: the address of the Redis and the namespace of
+     * its keys. The lock of the election is only checked when it lives there as well.
+     */
+    private final String instance;
+
     private volatile long epoch;
+
+    /**
+     * Whether the warning about a lock that cannot be checked has already been written.
+     */
+    private volatile boolean warned;
 
     /**
      * @param pool     the connection pool
@@ -152,7 +177,7 @@ public class RedisOffsetStore implements OffsetStore {
      * @param sourceId the identity of the stream
      */
     public RedisOffsetStore(JedisPool pool, String key, String sourceId) {
-        this(pool, key, termKeyOf(key, sourceId), sourceId);
+        this(pool, key, termKeyOf(key, sourceId), sourceId, "");
     }
 
     /**
@@ -180,10 +205,22 @@ public class RedisOffsetStore implements OffsetStore {
      * @param sourceId the identity of the stream
      */
     public RedisOffsetStore(JedisPool pool, String key, String termKey, String sourceId) {
+        this(pool, key, termKey, sourceId, "");
+    }
+
+    /**
+     * @param pool     the connection pool
+     * @param key      the key of the hash that holds the offset
+     * @param termKey  the key that holds the token of the leadership
+     * @param sourceId the identity of the stream
+     * @param instance the identity of the place where the keys live
+     */
+    public RedisOffsetStore(JedisPool pool, String key, String termKey, String sourceId, String instance) {
         this.pool = pool;
         this.key = key;
         this.termKey = termKey;
         this.sourceId = sourceId;
+        this.instance = instance;
     }
 
     /**
@@ -291,13 +328,80 @@ public class RedisOffsetStore implements OffsetStore {
      */
     @Override
     public long beginTerm() {
+        return startTerm(null);
+    }
+
+    /**
+     * Starts a new leadership term, but only while the lock of the election is held.
+     *
+     * <p>The check of the lock and the bump of the token are one script: a process that has lost
+     * the leadership does not bump the token, so it cannot push the token above the one of the
+     * leader that replaced it.
+     *
+     * @param lock the lock of the election
+     * @return the new epoch
+     * @throws OffsetFencedException     when the lock is not held anymore: the term is not taken
+     * @throws OffsetStoreResetException when the storage has been reset: the record of the token is
+     *                                    there and the record of the offset is not
+     */
+    @Override
+    public long beginTerm(LeadershipLock lock) {
+        if (!checkable(lock)) {
+            return startTerm(null);
+        }
+        return startTerm(lock);
+    }
+
+    /**
+     * Whether the lock of the election can be checked from here: it has to live in this Redis and
+     * in the same namespace of keys.
+     *
+     * @param lock the lock of the election
+     * @return whether the lock can be checked
+     */
+    private boolean checkable(LeadershipLock lock) {
+        if (lock == null || !lock.present()) {
+            return false;
+        }
+        if (!"redis".equals(lock.backend()) || !lock.instance().equals(instance)) {
+            if (!warned) {
+                warned = true;
+                LOG.warning("The lock of the election (" + lock + ") does not live in the Redis of the offset ("
+                        + instance + "): the fencing token of a term is not bound to the lock of the election");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Starts a term.
+     *
+     * @param lock the lock of the election, or {@code null} when the term is not bound to a lock
+     * @return the new epoch
+     */
+    private long startTerm(LeadershipLock lock) {
         long result;
         try (Jedis jedis = pool.getResource()) {
-            result =
-                    (Long) jedis.eval(BEGIN_TERM_SCRIPT, List.of(termKey, key), List.of(String.valueOf(storedEpoch())));
+            if (lock == null) {
+                result = (Long)
+                        jedis.eval(BEGIN_TERM_SCRIPT, List.of(termKey, key), List.of(String.valueOf(storedEpoch())));
+            } else {
+                result = (Long) jedis.eval(
+                        BEGIN_TERM_LOCKED_SCRIPT,
+                        List.of(termKey, key, lock.key()),
+                        List.of(String.valueOf(storedEpoch()), lock.owner()));
+            }
         } catch (Exception e) {
             throw new IllegalStateException(
                     "Failed to start a new leadership term on " + termKey + ": " + e.getMessage(), e);
+        }
+        if (result == -1L) {
+            // The lock is not held anymore: the term is not taken. The token of the storage stays
+            // where it is, so the leader that replaced this process keeps its token.
+            throw new OffsetFencedException("The leadership of " + sourceId + " is not held anymore (the lock "
+                    + lock.key() + " does not hold the token of this process): the term is not taken, so that the"
+                    + " leader that replaced this process is not fenced out");
         }
         if (result == -2L) {
             throw resetException();

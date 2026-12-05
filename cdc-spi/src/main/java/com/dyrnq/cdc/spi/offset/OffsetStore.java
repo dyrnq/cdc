@@ -2,6 +2,7 @@ package com.dyrnq.cdc.spi.offset;
 
 import java.io.Closeable;
 import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 
 /**
  * Storage of the consumed offset (the "breakpoint").
@@ -56,6 +57,25 @@ public interface OffsetStore extends Closeable {
      * @return the fencing token of the new term
      */
     long beginTerm();
+
+    /**
+     * Starts a new leadership term, but only while the lock of the election is still held.
+     *
+     * <p>The token of a term may only be taken by the leader: a process that has lost the
+     * leadership must not push the token above the one of the leader that replaced it, or that
+     * leader would be fenced out by a process that does not lead any more (see
+     * {@link com.dyrnq.cdc.spi.ha.LeadershipLock}).
+     *
+     * <p>A storage that cannot check the lock (a local file, or a lock that lives in another
+     * backend) takes the term as {@link #beginTerm()} does.
+     *
+     * @param lock the lock of the election; {@code null} means "no lock to check"
+     * @return the fencing token of the new term
+     * @throws OffsetFencedException when the lock is not held anymore: the term is not taken
+     */
+    default long beginTerm(LeadershipLock lock) {
+        return beginTerm();
+    }
 
     /**
      * @return the type of the storage ({@code file} / {@code jdbc} / ...)

@@ -16,6 +16,7 @@ import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.model.CdcRecord;
 import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
@@ -64,6 +65,21 @@ class TakeoverTest {
 
         assertEquals(List.of("load", "beginTerm"), calls);
         assertEquals(1L, epoch);
+    }
+
+    @Test
+    @DisplayName("the lock of the election is given to the storage")
+    void theLockOfTheElectionIsGivenToTheStorage() {
+        List<String> calls = new ArrayList<>();
+        OffsetStore store = new RecordingOffsetStore(calls);
+        LeadershipLock lock = new LeadershipLock("redis", "127.0.0.1:6379/0#cdc", "cdc:lock:cdc-capture", "token");
+
+        CaptureService.startTerm(store, store::load, () -> true, lock);
+
+        assertEquals(
+                List.of("load", "beginTerm:cdc:lock:cdc-capture"),
+                calls,
+                "the storage has to know the lock of the election: it checks it when it takes the token");
     }
 
     @Test
@@ -116,6 +132,15 @@ class TakeoverTest {
         @Override
         public long beginTerm() {
             calls.add("beginTerm");
+            return 1L;
+        }
+
+        @Override
+        public long beginTerm(LeadershipLock lock) {
+            if (lock == null) {
+                return beginTerm();
+            }
+            calls.add("beginTerm:" + lock.key());
             return 1L;
         }
 

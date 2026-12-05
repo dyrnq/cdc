@@ -11,6 +11,11 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
@@ -19,7 +24,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import com.dyrnq.cdc.ha.jdbc.TestDatabases;
+import com.dyrnq.cdc.ha.jdbc.election.JdbcLeaderElector;
 import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
 import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
@@ -38,6 +45,11 @@ class JdbcOffsetStoreTest {
      * A source of its own, so that the test does not touch the offset of a running capture.
      */
     private static final String TEST_SOURCE = "ha-jdbc-test:3306";
+
+    /**
+     * The name of the lock of the election of the tests.
+     */
+    private static final String LOCK_NAME = "cdc-capture-ha-jdbc-test";
 
     @AfterAll
     static void tearDown() {
@@ -383,6 +395,129 @@ class JdbcOffsetStoreTest {
         assertEquals(300L, loaded.getPosition());
         leader.close();
         standby.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a leader that does not hold the lock anymore cannot take a term")
+    void aLeaderThatDoesNotHoldTheLockCannotTakeATerm(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        assertEquals(1L, store.beginTerm());
+
+        JdbcLeaderElector elector =
+                new JdbcLeaderElector(database.url(), database.username(), database.password(), LOCK_NAME);
+        try {
+            assertTrue(elector.tryAcquire(), "the lock was not taken");
+            LeadershipLock held = elector.lock();
+
+            // the term is taken while the lock is held
+            assertEquals(2L, store.beginTerm(held));
+
+            // The lock is given back: the leadership is lost, but the process does not know it
+            // yet.
+            elector.release();
+
+            // The leader that was replaced tries to take a term: it does not hold the lock any
+            // more, so the token of the term may not move. It would fence the leader that
+            // replaced it out.
+            OffsetFencedException e = assertThrows(OffsetFencedException.class, () -> store.beginTerm(held));
+            assertTrue(e.getMessage().contains("not held anymore"), e.getMessage());
+
+            // The token of the term did not move: the leader that holds the leadership keeps it.
+            assertEquals(2L, theTokenOfTheTerm(database));
+        } finally {
+            elector.close();
+            store.close();
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("two candidates that take over at the same time do not share the epoch")
+    void twoCandidatesThatTakeOverAtTheSameTimeDoNotShareTheEpoch(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        JdbcOffsetStore storeOfTheOldLeader = store(database);
+        JdbcOffsetStore storeOfTheNewLeader = store(database);
+        JdbcLeaderElector old =
+                new JdbcLeaderElector(database.url(), database.username(), database.password(), LOCK_NAME);
+        JdbcLeaderElector current =
+                new JdbcLeaderElector(database.url(), database.username(), database.password(), LOCK_NAME);
+        try {
+            assertTrue(old.tryAcquire(), "the lock was not taken");
+            LeadershipLock held = old.lock();
+
+            // the term is taken while the lock is held
+            assertEquals(1L, storeOfTheOldLeader.beginTerm(held));
+
+            // The lock is given back and another candidate takes it over: the process that was
+            // replaced does not know it yet.
+            old.release();
+            assertTrue(current.tryAcquire(), "the lock was not taken over");
+            LeadershipLock theLockOfTheNewLeader = current.lock();
+
+            // The two candidates try to take a term at the same time. The one that does not hold
+            // the lock anymore may not move the token of the term: it would fence the leader that
+            // replaced it out.
+            CountDownLatch start = new CountDownLatch(1);
+            ExecutorService workers = Executors.newFixedThreadPool(2);
+            try {
+                Future<Long> theNewLeader = workers.submit(() -> {
+                    start.await();
+                    return storeOfTheNewLeader.beginTerm(theLockOfTheNewLeader);
+                });
+                Future<Long> theFencedOne = workers.submit(() -> {
+                    start.await();
+                    try {
+                        return storeOfTheOldLeader.beginTerm(held);
+                    } catch (OffsetFencedException e) {
+                        return -1L;
+                    }
+                });
+                start.countDown();
+
+                assertEquals(2L, theNewLeader.get(30, TimeUnit.SECONDS).longValue(), "the new leader took no term");
+                assertEquals(
+                        -1L,
+                        theFencedOne.get(30, TimeUnit.SECONDS).longValue(),
+                        "the leader that was replaced took a term");
+            } finally {
+                workers.shutdownNow();
+            }
+
+            // The token of the term belongs to the new leader: the candidate that was fenced out
+            // did not push it above the one of the leader that replaced it.
+            assertEquals(2L, theTokenOfTheTerm(database));
+            assertEquals(2L, storeOfTheNewLeader.epoch());
+            assertEquals(1L, storeOfTheOldLeader.epoch(), "the leader that was replaced took a term");
+
+            // The real leader is not fenced out: it still writes the offset.
+            storeOfTheNewLeader.save(new BinlogOffset("mysql-bin.000004", 300));
+            BinlogOffset loaded = storeOfTheNewLeader.load();
+            assertNotNull(loaded);
+            assertEquals(300L, loaded.getPosition());
+        } finally {
+            old.close();
+            current.close();
+            storeOfTheOldLeader.close();
+            storeOfTheNewLeader.close();
+        }
+    }
+
+    /**
+     * @param database the database
+     * @return the token of the term that is stored right now
+     */
+    private static long theTokenOfTheTerm(TestDatabases.Database database) {
+        String table = JdbcOffsetStore.defaultTermTable(database.table());
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery("SELECT epoch FROM " + qualified(database, table)
+                        + " WHERE source_id = '" + TEST_SOURCE + "'")) {
+            return rs.next() ? rs.getLong(1) : 0L;
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to read the token of the term: " + e.getMessage(), e);
+        }
     }
 
     /**

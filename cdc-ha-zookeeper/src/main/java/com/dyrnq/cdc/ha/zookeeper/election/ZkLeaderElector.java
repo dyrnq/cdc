@@ -11,6 +11,7 @@ import org.apache.zookeeper.data.ACL;
 import com.dyrnq.cdc.ha.zookeeper.ZkAclException;
 import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 
 /**
  * Leader election of the capture side, based on the ephemeral sequential nodes of ZooKeeper.
@@ -64,6 +65,12 @@ public class ZkLeaderElector implements LeaderElector {
     private final String sourceId;
 
     /**
+     * The identity of the place where the lock lives: the connection string of the ensemble. The
+     * offset storage checks the lock only when it lives in the same ensemble.
+     */
+    private final String instance;
+
+    /**
      * The ACL of the nodes of the election. It is checked right after the root is created: the
      * ensemble has to bind the nodes to the identity of the client, otherwise they are not
      * protected at all.
@@ -78,10 +85,16 @@ public class ZkLeaderElector implements LeaderElector {
     private volatile boolean leader;
 
     public ZkLeaderElector(CuratorFramework client, String electionPath, String sourceId, List<ACL> acl) {
+        this(client, electionPath, sourceId, acl, "");
+    }
+
+    public ZkLeaderElector(
+            CuratorFramework client, String electionPath, String sourceId, List<ACL> acl, String instance) {
         this.client = client;
         this.electionPath = electionPath;
         this.sourceId = sourceId;
         this.acl = acl == null || acl.isEmpty() ? ZooDefs.Ids.OPEN_ACL_UNSAFE : acl;
+        this.instance = instance;
     }
 
     /**
@@ -187,6 +200,22 @@ public class ZkLeaderElector implements LeaderElector {
     @Override
     public String type() {
         return "zookeeper";
+    }
+
+    /**
+     * The lock of this election: the candidate node of this process is ephemeral, so it is gone
+     * when the session expires. The offset storage checks it in the same transaction that takes
+     * the fencing token of a term.
+     *
+     * @return the lock of this election
+     */
+    @Override
+    public LeadershipLock lock() {
+        String node = this.myNode;
+        if (node == null) {
+            return LeadershipLock.none();
+        }
+        return new LeadershipLock("zookeeper", instance, node, node);
     }
 
     /**

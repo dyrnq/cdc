@@ -12,6 +12,7 @@ import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialect;
 import com.dyrnq.cdc.ha.jdbc.dialect.JdbcDialects;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.JdbcUrls;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
@@ -125,6 +126,12 @@ public class JdbcOffsetStore implements OffsetStore {
     private volatile boolean ensured;
 
     private volatile long epoch;
+
+    /**
+     * Whether the warning about a lock that lives somewhere else has been logged already (it is
+     * logged once, not on every term).
+     */
+    private volatile boolean warned;
 
     public JdbcOffsetStore(
             String jdbcUrl,
@@ -302,7 +309,29 @@ public class JdbcOffsetStore implements OffsetStore {
      */
     @Override
     public long beginTerm() {
+        return beginTerm(null);
+    }
+
+    /**
+     * Starts a new leadership term, but only when the lock of the election is still held.
+     *
+     * <p>The token of a term may only be taken by the process that holds the leadership: a leader
+     * that has been replaced (its lease expired while it was busy, its session was broken) must
+     * not bump the token, because the token is what fences the <b>new</b> leader. The check of
+     * the lock and the bump of the token are one transaction: the row of the term is locked while
+     * the check runs, so a leader that lost the lock in the meantime cannot slip in between the
+     * two.
+     *
+     * @param lock the lock of the election, or {@code null} when the leadership is not held
+     * @return the new epoch
+     * @throws OffsetFencedException     when the lock of the election is not held anymore
+     * @throws OffsetStoreResetException when the storage has been reset: the record of the term is
+     *                                    there and the record of the offset is not
+     */
+    @Override
+    public long beginTerm(LeadershipLock lock) {
         ensureTables();
+        LeadershipLock checked = checkable(lock) ? lock : null;
         try {
             Connection c = open();
             JdbcDialect d = dialect();
@@ -328,7 +357,7 @@ public class JdbcOffsetStore implements OffsetStore {
                 ps.setLong(2, readOffsetEpoch());
                 ps.executeUpdate();
             }
-            long current = bumpTerm();
+            long current = bumpTerm(checked);
             // The epoch column of the offset says which term owns the record. It fences the
             // replicas that run the previous version of the capture (they write the offset with
             // "WHERE epoch = ?").
@@ -339,6 +368,32 @@ public class JdbcOffsetStore implements OffsetStore {
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to start a new leadership term: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Whether the lock of the election can be checked from here.
+     *
+     * <p>The lock is only checked when it lives in the same database as the offset: the check
+     * reads the lock of the database of the election, and it cannot read the lock of another one.
+     * When the election and the offset do not live in the same database, the check is skipped (the
+     * deployment is not broken by it, it just does not get the extra fence) and a warning says so.
+     *
+     * @param lock the lock of the election
+     * @return whether the lock can be checked
+     */
+    private boolean checkable(LeadershipLock lock) {
+        if (lock == null || !lock.present()) {
+            return false;
+        }
+        if (!"jdbc".equals(lock.backend()) || !lock.instance().equals(jdbcUrl)) {
+            if (!warned) {
+                warned = true;
+                LOG.warning("The lock of the election (" + lock + ") does not live in the database of the offset ("
+                        + jdbcUrl + "): the fencing token of a term is not bound to the lock of the election");
+            }
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -433,14 +488,20 @@ public class JdbcOffsetStore implements OffsetStore {
      * transaction runs, so two candidates that try to take over at the same time cannot get the
      * same token (the one that waits gets the next one).
      *
+     * <p>When the lock of the election is given, it is checked <b>inside</b> that transaction: the
+     * check and the bump are one operation, so a leader that has lost the lock in the meantime
+     * cannot bump the token of the term (the token is what fences the new leader).
+     *
      * <p>The transaction runs on a connection of its own: the connection of the store is shared
      * with the writes of the offset, and a transaction that would commit or roll back the writes
      * of another thread would be a surprise.
      *
+     * @param lock the lock of the election, or {@code null} when the lock is not checked
      * @return the new epoch
-     * @throws SQLException when the token cannot be bumped
+     * @throws SQLException          when the token cannot be bumped
+     * @throws OffsetFencedException when the lock of the election is not held anymore
      */
-    private long bumpTerm() throws SQLException {
+    private long bumpTerm(LeadershipLock lock) throws SQLException {
         try (Connection c = DriverManager.getConnection(JdbcUrls.withTimeouts(jdbcUrl), username, password)) {
             c.setAutoCommit(false);
             try {
@@ -452,6 +513,13 @@ public class JdbcOffsetStore implements OffsetStore {
                         current = rs.next() ? rs.getLong(1) : 0L;
                     }
                 }
+                if (lock != null && !dialect().lockHeldBy(c, lock.key(), lock.owner())) {
+                    // The lock of the election is not held by this process anymore: the token of
+                    // the term may not be taken here, the leader that holds it has to take it.
+                    throw new OffsetFencedException("The leadership of " + sourceId + " is not held anymore (the lock "
+                            + lock.key() + " is not held by the session " + lock.owner()
+                            + "): the fencing token of the term is not taken");
+                }
                 long next = current + 1;
                 try (PreparedStatement ps = c.prepareStatement(
                         "UPDATE " + qualifiedTermTable() + " SET epoch = ?, updated_at = ? WHERE source_id = ?")) {
@@ -462,7 +530,7 @@ public class JdbcOffsetStore implements OffsetStore {
                 }
                 c.commit();
                 return next;
-            } catch (SQLException e) {
+            } catch (SQLException | RuntimeException e) {
                 c.rollback();
                 throw e;
             } finally {

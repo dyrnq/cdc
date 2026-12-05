@@ -56,6 +56,20 @@ public interface LeaderElector extends Closeable {
      */
     String type();
 
+    /**
+     * The lock of this election, described the way the storage of the offset can check it.
+     *
+     * <p>The storage of the offset uses it to take the fencing token of a term only while this
+     * process holds the leadership: a process that has lost it must not push the token above the
+     * one of the leader that replaced it (see {@link LeadershipLock}).
+     *
+     * @return the lock of this election; {@link LeadershipLock#none()} when the backend of the
+     *         election cannot be checked by the storage of the offset
+     */
+    default LeadershipLock lock() {
+        return LeadershipLock.none();
+    }
+
     @Override
     default void close() {}
 }

@@ -930,6 +930,22 @@ fencing token of the storage, and it would fence the leader that took over in th
 leadership is checked once more before the pipeline is started, so a process that lost it in the
 meantime does not publish rows that the new leader publishes as well.
 
+**The token is only taken by the holder of the lock.** The check of the leadership that happens
+before the term is started is not enough on its own: the leadership can be lost in the microseconds
+between the check and the bump, and a leader that has been replaced would push the token above the
+one of the leader that replaced it — and fence it out. So the lock of the election is checked
+*inside* the operation that takes the token, and the two are one operation in every backend: the
+lock of Redis is read by the Lua script that bumps the token, the candidate node of ZooKeeper is
+checked by the transaction that writes it, and the lock of the database is read inside the
+transaction that holds the row of the term. A leader that does not hold the lock any more does not
+take the term: the token stays where it is, the leader that replaced it keeps it, and the capture
+goes back to standby.
+
+The check is only made when the election and the offset live in the same place (the same Redis and
+the same namespace of keys, the same ZooKeeper ensemble, the same database): the lock of one backend
+cannot be read from another one. When they live somewhere else, the check is skipped and a warning
+says so — the deployment keeps working, it just does not get that extra fence.
+
 ### The ZooKeeper alternative
 
 `offset-store=zookeeper` and `ha.elector=zookeeper` move both the election and the shared offset
@@ -1379,8 +1395,8 @@ by hand (the shade plugin only merges them *within* one fat jar).
 
 | SPI                | Interface                                                                          | What an implementation has to do                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| offset storage     | `OffsetStore` (`load` / `save` / `beginTerm` / `type` / `shared`)                  | keep the offset; a **shared** one bumps a fencing token and rejects the write of a replaced leader |
-| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release`)                  | hand out the leadership to **at most one** process and release it automatically when the holder dies |
+| offset storage     | `OffsetStore` (`load` / `save` / `beginTerm` / `beginTerm(lock)` / `type` / `shared`) | keep the offset; a **shared** one bumps a fencing token and rejects the write of a replaced leader |
+| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release` / `lock`)        | hand out the leadership to **at most one** process and release it automatically when the holder dies |
 | message queue      | `MqProducer` / `MqConsumer` (`send` / `poll` / `commit` / `subscribe` / ...)        | carry the messages of the CDC topic space: the topic, the key, the headers and the body               |
 | landing            | `SinkWriter` (`write` / `flush` / `close`)                                          | land the changes in the destination (a database, an index, a lake table)                             |
 

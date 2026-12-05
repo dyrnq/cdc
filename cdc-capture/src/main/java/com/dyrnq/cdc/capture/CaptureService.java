@@ -37,9 +37,11 @@ import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
 import com.dyrnq.cdc.spi.ha.LeaderElectorContext;
 import com.dyrnq.cdc.spi.ha.LeaderElectorFactory;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.log.CdcLog;
 import com.dyrnq.cdc.spi.mq.MqFactory;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreContext;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
@@ -340,7 +342,12 @@ public class CaptureService implements LifecycleBean {
             // takes a while, and the leadership can be lost in the middle of it. A process that
             // lost it must not take the term: the epoch it would write there is the fencing token
             // of the storage, and it would fence the leader that took over in the meantime out.
-            long epoch = startTerm(offsetStore, () -> resolveStartPosition(sourceConfig), this::stillLeader);
+            //
+            // The lock of the election is given to the storage: the storage checks it in the same
+            // operation that takes the fencing token, so that the check cannot be overtaken by a
+            // takeover that happens in the middle of it.
+            long epoch = startTerm(
+                    offsetStore, () -> resolveStartPosition(sourceConfig), this::stillLeader, election.lock());
             // The pipeline is started only when the leadership is still held: its start takes a
             // while too (the producer connects to the broker), and a process that lost the
             // leadership in the middle of it would publish rows that the new leader publishes as
@@ -359,6 +366,14 @@ public class CaptureService implements LifecycleBean {
         } catch (LeadershipLostException e) {
             // The leadership was lost while the position was resolved: the term of the shared
             // storage was not taken, so the leader that took over keeps its fencing token.
+            LOG.info("The leadership was lost while the capture was taking over: the capture stays in standby");
+            this.leader = false;
+            rollbackPipeline();
+            election.release();
+        } catch (OffsetFencedException e) {
+            // The lock of the election is not held anymore: the storage refused to take the
+            // fencing token of the term, so the leader that holds the leadership keeps it. The
+            // token would have fenced that leader out.
             LOG.info("The leadership was lost while the capture was taking over: the capture stays in standby");
             this.leader = false;
             rollbackPipeline();
@@ -1335,7 +1350,7 @@ public class CaptureService implements LifecycleBean {
      * @return the epoch of the term
      */
     static long startTerm(OffsetStore store, Runnable startPosition) {
-        return startTerm(store, startPosition, null);
+        return startTerm(store, startPosition, null, null);
     }
 
     /**
@@ -1359,11 +1374,33 @@ public class CaptureService implements LifecycleBean {
      * @throws LeadershipLostException when the leadership was lost before the term started
      */
     static long startTerm(OffsetStore store, Runnable startPosition, BooleanSupplier stillLeader) {
+        return startTerm(store, startPosition, stillLeader, null);
+    }
+
+    /**
+     * Resolves the start position and starts the term of the leadership, if the leadership is still
+     * held when the position is resolved.
+     *
+     * <p>The lock of the election is given to the storage: the storage checks it in the same
+     * operation that takes the fencing token of the term, so that a leader that has been replaced
+     * cannot take the token of the term (the token is what fences the new leader).
+     *
+     * @param store         the storage
+     * @param startPosition resolves the start position (it reads the storage)
+     * @param stillLeader   whether the leadership is still held; {@code null} when it is not checked
+     *                       (the mode without an election)
+     * @param lock          the lock of the election; {@code null} when the storage does not have to
+     *                       check it
+     * @return the epoch of the term
+     * @throws LeadershipLostException when the leadership was lost before the term started
+     * @throws OffsetFencedException  when the lock of the election is not held anymore
+     */
+    static long startTerm(OffsetStore store, Runnable startPosition, BooleanSupplier stillLeader, LeadershipLock lock) {
         startPosition.run();
         if (stillLeader != null && !stillLeader.getAsBoolean()) {
             throw new LeadershipLostException();
         }
-        return store.beginTerm();
+        return store.beginTerm(lock);
     }
 
     /**

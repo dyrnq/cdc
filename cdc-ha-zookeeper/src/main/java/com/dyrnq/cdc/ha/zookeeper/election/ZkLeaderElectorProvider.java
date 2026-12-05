@@ -61,6 +61,7 @@ public class ZkLeaderElectorProvider implements LeaderElectorProvider {
         ZkOptions zkOptions = ZkOptions.from(context.options());
         String path = ZkPaths.electionPath(context.lockName());
         List<ACL> acl = ZkAcls.of(zkOptions);
-        return new ZkLeaderElector(ZkClients.create(zkOptions, acl), path, context.sourceId(), acl);
+        return new ZkLeaderElector(
+                ZkClients.create(zkOptions, acl), path, context.sourceId(), acl, zkOptions.connect());
     }
 }

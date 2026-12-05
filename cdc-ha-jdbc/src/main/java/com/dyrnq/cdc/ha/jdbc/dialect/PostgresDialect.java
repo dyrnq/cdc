@@ -135,4 +135,39 @@ public class PostgresDialect implements JdbcDialect {
             LOG.log(Level.FINE, "Failed to release the advisory lock " + lockName, e);
         }
     }
+
+    @Override
+    public String sessionId(Connection connection) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT pg_backend_pid()");
+                ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? String.valueOf(rs.getLong(1)) : "";
+        }
+    }
+
+    @Override
+    public boolean lockHeldBy(Connection connection, String lockName, String sessionId) throws SQLException {
+        if (sessionId == null || sessionId.isEmpty()) {
+            return false;
+        }
+        long pid;
+        try {
+            pid = Long.parseLong(sessionId);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        long key = JdbcDialects.lockKey(lockName);
+        // the key is stored in two 32 bit halves; they are unsigned, hence the shifts
+        long classid = (key >>> 32) & 0xFFFFFFFFL;
+        long objid = key & 0xFFFFFFFFL;
+        try (PreparedStatement ps = connection.prepareStatement("SELECT count(*) FROM pg_locks"
+                + " WHERE locktype = 'advisory' AND granted AND objsubid = 1"
+                + " AND classid::bigint = ? AND objid::bigint = ? AND pid = ?")) {
+            ps.setLong(1, classid);
+            ps.setLong(2, objid);
+            ps.setLong(3, pid);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getLong(1) > 0;
+            }
+        }
+    }
 }

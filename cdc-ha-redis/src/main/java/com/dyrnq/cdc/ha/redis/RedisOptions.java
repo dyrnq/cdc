@@ -261,6 +261,19 @@ public final class RedisOptions {
         return keyPrefix + key;
     }
 
+    /**
+     * The identity of the place where the keys live: the address of the Redis and the namespace of
+     * its keys.
+     *
+     * <p>It tells the election and the offset storage whether they talk to the same Redis and use
+     * the same keys: the lock of the election can only be checked by the storage when they do.
+     *
+     * @return the identity of the place where the keys live
+     */
+    public String instance() {
+        return host + ":" + port + "/" + database + "#" + keyPrefix;
+    }
+
     private static int positive(int value, String key) {
         if (value <= 0) {
             throw new IllegalArgumentException("The option '" + key + "' must be positive, but it is " + value);

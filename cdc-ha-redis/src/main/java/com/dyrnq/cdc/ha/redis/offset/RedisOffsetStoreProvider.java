@@ -58,6 +58,7 @@ public class RedisOffsetStoreProvider implements OffsetStoreProvider {
                 RedisClients.createPool(redisOptions),
                 redisOptions.key(key),
                 redisOptions.key(termKey),
-                context.sourceId());
+                context.sourceId(),
+                redisOptions.instance());
     }
 }

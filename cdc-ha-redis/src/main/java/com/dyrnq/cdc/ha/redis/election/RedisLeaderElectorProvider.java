@@ -44,6 +44,7 @@ public class RedisLeaderElectorProvider implements LeaderElectorProvider {
     public LeaderElector create(LeaderElectorContext context) {
         RedisOptions options = RedisOptions.from(context.options());
         String key = RedisKeys.lockKey(context.lockName());
-        return new RedisLeaderElector(RedisClients.createPool(options), options.key(key), options.leaseMs());
+        return new RedisLeaderElector(
+                RedisClients.createPool(options), options.key(key), options.instance(), options.leaseMs());
     }
 }

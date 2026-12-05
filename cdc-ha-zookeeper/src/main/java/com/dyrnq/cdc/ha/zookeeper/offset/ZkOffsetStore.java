@@ -5,6 +5,8 @@ import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.apache.curator.framework.CuratorFramework;
+import org.apache.curator.framework.api.transaction.CuratorTransaction;
+import org.apache.curator.framework.api.transaction.CuratorTransactionFinal;
 import org.apache.curator.framework.imps.CuratorFrameworkState;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
@@ -15,6 +17,7 @@ import com.dyrnq.cdc.ha.zookeeper.ZkAclException;
 import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.ha.zookeeper.ZkPaths;
 import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.spi.ha.LeadershipLock;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
@@ -103,6 +106,12 @@ public class ZkOffsetStore implements OffsetStore {
     private final String sourceId;
 
     /**
+     * The identity of the place where the nodes live: the connection string of the ensemble. The
+     * lock of the election is only checked when it lives in the same ensemble.
+     */
+    private final String instance;
+
+    /**
      * The ACL of the node of the offset. It is checked right after the node is created: the
      * ensemble has to bind the node to the identity of the client, otherwise the node is not
      * protected at all.
@@ -114,6 +123,11 @@ public class ZkOffsetStore implements OffsetStore {
     private volatile long epoch;
 
     /**
+     * Whether the warning about a lock that cannot be checked has already been written.
+     */
+    private volatile boolean warned;
+
+    /**
      * The version of the znode of the token when the term was taken. It is the condition of the
      * write of the offset: the version moves with every term, so a leader that has been replaced
      * cannot write any more.
@@ -121,10 +135,15 @@ public class ZkOffsetStore implements OffsetStore {
     private volatile int termVersion = -1;
 
     public ZkOffsetStore(CuratorFramework client, String offsetPath, String sourceId, List<ACL> acl) {
+        this(client, offsetPath, sourceId, acl, "");
+    }
+
+    public ZkOffsetStore(CuratorFramework client, String offsetPath, String sourceId, List<ACL> acl, String instance) {
         this.client = client;
         this.offsetPath = offsetPath;
         this.termPath = ZkPaths.termPath(offsetPath);
         this.sourceId = sourceId;
+        this.instance = instance;
         this.acl = acl == null || acl.isEmpty() ? ZooDefs.Ids.OPEN_ACL_UNSAFE : acl;
         this.mapper = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
@@ -264,6 +283,58 @@ public class ZkOffsetStore implements OffsetStore {
      */
     @Override
     public long beginTerm() {
+        return startTerm(null);
+    }
+
+    /**
+     * Starts a new leadership term, but only while the lock of the election is held.
+     *
+     * <p>The check of the lock and the bump of the token are one transaction: a process that has
+     * lost the leadership does not bump the token, so it cannot push the token above the one of the
+     * leader that replaced it.
+     *
+     * @param lock the lock of the election
+     * @return the new epoch
+     * @throws OffsetFencedException     when the lock is not held anymore: the term is not taken
+     * @throws OffsetStoreResetException when the storage has been reset: the znode of the token is
+     *                                    there and the znode of the offset is not
+     */
+    @Override
+    public long beginTerm(LeadershipLock lock) {
+        if (!checkable(lock)) {
+            return startTerm(null);
+        }
+        return startTerm(lock);
+    }
+
+    /**
+     * Whether the lock of the election can be checked from here: it has to live in this ensemble.
+     *
+     * @param lock the lock of the election
+     * @return whether the lock can be checked
+     */
+    private boolean checkable(LeadershipLock lock) {
+        if (lock == null || !lock.present()) {
+            return false;
+        }
+        if (!"zookeeper".equals(lock.backend()) || !lock.instance().equals(instance)) {
+            if (!warned) {
+                warned = true;
+                LOG.warning("The lock of the election (" + lock + ") does not live in the ensemble of the offset ("
+                        + instance + "): the fencing token of a term is not bound to the lock of the election");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Starts a term.
+     *
+     * @param lock the lock of the election, or {@code null} when the term is not bound to a lock
+     * @return the new epoch
+     */
+    private long startTerm(LeadershipLock lock) {
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
             Stat termStat = new Stat();
             byte[] termData = null;
@@ -305,6 +376,9 @@ public class ZkOffsetStore implements OffsetStore {
                 current = stored.epoch;
             }
             long next = current + 1;
+            // Whether the token is created by this attempt: the token does not exist yet, so the
+            // only node that can be gone is the candidate node of the election.
+            boolean creating = false;
             try {
                 if (offsetData == null) {
                     // the first start of this source: the znode of the offset is created empty
@@ -312,23 +386,63 @@ public class ZkOffsetStore implements OffsetStore {
                 }
                 Stat written = new Stat();
                 if (termData == null) {
-                    client.create()
-                            .creatingParentsIfNeeded()
-                            .storingStatIn(written)
-                            .forPath(termPath, writeTerm(next));
+                    creating = true;
+                    if (lock == null) {
+                        client.create()
+                                .creatingParentsIfNeeded()
+                                .storingStatIn(written)
+                                .forPath(termPath, writeTerm(next));
+                    } else {
+                        // The check of the lock and the creation of the token are one transaction:
+                        // a process that has lost the leadership does not create the token.
+                        client.inTransaction()
+                                .check()
+                                .forPath(lock.key())
+                                .and()
+                                .create()
+                                .forPath(termPath, writeTerm(next))
+                                .and()
+                                .commit();
+                        written.setVersion(0);
+                    }
                     // The node was just created: this is the moment where the backend can tell
                     // that the ensemble accepted the identity of the client and applied the ACL.
                     ZkAcls.verify(client, termPath, acl);
                 } else {
-                    written =
-                            client.setData().withVersion(termStat.getVersion()).forPath(termPath, writeTerm(next));
+                    if (lock == null) {
+                        written = client.setData()
+                                .withVersion(termStat.getVersion())
+                                .forPath(termPath, writeTerm(next));
+                    } else {
+                        // The check of the lock and the bump of the token are one transaction: a
+                        // process that has lost the leadership does not bump the token, so it
+                        // cannot push the token above the one of the leader that replaced it.
+                        CuratorTransaction ops = client.inTransaction();
+                        ops.check().forPath(lock.key()).and();
+                        CuratorTransactionFinal tail = ops.setData()
+                                .withVersion(termStat.getVersion())
+                                .forPath(termPath, writeTerm(next))
+                                .and();
+                        if (stored != null) {
+                            // The epoch of the payload says which term owns the offset. It fences
+                            // the replicas that run the previous version of the capture.
+                            ZkOffset payload =
+                                    new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
+                            tail = tail.setData()
+                                    .withVersion(offsetStat.getVersion())
+                                    .forPath(offsetPath, write(payload))
+                                    .and();
+                        }
+                        tail.commit();
+                        written.setVersion(termStat.getVersion() + 1);
+                    }
                     // The node was created by a previous run: it keeps the ACL it was created
                     // with, so it can be more permissive than the one of the backend.
                     ZkAcls.checkPermissive(client, termPath, acl);
                 }
                 this.termVersion = written.getVersion();
                 this.epoch = next;
-                if (stored != null) {
+                if (stored != null && lock == null) {
                     // The epoch of the payload says which term owns the offset. It fences the
                     // replicas that run the previous version of the capture.
                     ZkOffset payload = new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
@@ -338,6 +452,17 @@ public class ZkOffsetStore implements OffsetStore {
                         + termPath);
                 ZkAcls.checkParents(client, offsetPath, acl);
                 return next;
+            } catch (KeeperException.NoNodeException e) {
+                // A node of the transaction is gone: either the candidate node of the election
+                // (the leadership is lost) or the znode of the token (the storage has been reset).
+                // When the token is created, the only node that can be gone is the candidate node
+                // of the election: the token is created by the transaction itself.
+                if (lock != null && (creating || termExists())) {
+                    throw new OffsetFencedException("The leadership of " + sourceId + " is not held anymore (the node "
+                            + lock.key() + " of the election is gone): the term is not taken, so that the leader that"
+                            + " replaced this process is not fenced out");
+                }
+                throw resetException();
             } catch (KeeperException.BadVersionException | KeeperException.NodeExistsException e) {
                 // Somebody else took the term in the meantime: the state is read again and the
                 // epoch is bumped on top of it
@@ -354,6 +479,17 @@ public class ZkOffsetStore implements OffsetStore {
         }
         throw new IllegalStateException(
                 "Failed to start a new leadership term on " + termPath + ": the node keeps changing");
+    }
+
+    /**
+     * @return whether the znode of the token is still there
+     */
+    private boolean termExists() {
+        try {
+            return client.checkExists().forPath(termPath) != null;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

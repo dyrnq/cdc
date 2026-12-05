@@ -128,4 +128,32 @@ public interface JdbcDialect {
      * @throws SQLException when the database cannot be reached
      */
     void releaseLock(Connection connection, String lockName) throws SQLException;
+
+    /**
+     * The id of the session of a connection.
+     *
+     * <p>The lock of the election is scoped to the session, so the id of the session identifies the
+     * holder of the lock: the storage of the offset reads it and can check that the lock is still
+     * held by the same session.
+     *
+     * @param connection the connection
+     * @return the id of the session, as a string (the number it is in every database)
+     * @throws SQLException when the database cannot be reached
+     */
+    String sessionId(Connection connection) throws SQLException;
+
+    /**
+     * Checks that the lock is still held by the session with that id.
+     *
+     * <p>The check is made from another session, so it tells that the lock of the election is still
+     * held by the process that took it. When the session of the holder dies, the lock is released
+     * by the database, and the check fails.
+     *
+     * @param connection the connection the check is made from
+     * @param lockName   the name of the lock
+     * @param sessionId  the id of the session that took the lock
+     * @return whether the lock is still held by that session
+     * @throws SQLException when the database cannot be reached
+     */
+    boolean lockHeldBy(Connection connection, String lockName, String sessionId) throws SQLException;
 }
