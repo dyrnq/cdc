@@ -48,7 +48,9 @@ import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
  *         the source), adds the columns that are missing and widens the ones that are too
  *         narrow;</li>
  *     <li>writes the rows with an upsert whose conflict target is the primary key of the source
- *         (or the technical key column, when the source table has no primary key);</li>
+ *         (or the technical key column, when the source table has no primary key); the primary key
+ *         of the destination is aligned with the one of the source, so that the conflict target
+ *         exists;</li>
  *     <li>deletes the rows of the deletes.</li>
  * </ol>
  *
@@ -1223,11 +1225,14 @@ public class JdbcSinkWriter implements SinkWriter {
      *
      * <p>The conflict target has to exist in the destination, otherwise the upsert fails: a table
      * that the sink created on its own (the table of the source existed before the capture
-     * started, so its DDL was never published) gets its primary key here, even when the DDL of
-     * the source is applied.
+     * started, so its DDL was never published) gets its primary key here.
      *
-     * <p>When the DDL of the source is applied to the destination, the constraints are maintained
-     * by that DDL, so the sink does not change a primary key that is already there.
+     * <p>The primary key of the destination is aligned with the one of the source even when the
+     * DDL of the source is applied. The DDL of the source comes before the rows it changes in the
+     * binlog, so the DDL that would have aligned the constraint has already been applied when a
+     * row is written — or it does not exist at all (the table of the destination was made by hand,
+     * the DDL was skipped, or it changed something else). Waiting for it is waiting for something
+     * that cannot come, and the upsert needs the conflict target now.
      *
      * @param conn   the connection to the destination
      * @param dest   the table of the destination
@@ -1252,11 +1257,12 @@ public class JdbcSinkWriter implements SinkWriter {
         if (sameKeys(dest.primaryKeys(), keys)) {
             return;
         }
+        if (!hasTheColumns(dest, keys)) {
+            // the conflict target is not a column of the destination: the change cannot be
+            // written, and the planner says which column is missing
+            return;
+        }
         if (dest.hasPrimaryKey()) {
-            if (options.applyDdl()) {
-                // the DDL of the source maintains the constraint
-                return;
-            }
             String sql = dialect.dropPrimaryKeySql(dest.qualifiedName());
             LOG.info("The primary key of " + dest.qualifiedName() + " is dropped: " + sql);
             execute(conn, sql);
@@ -1621,6 +1627,22 @@ public class JdbcSinkWriter implements SinkWriter {
         }
         for (int i = 0; i < left.size(); i++) {
             if (!left.get(i).equalsIgnoreCase(right.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether the table of the destination has every column of the conflict target.
+     *
+     * @param dest the table of the destination
+     * @param keys the columns of the conflict target
+     * @return whether the columns are there
+     */
+    private static boolean hasTheColumns(DestTable dest, List<String> keys) {
+        for (String key : keys) {
+            if (dest.column(key) == null) {
                 return false;
             }
         }

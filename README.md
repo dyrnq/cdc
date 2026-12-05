@@ -1763,7 +1763,9 @@ the upsert above, and so do PostgreSQL and the standard SQL.
 The **table of the destination is built out of the schema of the source** (the `cdc.schema`
 header), the way the JDBC sink of Debezium does it: the table does not have to exist, the columns
 and their types come from the schema, and the primary key of the source is the constraint of the
-destination.
+destination. A table that is already there with **another primary key** gets the one of the source
+(a `DROP` and an `ADD`), whether the DDL of the source is applied or not: the conflict target of the
+upsert has to be the one of the source, or the rows cannot be written.
 
 The **conflict target** is the primary key of the source, or the columns of the option
 `key-columns` when it is set. **A table of the source without a primary key** has no conflict
@@ -1812,9 +1814,12 @@ and a value that is truncated on the way becomes a negative number. The database
 the value (the column of the destination is wide enough) or refuses it (it is not) — the refusal is
 visible, a wrong value is not.
 
-A **primary key that changes** is applied the same way: with `apply-ddl=true` the DDL of the source
-is executed, otherwise the landing rewrites the constraint of the destination (a `DROP` and an
-`ADD`); when the duplicates of the table prevent the new constraint, the batch fails.
+A **primary key that changes** is applied by the landing: it rewrites the constraint of the
+destination (a `DROP` and an `ADD`), whether the DDL of the source is applied or not. The DDL of the
+source comes **before** the rows it changes in the binlog, so a constraint that does not match when a
+row is written is not fixed by any DDL afterwards — waiting for one would be waiting for something
+that cannot come, and the upsert needs the conflict target now. When the duplicates of the table
+prevent the new constraint, the batch fails.
 
 A **row that does not fit** fails the **whole batch**, which is retried (the default). With
 `error-policy=skip` the row is logged and skipped, the rest of the batch lands.
