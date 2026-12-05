@@ -1,12 +1,15 @@
 package com.dyrnq.cdc.mq.kafka;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.MockProducer;
+import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -91,6 +94,62 @@ class KafkaMqProducerTest {
     }
 
     /**
+     * A topic that could not be created is not created again for every record of the batch.
+     *
+     * <p>Creating a topic waits for the broker (30 seconds). When the broker is unreachable,
+     * every record of a batch would pay that wait before it fails: a batch of a hundred
+     * records would wait fifty minutes. The failure is remembered, so the wait is paid once
+     * and the records in between go straight to the send, which fails right away.
+     */
+    @Test
+    @DisplayName("a topic that could not be created is not created again for every record of the batch")
+    void aTopicThatCouldNotBeCreatedIsNotCreatedAgainForEveryRecordOfTheBatch() {
+        MockProducer<String, byte[]> client = client();
+        CountingTopicProducer producer = new CountingTopicProducer(client, options(Map.of()), true);
+
+        producer.send(message("1"));
+        producer.send(message("2"));
+        producer.send(message("3"));
+
+        assertEquals(1, producer.attempts(), "the topic was created once, not once per record");
+    }
+
+    /**
+     * The topic is created again once the wait time has passed.
+     */
+    @Test
+    @DisplayName("a topic is created again after the wait time")
+    void aTopicIsCreatedAgainAfterTheWaitTime() throws Exception {
+        MockProducer<String, byte[]> client = client();
+        CountingTopicProducer producer =
+                new CountingTopicProducer(client, options(Map.of("ensure-topic-retry-ms", "50")), true);
+
+        producer.send(message("1"));
+        producer.send(message("2"));
+        assertEquals(1, producer.attempts(), "the topic was not created again during the wait time");
+
+        Thread.sleep(200);
+        producer.send(message("3"));
+        assertEquals(2, producer.attempts(), "the topic was created again after the wait time");
+    }
+
+    /**
+     * A topic that exists is not created again.
+     */
+    @Test
+    @DisplayName("a topic that was created is not created again")
+    void aTopicThatWasCreatedIsNotCreatedAgain() {
+        MockProducer<String, byte[]> client = client();
+        CountingTopicProducer producer = new CountingTopicProducer(client, options(Map.of()), false);
+
+        producer.send(message("1"));
+        producer.send(message("2"));
+        producer.send(message("3"));
+
+        assertEquals(1, producer.attempts(), "the topic was created once");
+    }
+
+    /**
      * A client that does not complete the records on its own, so that a failure can be
      * injected into a delivery that has already returned.
      *
@@ -98,6 +157,19 @@ class KafkaMqProducerTest {
      */
     private static MockProducer<String, byte[]> client() {
         return new MockProducer<>(false, null, new StringSerializer(), new ByteArraySerializer());
+    }
+
+    /**
+     * The options of the producer.
+     *
+     * @param extra the options that are added to the defaults
+     * @return the options
+     */
+    private static KafkaOptions options(Map<String, String> extra) {
+        Map<String, String> values = new HashMap<>();
+        values.put("bootstrap-servers", "127.0.0.1:9092");
+        values.putAll(extra);
+        return new KafkaOptions(SpiOptions.of(values));
     }
 
     /**
@@ -122,5 +194,32 @@ class KafkaMqProducerTest {
         message.setKey(key);
         message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
         return message;
+    }
+
+    /**
+     * A producer that does not talk to a broker, but counts the attempts to create the topic.
+     */
+    private static class CountingTopicProducer extends KafkaMqProducer {
+
+        private final boolean fail;
+
+        private int attempts;
+
+        CountingTopicProducer(Producer<String, byte[]> client, KafkaOptions options, boolean fail) {
+            super(client, options);
+            this.fail = fail;
+        }
+
+        @Override
+        void createTopic(String topic) {
+            attempts++;
+            if (fail) {
+                throw new IllegalStateException("the broker does not answer");
+            }
+        }
+
+        int attempts() {
+            return attempts;
+        }
     }
 }

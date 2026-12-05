@@ -287,6 +287,12 @@ cp cdc-mq-kafka/target/cdc-mq-kafka.jar cdc-sink/lib/
 When the topic does not exist, capture creates it automatically (partition count =
 `topic-partitions`), and **the number of partitions is the concurrency ceiling of the sink**.
 
+Creating a topic waits for the broker (up to 30 seconds). When the broker is unreachable,
+that wait is **not paid by every record**: the failure is remembered, and the topic is not
+created again for `ensure-topic-retry-ms` (30 seconds by default). The records in between go
+straight to the send, which fails right away — the batch is retried, and the topic is created
+on the next attempt.
+
 ### 6. Switch to RocketMQ
 
 The RocketMQ implementation is an **add-on jar** as well: it is dropped into the `lib/` directory
@@ -1941,6 +1947,7 @@ The options of the message queue implementations:
 | `kafka`        | `client-id`             | `cdc-capture` / `cdc-sink` | the client id of the producer / the consumer                          |
 | `kafka`        | `auto-offset-reset`     | `earliest`         | where the consumer starts when there is no committed offset                  |
 | `kafka`        | `max-poll-records`      | `500`              | the records of a single poll                                                 |
+| `kafka`        | `ensure-topic-retry-ms` | `30000`            | how long a topic whose creation failed is not created again; creating a topic waits for the broker (30 seconds), and the wait is not paid by every record of a batch |
 | `redis`        | `host` / `port`         | `127.0.0.1` / `6379` | the Redis that holds the streams                                           |
 | `redis`        | `auth` / `username`     | —                  | the password and the ACL user of the `AUTH` command                           |
 | `redis`        | `database`              | `0`                | the index of the database                                                    |

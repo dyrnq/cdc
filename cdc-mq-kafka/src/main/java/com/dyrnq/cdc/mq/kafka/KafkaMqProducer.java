@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,6 +88,16 @@ public class KafkaMqProducer implements MqProducer {
      * The topics already known to exist, to avoid asking the broker once per message.
      */
     private final Set<String> ensuredTopics = ConcurrentHashMap.newKeySet();
+
+    /**
+     * The moment when the creation of a topic failed for the last time.
+     *
+     * <p>Creating a topic waits for the broker, and the wait is long (30 seconds). When the
+     * broker is unreachable, every record of a batch would pay that wait before it fails, so
+     * the failure is remembered: the topic is not created again until the wait time has
+     * passed.
+     */
+    private final Map<String, Long> topicFailures = new ConcurrentHashMap<>();
 
     private volatile AdminClient admin;
 
@@ -181,9 +192,18 @@ public class KafkaMqProducer implements MqProducer {
      * <p>When the broker is unreachable only a warning is logged and no error is thrown - the
      * real failure surfaces on {@code send()} and is retried by the publishing thread, so that
      * "failing to create a topic" never means "losing data".
+     *
+     * <p>The wait for the broker is long (30 seconds), so it is not paid by every record of a
+     * batch: a topic whose creation failed is not created again until the
+     * {@code ensure-topic-retry-ms} wait time has passed. The records in between go straight
+     * to the send, which fails right away when the broker is down - the publishing thread
+     * retries the batch, and the topic is created again on the next attempt.
      */
     void ensureTopic(String topic) {
         if (ensuredTopics.contains(topic)) {
+            return;
+        }
+        if (failedRecently(topic)) {
             return;
         }
         synchronized (ensuredTopics) {
@@ -191,29 +211,60 @@ public class KafkaMqProducer implements MqProducer {
                 return;
             }
             try {
-                admin().createTopics(Collections.singletonList(
-                                new NewTopic(topic, options.topicPartitions(), options.replicationFactor())))
-                        .all()
-                        .get(ENSURE_TOPIC_TIMEOUT_SEC, TimeUnit.SECONDS);
+                createTopic(topic);
                 ensuredTopics.add(topic);
+                topicFailures.remove(topic);
                 LOG.info("created topic " + topic + " (partitions=" + options.topicPartitions() + ", replicas="
                         + options.replicationFactor() + ")");
             } catch (ExecutionException e) {
                 if (e.getCause() instanceof TopicExistsException) {
                     ensuredTopics.add(topic);
+                    topicFailures.remove(topic);
                     return;
                 }
+                topicFailures.put(topic, System.currentTimeMillis());
                 LOG.log(
                         Level.WARNING,
                         "failed to create topic (ignored if it already exists): " + topic + " - " + e.getCause(),
                         e.getCause());
             } catch (Exception e) {
+                topicFailures.put(topic, System.currentTimeMillis());
                 LOG.log(
                         Level.WARNING,
                         "failed to create topic (ignored if it already exists): " + topic + " - " + e.getMessage(),
                         e);
             }
         }
+    }
+
+    /**
+     * @param topic the topic
+     * @return whether the creation of the topic failed a moment ago
+     */
+    private boolean failedRecently(String topic) {
+        Long failedAt = topicFailures.get(topic);
+        if (failedAt == null) {
+            return false;
+        }
+        if (System.currentTimeMillis() - failedAt < options.ensureTopicRetryMs()) {
+            return true;
+        }
+        // the wait time is over: the topic is created again
+        topicFailures.remove(topic);
+        return false;
+    }
+
+    /**
+     * Creates the topic on the broker.
+     *
+     * @param topic the topic
+     * @throws Exception when the broker did not create the topic
+     */
+    void createTopic(String topic) throws Exception {
+        admin().createTopics(Collections.singletonList(
+                        new NewTopic(topic, options.topicPartitions(), options.replicationFactor())))
+                .all()
+                .get(ENSURE_TOPIC_TIMEOUT_SEC, TimeUnit.SECONDS);
     }
 
     private AdminClient admin() {

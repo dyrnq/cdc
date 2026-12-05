@@ -92,6 +92,9 @@ cdc:
       #                             within one consumer group a partition has only one consumer)
       #           replication-factor, acks, idempotence, max-in-flight, linger-ms, batch-size,
       #           max-request-size, buffer-memory, compression-type
+      #           ensure-topic-retry-ms (how long a topic whose creation failed is not created
+      #                             again, default 30000; creating a topic waits for the broker,
+      #                             and the wait is not paid by every record of a batch)
       #           Every other option is handed over to the client of Kafka as it is: that is how
       #           the security of the connection is configured (security.protocol, ssl.truststore.*,
       #           sasl.mechanism, sasl.jaas.config, ...)

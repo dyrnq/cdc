@@ -27,6 +27,8 @@ import com.dyrnq.cdc.spi.SpiOptions;
  *     <li>{@code max-poll-records} — the records of a single poll (default {@code 500})</li>
  *     <li>{@code auto-offset-reset} — {@code earliest} (default) or {@code latest}</li>
  *     <li>{@code max-poll-interval-ms} — the maximum interval between two polls (default 10 min)</li>
+ *     <li>{@code ensure-topic-retry-ms} — how long a topic that could not be created is not
+ *         created again (default {@code 30000})</li>
  * </ul>
  *
  * <p><b>The options that this implementation does not know are handed over to the client of
@@ -75,7 +77,9 @@ public class KafkaOptions {
             "auto-offset-reset",
             "autoOffsetReset",
             "max-poll-interval-ms",
-            "maxPollIntervalMs");
+            "maxPollIntervalMs",
+            "ensure-topic-retry-ms",
+            "ensureTopicRetryMs");
 
     private final SpiOptions options;
 
@@ -193,6 +197,17 @@ public class KafkaOptions {
      */
     public int maxPollIntervalMs() {
         return options.getInt("max-poll-interval-ms", 600_000);
+    }
+
+    /**
+     * @return how long a topic that could not be created is not created again (milliseconds)
+     *
+     *     <p>Creating a topic waits for the broker (30 seconds), and the wait happens once
+     *     per record as long as the broker is unreachable. The wait is remembered for that
+     *     long, so that the records of a batch do not each pay it.
+     */
+    public long ensureTopicRetryMs() {
+        return options.getLong("ensure-topic-retry-ms", 30_000L);
     }
 
     /**
