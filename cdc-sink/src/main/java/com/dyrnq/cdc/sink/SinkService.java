@@ -487,11 +487,16 @@ public class SinkService implements LifecycleBean {
             // decoding it again on every attempt does not help.
             records = decoder.decode(batch);
         } catch (Exception e) {
-            // The policy of the poison messages is 'block': the batch waits for an operator.
+            // The policy of the poison messages is 'block': the batch waits for an operator. The
+            // dead letter can fail too: the batch then waits for it, because the dead letter is
+            // the last copy of the messages that are skipped.
             decodeFailures.incrementAndGet();
             lastError = String.valueOf(e.getMessage());
-            String message = "The batch cannot be decoded, it waits (poison-policy=block) topic=" + topicOf(batch)
-                    + " messages=" + batch.size() + ": " + e.getMessage();
+            String reason = e instanceof PoisonMessageException && ((PoisonMessageException) e).deadLetterFailure()
+                    ? "it cannot be written to the dead letter, it waits"
+                    : "it waits (poison-policy=block)";
+            String message = "The batch cannot be decoded, " + reason + " topic=" + topicOf(batch) + " messages="
+                    + batch.size() + ": " + e.getMessage();
             if (message.equals(lastDecodeError)) {
                 // the same failure again: the stack trace is of no use any more
                 LOG.log(Level.WARNING, message);
@@ -521,10 +526,26 @@ public class SinkService implements LifecycleBean {
                 }
                 return LandOutcome.LANDED;
             } catch (NonRetryableException e) {
-                if (skipBroken(pending, e)) {
+                boolean skipped = false;
+                try {
+                    skipped = skipBroken(pending, e);
+                } catch (DeadLetterWriteException dead) {
+                    // The dead letter is the last copy of the change that would be dropped: when
+                    // it cannot be written, the change must not be dropped either. The batch
+                    // waits: the offset is not committed and nothing is lost.
+                    failure = dead;
+                }
+                if (skipped) {
                     // the change is in the dead letter: the rest of the batch is landed
                     continue;
                 }
+                if (failure == null) {
+                    failure = e;
+                }
+            } catch (DeadLetterWriteException e) {
+                // The landing dropped a change and the dead letter cannot be written: the change
+                // must not be dropped either. The batch waits: the offset is not committed and
+                // nothing is lost.
                 failure = e;
             } catch (Exception e) {
                 failure = e;
@@ -580,8 +601,12 @@ public class SinkService implements LifecycleBean {
         if (index < 0) {
             return false;
         }
-        pending.remove(index);
+        // The change is written to the dead letter before it is dropped from the batch: the dead
+        // letter is its last copy, so it must not leave the batch before it is safely written
+        // there. When the write fails, the change stays in the batch: the offset is not
+        // committed and nothing is lost.
         reportSkipped(broken, failure.getMessage());
+        pending.remove(index);
         LOG.log(
                 Level.SEVERE,
                 "The change cannot be landed, it is skipped (landing-policy=skip): " + broken.summary() + ": "
@@ -590,21 +615,27 @@ public class SinkService implements LifecycleBean {
     }
 
     /**
-     * Reports a change that was dropped: it is counted and written to the dead letter.
+     * Reports a change that was dropped: it is written to the dead letter and counted.
      *
      * <p>It is called by the landing itself, when its own policy skips a change, and by the sink,
      * when its landing policy does.
      *
+     * <p>The change is written to the dead letter <b>first</b>: the dead letter is the last copy
+     * of a change that is dropped, so the counters must not move and the batch must not go on
+     * before the change is safely written there. When the write fails, the failure goes up and
+     * the batch is retried in place: the offset is not committed and the change is not lost.
+     *
      * @param record the change that was dropped
      * @param reason why it was dropped
+     * @throws DeadLetterWriteException when the change cannot be written to the dead letter
      */
     private void reportSkipped(SinkRecord record, String reason) {
         if (record == null) {
             return;
         }
+        deadLetter.write(record, reason);
         skipped.incrementAndGet();
         lastSkipped = record.summary();
-        deadLetter.write(record, reason);
     }
 
     /**
@@ -795,6 +826,8 @@ public class SinkService implements LifecycleBean {
         counters.put("poisoned", d == null ? 0 : d.poisoned());
         counters.put("decodeFailures", decodeFailures.get());
         counters.put("skipped", skipped.get());
+        DeadLetter dl = this.deadLetter;
+        counters.put("deadLetterFailures", dl == null ? 0 : dl.failures());
         out.put("counters", counters);
 
         out.put("last", lastSummary);

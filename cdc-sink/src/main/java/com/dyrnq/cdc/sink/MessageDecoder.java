@@ -152,8 +152,25 @@ class MessageDecoder {
         boolean first = !detail.equals(lastPoison);
         lastPoison = detail;
         if ("skip".equals(policy)) {
+            try {
+                deadLetter.write(message, reason);
+            } catch (DeadLetterWriteException e) {
+                // The dead letter is the last copy of the message: if it cannot be written, the
+                // message must not be skipped either, or it is lost without a trace. The batch
+                // waits instead: the offset is not committed and the partition waits for an
+                // operator (or for the directory to become writable again).
+                LOG.log(
+                        Level.SEVERE,
+                        "The message cannot be decoded and it cannot be written to the dead letter, the batch is"
+                                + " blocked: " + detail,
+                        e);
+                throw new PoisonMessageException(
+                        message.getTopic(),
+                        message.getKey(),
+                        reason + " (the dead letter cannot be written: " + e.getMessage() + ")",
+                        true);
+            }
             poisoned.incrementAndGet();
-            deadLetter.write(message, reason);
             LOG.log(
                     Level.SEVERE,
                     "The message cannot be decoded, it is skipped: " + detail + " payload="

@@ -28,8 +28,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * <p>One file per message: the name carries the time, the process and a sequence number, so that
  * the files of two replicas of the same sink do not collide and that they can be sorted by time.
  *
- * <p>A failure to write is not fatal: the message is skipped anyway, so the partition is not
- * blocked by a directory that cannot be written.
+ * <p><b>A failure to write is fatal for the change that was to be written</b>: the dead letter is
+ * the last copy of a change the sink drops, so a change that cannot be written there must not be
+ * dropped either. The write throws {@link DeadLetterWriteException}, and the sink blocks the
+ * batch instead of committing the offset: nothing is lost, and the directory that cannot be
+ * written is visible in the log and in the status.
  */
 class DeadLetter {
 
@@ -49,6 +52,11 @@ class DeadLetter {
      * The number of the files that were written by this process.
      */
     private final AtomicLong sequence = new AtomicLong();
+
+    /**
+     * The number of the writes that failed.
+     */
+    private final AtomicLong failures = new AtomicLong();
 
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -71,22 +79,26 @@ class DeadLetter {
      *
      * @param message the message
      * @param error   the reason why it cannot be decoded
+     * @throws DeadLetterWriteException when the message cannot be written: it must not be skipped
+     *         then, because the dead letter is its last copy
      */
     void write(MqMessage message, String error) {
         if (dir == null) {
             return;
         }
+        Path file;
         try {
             Files.createDirectories(dir);
-            Path file = dir.resolve(name());
+            file = dir.resolve(name());
             Files.write(file, content(message, error).getBytes(StandardCharsets.UTF_8));
-            LOG.warning("The message that cannot be decoded is written to the dead letter: " + file);
         } catch (Exception e) {
-            LOG.log(
-                    Level.WARNING,
-                    "The message that cannot be decoded could not be written to the dead letter (" + dir + "): "
-                            + e.getMessage());
+            failures.incrementAndGet();
+            String reason = "The message that cannot be decoded could not be written to the dead letter (" + dir + "): "
+                    + e.getMessage();
+            LOG.log(Level.SEVERE, reason, e);
+            throw new DeadLetterWriteException(reason, e);
         }
+        LOG.warning("The message that cannot be decoded is written to the dead letter: " + file);
     }
 
     /**
@@ -97,22 +109,33 @@ class DeadLetter {
      *
      * @param record the change
      * @param error  the reason why it cannot be landed
+     * @throws DeadLetterWriteException when the change cannot be written: it must not be dropped
+     *         then, because the dead letter is its last copy
      */
     void write(SinkRecord record, String error) {
         if (dir == null || record == null) {
             return;
         }
+        Path file;
         try {
             Files.createDirectories(dir);
-            Path file = dir.resolve(name());
+            file = dir.resolve(name());
             Files.write(file, content(record, error).getBytes(StandardCharsets.UTF_8));
-            LOG.warning("The change that cannot be landed is written to the dead letter: " + file);
         } catch (Exception e) {
-            LOG.log(
-                    Level.WARNING,
-                    "The change that cannot be landed could not be written to the dead letter (" + dir + "): "
-                            + e.getMessage());
+            failures.incrementAndGet();
+            String reason = "The change that cannot be landed could not be written to the dead letter (" + dir + "): "
+                    + e.getMessage();
+            LOG.log(Level.SEVERE, reason, e);
+            throw new DeadLetterWriteException(reason, e);
         }
+        LOG.warning("The change that cannot be landed is written to the dead letter: " + file);
+    }
+
+    /**
+     * @return the number of the writes that failed
+     */
+    long failures() {
+        return failures.get();
     }
 
     /**

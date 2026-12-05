@@ -24,10 +24,28 @@ class PoisonMessageException extends IOException {
      */
     private final String key;
 
+    /**
+     * Whether the message could not be written to the dead letter.
+     */
+    private final boolean deadLetter;
+
     PoisonMessageException(String topic, String key, String reason) {
+        this(topic, key, reason, false);
+    }
+
+    PoisonMessageException(String topic, String key, String reason, boolean deadLetter) {
         super("the message of the topic '" + topic + "' (key=" + key + ") cannot be decoded: " + reason);
         this.topic = topic == null ? "" : topic;
         this.key = key == null ? "" : key;
+        this.deadLetter = deadLetter;
+    }
+
+    /**
+     * @return whether the message could not be written to the dead letter: the dead letter is
+     *         the last copy of a message that is skipped, so the batch waits for it
+     */
+    boolean deadLetterFailure() {
+        return deadLetter;
     }
 
     /**
