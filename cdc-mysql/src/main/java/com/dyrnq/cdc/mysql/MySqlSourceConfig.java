@@ -133,6 +133,15 @@ public class MySqlSourceConfig {
     private String jdbcParams = "useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8";
 
     /**
+     * What the capture does with a JSON column that the source writes as a difference.
+     *
+     * <p>The source that runs with {@code binlog_row_value_options=PARTIAL_JSON} writes the
+     * UPDATE as the "partial" event of the binlog, and a JSON column of it can carry the
+     * difference between the old and the new document instead of the document itself.
+     */
+    private PartialJsonMode partialJson = PartialJsonMode.DIFF;
+
+    /**
      * @return database address
      */
     public String getHost() {
@@ -383,6 +392,21 @@ public class MySqlSourceConfig {
      */
     public void setJdbcParams(String jdbcParams) {
         this.jdbcParams = jdbcParams;
+    }
+
+    /**
+     * @return what the capture does with a JSON column that the source writes as a difference
+     */
+    public PartialJsonMode getPartialJson() {
+        return partialJson;
+    }
+
+    /**
+     * @param partialJson what the capture does with a JSON column that the source writes as a
+     *                    difference
+     */
+    public void setPartialJson(PartialJsonMode partialJson) {
+        this.partialJson = partialJson;
     }
 
     /**

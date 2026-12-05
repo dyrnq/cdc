@@ -31,6 +31,7 @@ import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.mysql.GtidSet;
 import com.dyrnq.cdc.mysql.MySqlBinlogSource;
 import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+import com.dyrnq.cdc.mysql.PartialJsonMode;
 import com.dyrnq.cdc.mysql.TableSchema;
 import com.dyrnq.cdc.mysql.TableSchemaCache;
 import com.dyrnq.cdc.spi.JdbcUrls;
@@ -1576,22 +1577,34 @@ public class CaptureService implements LifecycleBean {
      * <p>The source that runs with {@code binlog_row_value_options=PARTIAL_JSON} writes the UPDATE
      * as the "partial" event of the binlog (the type 39), and a JSON column of it can carry the
      * difference between the old and the new document instead of the document itself. The capture
-     * reads that event, but a row whose JSON column carries a difference cannot be decoded: the
-     * capture blocks on that row (the row is not lost, it is read again) and says so.
+     * reads that event: with {@code cdc.capture.mysql.partial-json=diff} (the default) the
+     * difference is decoded and applied to the document of the image before the change, with
+     * {@code reject} the row is refused and the capture blocks on it (the row is not lost, it is
+     * read again).
      *
-     * <p>The option is off by default (its value is empty), so most of the sources do not write
-     * those events at all.
+     * <p>The option of the source is off by default (its value is empty), so most of the sources do
+     * not write those events at all.
      *
      * @param sourceConfig the source configuration
      */
     private void checkPartialJson(MySqlSourceConfig sourceConfig) {
+        String mode = config.mysql.partialJson;
+        if (!PartialJsonMode.isKnown(mode)) {
+            LOG.warning("Unknown mode of the partial JSON '" + mode + "', the mode 'diff' is used");
+        }
         String problem = partialJsonProblem(readGlobalVariable(sourceConfig, "binlog_row_value_options"));
         if (problem == null) {
             return;
         }
+        if (sourceConfig.getPartialJson() == PartialJsonMode.DIFF) {
+            LOG.info(problem + ": the capture decodes the difference and publishes the document it describes"
+                    + " (cdc.capture.mysql.partial-json=diff)");
+            return;
+        }
         LOG.warning(problem + ": the capture reads those UPDATE events, but a row whose JSON column carries a"
-                + " difference cannot be decoded, so the capture blocks on that row (the row is not lost)."
-                + " Set binlog_row_value_options='' on the source to write the documents in full");
+                + " difference is refused, so the capture blocks on that row (the row is not lost)."
+                + " Set cdc.capture.mysql.partial-json=diff to decode the difference, or set"
+                + " binlog_row_value_options='' on the source to write the documents in full");
     }
 
     /**

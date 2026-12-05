@@ -39,14 +39,21 @@ import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
  * document. The diff is written exactly like a document (a length and then the bytes), so the
  * two cannot be told apart by their shape - only the partial bit says which one it is.
  *
- * <p>There is one case that can be decoded: an <b>empty</b> diff, which means that the document
- * did not change (MySQL writes it when the two images are equal). The document of the image before
- * the change is then also the document of the image after the change, and it is copied over.
+ * <p>There is one case that can be decoded without the document of the image before the change: an
+ * <b>empty</b> diff, which means that the document did not change (MySQL writes it when the two
+ * images are equal). The document of the image before the change is then also the document of the
+ * image after the change, and it is copied over.
  *
- * <p>A diff that is not empty cannot be turned into a document on its own (the document it applies
- * to is not in the event). Such a row is refused with an error instead of publishing the diff as if
- * it were a document: the capture then blocks on that position (the rows are not lost, they are
- * read again) and says why.
+ * <p>A diff that is not empty is turned back into a document with the document of the image before
+ * the change (see {@link MySqlJsonDiff}): the diff is decoded, applied to that document and the
+ * result is written back as the binary JSON of MySQL. The document that comes out is the document
+ * of the source (MySQL itself writes the documents in a buffer that it patches in place, so the
+ * bytes of the source and the bytes that come out of the capture do not have to be the same -
+ * the content is).
+ *
+ * <p>When the mode is {@link PartialJsonMode#REJECT}, such a row is refused with an error instead
+ * of publishing the diff as if it were a document: the capture then blocks on that position (the
+ * rows are not lost, they are read again) and says why.
  */
 public class PrecisePartialUpdateRowsDeserializer extends UpdateRowsEventDataDeserializer {
 
@@ -58,9 +65,16 @@ public class PrecisePartialUpdateRowsDeserializer extends UpdateRowsEventDataDes
 
     private final Map<Long, TableMapEventData> tableMaps;
 
+    private final PartialJsonMode partialJson;
+
     public PrecisePartialUpdateRowsDeserializer(Map<Long, TableMapEventData> tableMaps) {
+        this(tableMaps, PartialJsonMode.DIFF);
+    }
+
+    public PrecisePartialUpdateRowsDeserializer(Map<Long, TableMapEventData> tableMaps, PartialJsonMode partialJson) {
         super(tableMaps);
         this.tableMaps = tableMaps;
+        this.partialJson = partialJson == null ? PartialJsonMode.DIFF : partialJson;
     }
 
     @Override
@@ -120,8 +134,8 @@ public class PrecisePartialUpdateRowsDeserializer extends UpdateRowsEventDataDes
      * @param beforeImage the image before the change (aligned by the column index)
      * @param afterImage  the image after the change (aligned by the column index)
      * @param partialBits the partial bits: one bit per JSON column of the table
-     * @throws IOException when a JSON column carries a diff that is not empty: such a row cannot
-     *                     be decoded
+     * @throws IOException when a JSON column carries a diff that cannot be turned back into a
+     *                     document
      */
     private void applyPartialJson(
             long tableId, Serializable[] beforeImage, Serializable[] afterImage, BitSet partialBits)
@@ -160,10 +174,52 @@ public class PrecisePartialUpdateRowsDeserializer extends UpdateRowsEventDataDes
                 afterImage[column] = before;
                 continue;
             }
+            if (value instanceof byte[] diffBytes) {
+                afterImage[column] = restoreDocument(column, beforeImage[column], diffBytes);
+            }
+        }
+    }
+
+    /**
+     * Turns the diff of a JSON column back into the document it describes.
+     *
+     * <p>The diff is applied to the document of the image before the change (the document the
+     * diff is about), and the result is written back as the binary JSON of MySQL: the contract of
+     * the capture does not change, the downstream still gets the base64 of the binary JSON.
+     *
+     * @param column  the number of the column (for the message of the error)
+     * @param before  the value of the column in the image before the change
+     * @param diff    the bytes of the diff
+     * @return the bytes of the document after the change
+     * @throws IOException when the diff cannot be turned back into a document
+     */
+    private byte[] restoreDocument(int column, Serializable before, byte[] diff) throws IOException {
+        if (partialJson == PartialJsonMode.REJECT) {
             throw new IOException("the JSON column " + (column + 1) + " of the table is updated partially: the"
-                    + " binlog carries a JSON diff instead of the document, and the diff cannot be decoded. Set"
-                    + " binlog_row_value_options='' on the source (the option takes the single value"
+                    + " binlog carries a JSON diff instead of the document, and the capture is configured to refuse it"
+                    + " (cdc.capture.mysql.partial-json=reject). Set cdc.capture.mysql.partial-json=diff to decode"
+                    + " the diff, or set binlog_row_value_options='' on the source (the option takes the single value"
                     + " PARTIAL_JSON, the empty value turns it off) to write the documents in full");
+        }
+        if (!(before instanceof byte[] document)) {
+            // The image before the change does not carry the column (the source does not send the
+            // whole row), so the document the diff applies to is not known
+            throw new IOException("the JSON column " + (column + 1) + " of the table is updated partially and the"
+                    + " image before the change does not carry it, so the document the diff applies to is not known."
+                    + " The source has to run with binlog_row_image=FULL");
+        }
+        try {
+            MySqlJson base = MySqlJsonCodec.read(document);
+            List<MySqlJsonDiff.Change> changes = MySqlJsonDiff.decode(diff);
+            MySqlJson updated = MySqlJsonDiff.apply(base, changes);
+            return MySqlJsonCodec.write(updated);
+        } catch (IOException e) {
+            // The diff is refused: the capture blocks on the row instead of publishing a document
+            // that is not the document of the source
+            throw new IOException(
+                    "the JSON column " + (column + 1) + " of the table is updated partially and its"
+                            + " JSON diff cannot be decoded: " + e.getMessage(),
+                    e);
         }
     }
 

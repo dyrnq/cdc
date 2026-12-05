@@ -565,6 +565,7 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.mysql.heartbeat-interval`                  | `10000`                  | how often the source sends its heartbeat (ms); it is the proof that the binlog connection is alive, even when nobody writes to the database; `0` switches it off                                          |
 | `cdc.capture.mysql.silence-timeout`                     | `60000`                  | how long the source may be silent before the capture cuts the binlog connection and reconnects (ms); the heartbeat of the source is the proof that the connection is alive, and the capture asks the source over JDBC before it cuts it, so that the log tells a broken connection from a source that is gone; `0` switches the check off |
 | `cdc.capture.mysql.connect-timeout`                     | `30000`                  | how long the connection to the source may take (ms)                                                                                                                       |
+| `cdc.capture.mysql.partial-json`                        | `diff`                   | what the capture does with a JSON column that the source writes as a **difference** (the source runs with `binlog_row_value_options=PARTIAL_JSON`): `diff` (the default, the difference is applied to the document of the image before the change and the row is published with the document of the source) or `reject` (the row is refused, the capture blocks on it and says so) |
 | `cdc.capture.mq.type`                                   | (required)               | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` (`cdc-mq-kafka.jar`, `cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`) |
 | `cdc.capture.mq.env`                                    | `PROD`                   | `PROD` / `TEST`, decides the topic naming                                                                                                                                |
 | `cdc.capture.mq.options.*`                              | —                        | the options of the implementation, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                  |
@@ -2988,19 +2989,25 @@ log of the `log` landing, which the end-to-end test parses.
     instead of before the consumption starts. The sink never stays up and consumes nothing in
     that case either. The built-in landings (the log, the JDBC, the PostgreSQL and the
     Elasticsearch one) implement it.
-24. **A JSON column that the source writes as a difference cannot be decoded**: with
+24. **A JSON column that the source writes as a difference is turned back into a document**: with
     `binlog_row_value_options=PARTIAL_JSON` (MySQL 8.0.21 and newer) the server writes an UPDATE
     as the "partial" event of the binlog (the type 39), and a JSON column of it can carry the
     **difference** between the old and the new document instead of the document itself. The
-    capture reads that event, but a row whose JSON column carries a difference is refused: the
-    difference cannot be turned into a document without the document it applies to, so the
-    capture blocks on the row (the offset does not move past it, the row is not lost) and says so
-    in its log. A JSON column that did not change (the difference is empty) is decoded: the
-    document of the image before the change is the document of the image after it. The option is
-    off by default (its value is empty), and `SET GLOBAL binlog_row_value_options=''` makes the
-    server write the documents in full (the option takes the single value `PARTIAL_JSON`). The
-    capture reads the option of the source when it starts and warns when it is on, so the risk is
-    in its log before the first row is published.
+    capture reads that event and applies the difference to the document of the image before the
+    change, so the row is published with the document of the source (the downstream still gets the
+    base64 of the binary JSON of MySQL, as it does for a document that the source writes in full).
+    The document that comes out of the capture has the **content** of the document of the source,
+    but not always its bytes: MySQL patches its own buffer in place when it writes a document, so
+    the bytes of the source can carry the leftovers of a member that was removed. A difference
+    that does not fit the document it applies to is refused: the capture blocks on the row (the
+    offset does not move past it, the row is not lost) and says so in its log. With
+    `cdc.capture.mysql.partial-json=reject` such a row is refused on purpose, even when it could
+    be decoded. A JSON column that did not change (the difference is empty) is decoded too: the
+    document of the image before the change is the document of the image after it. The option of
+    the source is off by default (its value is empty), and `SET GLOBAL binlog_row_value_options=''`
+    makes the server write the documents in full (the option takes the single value
+    `PARTIAL_JSON`). The capture reads the option of the source when it starts and says in its log
+    whether the differences are decoded.
 25. **A source that compresses its transactions cannot be read**: with
     `binlog_transaction_compression=ON` (MySQL 8.0.20 and newer) the server writes a whole
     transaction as one event of the binlog (the type 40), and the rows of the transaction are

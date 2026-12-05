@@ -46,6 +46,12 @@ import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
  * the value options (1) + the partial bits (1) |
  * the image after the change: the null bitmap (1) + the values
  * </pre>
+ *
+ * <p><b>The JSON columns of the image after the change can be partial</b>: a column whose partial
+ * bit is set carries a <b>difference</b> ("the value of {@code $.k1} is now 555555555555")
+ * instead of the document. The difference is turned back into a document with the document of the
+ * image before the change (see {@link MySqlJsonDiff}), unless the capture is configured to refuse
+ * such a difference.
  */
 class PartialUpdateRowsDeserializerTest {
 
@@ -70,8 +76,8 @@ class PartialUpdateRowsDeserializerTest {
      * The body of the UPDATE that changes the JSON with {@code JSON_SET(extra, '$.k1', 555555555555)}.
      *
      * <p>The value of the JSON column in the image after the change is a <b>diff</b> (the length
-     * {@code 16} and then the diff itself), not a document. A diff cannot be turned into a
-     * document on its own, so the row cannot be decoded.
+     * {@code 16} and then the diff itself), not a document. The diff is turned back into a
+     * document with the document of the image before the change.
      */
     private static final String JSON_DIFF_EVENT =
             "7700000000000100020004ffff00010000000000000002006262090000000e0000000001000d000b000200052b026b31"
@@ -82,6 +88,18 @@ class PartialUpdateRowsDeserializerTest {
      * carries.
      */
     private static final byte[] JSON_DOCUMENT = hex("0001000d000b0002000505006b31");
+
+    /**
+     * The document of the JSON column of the image before the change of {@link #JSON_DIFF_EVENT}:
+     * the value of {@code $.k1} is already 555555555555 there.
+     */
+    private static final byte[] JSON_DOCUMENT_LARGE = hex("0001000d000b000200052b026b31");
+
+    /**
+     * The document that the diff of {@link #JSON_DIFF_EVENT} describes: the value of
+     * {@code $.k1} is 555555555555 and nothing else changes.
+     */
+    private static final byte[] JSON_DOCUMENT_AFTER = hex("00010015000b000200090d006b31e308b15981000000");
 
     /**
      * @return the TABLE_MAP of the table of the samples
@@ -106,7 +124,19 @@ class PartialUpdateRowsDeserializerTest {
      * @throws IOException when the body cannot be decoded
      */
     private static UpdateRowsEventData deserialize(String hexBody) throws IOException {
-        PrecisePartialUpdateRowsDeserializer deserializer = new PrecisePartialUpdateRowsDeserializer(tableMaps());
+        return deserialize(hexBody, PartialJsonMode.DIFF);
+    }
+
+    /**
+     * Decodes the body of a type 39 event.
+     *
+     * @param hexBody the body of the event
+     * @param mode    what the deserializer does with a JSON column that carries a difference
+     * @return the event data
+     * @throws IOException when the body cannot be decoded
+     */
+    private static UpdateRowsEventData deserialize(String hexBody, PartialJsonMode mode) throws IOException {
+        PrecisePartialUpdateRowsDeserializer deserializer = new PrecisePartialUpdateRowsDeserializer(tableMaps(), mode);
         return deserializer.deserialize(new ByteArrayInputStream(hex(hexBody)));
     }
 
@@ -151,12 +181,25 @@ class PartialUpdateRowsDeserializerTest {
     }
 
     @Test
-    @DisplayName("the type 39 event: a JSON column with a real diff is refused")
+    @DisplayName("the type 39 event: a JSON column with a real diff is turned back into a document")
+    void decodesARealDiff() throws IOException {
+        // the JSON column of the image after the change carries a diff instead of the document:
+        // the diff is applied to the document of the image before the change, so the row can be
+        // published
+        UpdateRowsEventData data = deserialize(JSON_DIFF_EVENT);
+
+        Map.Entry<Serializable[], Serializable[]> row = data.getRows().get(0);
+        assertArrayEquals(JSON_DOCUMENT_LARGE, (byte[]) row.getKey()[3], "the document before the change");
+        assertArrayEquals(JSON_DOCUMENT_AFTER, (byte[]) row.getValue()[3], "the document after the change");
+    }
+
+    @Test
+    @DisplayName("the type 39 event: a JSON column with a real diff is refused in the reject mode")
     void refusesARealDiff() {
-        // the JSON column carries a diff instead of the document: the diff cannot be turned into
-        // a document without the document it applies to, so the row must not be decoded (the
+        // the capture is configured to refuse a JSON difference: the row must not be decoded (the
         // capture blocks on it instead of publishing the diff as if it were a document)
-        IOException failure = assertThrows(IOException.class, () -> deserialize(JSON_DIFF_EVENT));
+        IOException failure =
+                assertThrows(IOException.class, () -> deserialize(JSON_DIFF_EVENT, PartialJsonMode.REJECT));
 
         assertTrue(
                 failure.getMessage().contains("JSON diff"),

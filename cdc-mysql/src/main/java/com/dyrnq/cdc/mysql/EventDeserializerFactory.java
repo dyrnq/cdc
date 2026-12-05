@@ -66,6 +66,19 @@ public final class EventDeserializerFactory {
      * @return the deserializer
      */
     public static EventDeserializer create(Map<Long, TableMapEventData> tableMaps) {
+        return create(tableMaps, PartialJsonMode.DIFF);
+    }
+
+    /**
+     * Builds an {@link EventDeserializer}.
+     *
+     * @param tableMaps   the TABLE_MAP table, the very same instance is shared with the
+     *                    precise row deserializers
+     * @param partialJson what the deserializer does with a JSON column that the source writes as a
+     *                    difference
+     * @return the deserializer
+     */
+    public static EventDeserializer create(Map<Long, TableMapEventData> tableMaps, PartialJsonMode partialJson) {
         Map<EventType, EventDataDeserializer> deserializers = new EnumMap<>(EventType.class);
 
         deserializers.put(EventType.FORMAT_DESCRIPTION, new FormatDescriptionEventDataDeserializer());
@@ -101,7 +114,8 @@ public final class EventDeserializerFactory {
         // the ordinary UPDATE event when the server runs with
         // binlog_row_value_options=PARTIAL_JSON. Its image after the change starts with the
         // value options, so it needs a deserializer of its own.
-        deserializers.put(EventType.PARTIAL_UPDATE_ROWS_EVENT, new PrecisePartialUpdateRowsDeserializer(tableMaps));
+        deserializers.put(
+                EventType.PARTIAL_UPDATE_ROWS_EVENT, new PrecisePartialUpdateRowsDeserializer(tableMaps, partialJson));
 
         deserializers.put(EventType.ROWS_QUERY, new RowsQueryEventDataDeserializer());
         deserializers.put(EventType.GTID, new GtidEventDataDeserializer());

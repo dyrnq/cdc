@@ -534,7 +534,7 @@ public class MySqlBinlogSource implements Closeable {
             LOG.info("starting in file/pos mode: " + file + ":" + position);
         }
 
-        EventDeserializer deserializer = EventDeserializerFactory.create(tableMaps.raw());
+        EventDeserializer deserializer = EventDeserializerFactory.create(tableMaps.raw(), config.getPartialJson());
         c.setEventDeserializer(deserializer);
 
         c.registerEventListener(this::onEvent);

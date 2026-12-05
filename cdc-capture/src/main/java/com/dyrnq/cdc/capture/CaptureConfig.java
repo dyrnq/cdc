@@ -9,6 +9,7 @@ import org.noear.solon.annotation.BindProps;
 import org.noear.solon.annotation.Configuration;
 import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.mysql.MySqlSourceConfig;
+import com.dyrnq.cdc.mysql.PartialJsonMode;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.mq.MqContext;
 
@@ -150,6 +151,19 @@ public class CaptureConfig {
          */
         public String jdbcParams =
                 "useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8";
+
+        /**
+         * What the capture does with a JSON column that the source writes as a difference:
+         * {@code diff} / {@code reject}.
+         *
+         * <p>The source that runs with {@code binlog_row_value_options=PARTIAL_JSON} (MySQL
+         * 8.0.21 and newer) writes the UPDATE as the "partial" event of the binlog, and a JSON
+         * column of it can carry the difference between the old and the new document instead of
+         * the document itself. With {@code diff} the difference is decoded and applied to the
+         * document of the image before the change; with {@code reject} the row is refused and
+         * the capture blocks on it.
+         */
+        public String partialJson = "diff";
     }
 
     /**
@@ -574,6 +588,7 @@ public class CaptureConfig {
         c.setExcludeTables(toSet(mysql.excludeTables));
         c.setKeyStrategy(parseKeyStrategy(mysql.keyStrategy));
         c.setJdbcParams(mysql.jdbcParams);
+        c.setPartialJson(parsePartialJson(mysql.partialJson));
         return c;
     }
 
@@ -611,6 +626,23 @@ public class CaptureConfig {
             return MySqlSourceConfig.KeyStrategy.valueOf(value.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return MySqlSourceConfig.KeyStrategy.PK;
+        }
+    }
+
+    /**
+     * The mode of the JSON columns that the source writes as a difference.
+     *
+     * <p>An unknown value falls back to the default: the capture service writes a warning about
+     * it when it starts (it reads the option of the configuration once).
+     *
+     * @param value the value of the option
+     * @return the mode
+     */
+    private static PartialJsonMode parsePartialJson(String value) {
+        try {
+            return PartialJsonMode.parse(value);
+        } catch (IllegalArgumentException e) {
+            return PartialJsonMode.DIFF;
         }
     }
 }

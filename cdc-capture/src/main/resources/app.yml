@@ -59,6 +59,14 @@ cdc:
       # connection is alive; 0 switches it off, and the capture cannot tell a quiet source from a
       # broken connection then.
       # heartbeat-interval: 10000
+      # What the capture does with a JSON column that the source writes as a difference. A source
+      # that runs with binlog_row_value_options=PARTIAL_JSON (MySQL 8.0.21 and newer) writes such
+      # a column of an UPDATE as the difference between the old and the new document instead of
+      # the document itself.
+      # diff   -> the difference is applied to the document of the image before the change, so the
+      #           row is published with the document of the source (the default)
+      # reject -> the row is refused: the capture blocks on it (the row is not lost) and says why
+      # partial-json: diff
     mq:
       # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
       # other implementation of the Java SPI.
