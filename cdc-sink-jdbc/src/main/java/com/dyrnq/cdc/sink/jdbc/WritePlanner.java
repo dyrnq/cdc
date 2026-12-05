@@ -26,6 +26,15 @@ import com.dyrnq.cdc.spi.sink.SinkRecord;
  */
 public class WritePlanner {
 
+    /**
+     * The name of the column of the destination that holds the timestamp of the materialization.
+     *
+     * <p>The name is the one the option {@code include-f-ts} has always used. The value comes
+     * from the technical name of the protocol ({@code __cdc_f_ts}), so that a column of the source
+     * can be named {@code f_ts} without taking the place of the timestamp.
+     */
+    public static final String FTS_COLUMN = "f_ts";
+
     private final JdbcSinkOptions options;
 
     /**
@@ -47,9 +56,6 @@ public class WritePlanner {
     public WritePlan plan(SinkRecord record, TableSchemaInfo source, DestTable dest) {
         List<WriteColumn> columns = new ArrayList<>();
         for (ColumnSchema column : source.columns()) {
-            if (RowConstants.SYNC_TS.equals(column.name())) {
-                continue;
-            }
             ColumnSchema target = dest.column(column.name());
             if (target == null) {
                 // the destination does not have the column (the evolution of the schema is off):
@@ -68,10 +74,10 @@ public class WritePlanner {
             }
             columns.add(new WriteColumn(JdbcSinkOptions.KEY_COLUMN, technicalColumn(), target, true));
         }
-        if (options.includeFts()) {
-            ColumnSchema target = dest.column(RowConstants.SYNC_TS);
+        if (options.includeFts() && canWriteFts(source)) {
+            ColumnSchema target = dest.column(FTS_COLUMN);
             if (target != null) {
-                columns.add(new WriteColumn(RowConstants.SYNC_TS, ftsColumn(), target, false));
+                columns.add(new WriteColumn(FTS_COLUMN, ftsValue(), target, false, RowConstants.SYNC_TS));
             }
         }
         for (String key : keys) {
@@ -81,6 +87,25 @@ public class WritePlanner {
             }
         }
         return new WritePlan(columns, keys, technical);
+    }
+
+    /**
+     * Whether the timestamp of the materialization can be written to the destination.
+     *
+     * <p>The column of the destination that holds it is named {@code f_ts}: when the source has a
+     * column of that name, that column is the one that is written (it holds the value of the
+     * source), and the timestamp of the materialization is not written. The same goes for the
+     * technical name of the value: when the source has a column named {@code __cdc_f_ts}, the
+     * value under that name is the value of that column and not the timestamp.
+     *
+     * @param source the schema of the source
+     * @return whether the timestamp can be written
+     */
+    public static boolean canWriteFts(TableSchemaInfo source) {
+        if (source == null) {
+            return true;
+        }
+        return source.column(FTS_COLUMN) == null && source.column(RowConstants.SYNC_TS) == null;
     }
 
     /**
@@ -121,11 +146,20 @@ public class WritePlanner {
     }
 
     /**
-     * The schema of the column of the timestamp of the materialization.
+     * The schema of the column of the destination that holds the timestamp of the materialization.
      *
      * @return the schema of the column
      */
     public static ColumnSchema ftsColumn() {
+        return new ColumnSchema(FTS_COLUMN, ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false);
+    }
+
+    /**
+     * The schema of the timestamp of the materialization, the way the capture renders it.
+     *
+     * @return the schema of the value
+     */
+    public static ColumnSchema ftsValue() {
         return new ColumnSchema(RowConstants.SYNC_TS, ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false);
     }
 

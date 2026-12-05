@@ -108,8 +108,43 @@ class JsonCodecTest {
         assertNull(msg.header(CdcHeaders.DDL));
 
         String json = new String(msg.getValue(), StandardCharsets.UTF_8);
-        assertTrue(json.startsWith("{\"op\":0,\"row\":{\"id\":1,\"order_no\":\"A001\",\"f_ts\":"), json);
+        assertTrue(json.startsWith("{\"op\":0,\"row\":{\"id\":1,\"order_no\":\"A001\",\"__cdc_f_ts\":"), json);
         assertTrue(json.endsWith("}}"), json);
+    }
+
+    @Test
+    void aColumnOfTheSourceNamedFtsKeepsItsValue() throws Exception {
+        // The timestamp of the materialization has a technical name: it never takes the place
+        // of a column of the source.
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1);
+        row.put("f_ts", 1700000000123L);
+
+        CdcRecord record = new CdcRecord("demo", "t_order", OpType.INSERT);
+        record.setRow(row);
+        record.setKey("1");
+
+        MqMessage msg = codec.encode(record, Env.PROD);
+
+        MessageBody body = codec.decode(msg.getValue());
+        assertEquals(1700000000123L, body.getRow().get("f_ts"), "the value of the column of the source is gone");
+        assertNotNull(body.getRow().get("__cdc_f_ts"), "the timestamp of the materialization is missing");
+    }
+
+    @Test
+    void aColumnOfTheSourceNamedTheTechnicalNameKeepsItsValue() throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1);
+        row.put("__cdc_f_ts", 1700000000123L);
+
+        CdcRecord record = new CdcRecord("demo", "t_order", OpType.INSERT);
+        record.setRow(row);
+        record.setKey("1");
+
+        MqMessage msg = codec.encode(record, Env.PROD);
+
+        MessageBody body = codec.decode(msg.getValue());
+        assertEquals(1700000000123L, body.getRow().get("__cdc_f_ts"), "the value of the column of the source is gone");
     }
 
     @Test
@@ -181,7 +216,7 @@ class JsonCodecTest {
         MqMessage msg = codec.encode(record, Env.PROD);
 
         String json = new String(msg.getValue(), StandardCharsets.UTF_8);
-        // the image before the change carries no f_ts: it is the state of the row before the
+        // the image before the change carries no __cdc_f_ts: it is the state of the row before the
         // change, not a row of its own
         assertTrue(json.contains("\"before\":{\"id\":1}"), json);
         assertTrue(json.contains("\"before_key\":\"1\""), json);

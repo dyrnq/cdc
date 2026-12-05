@@ -29,7 +29,7 @@ public class CdcRecord {
     private OpType op;
 
     /**
-     * Row data. Key order matches the table column order, {@code f_ts} comes last.
+     * Row data. Key order matches the table column order, {@code __cdc_f_ts} comes last.
      */
     private Map<String, Object> row = new LinkedHashMap<>();
 

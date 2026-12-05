@@ -6,7 +6,7 @@ import java.util.Map;
  * The MQ message body - the change type and the values of the row.
  *
  * <p>The serialized form looks like:
- * <pre>{@code {"op":2,"row":{"id":1,"order_no":"A001","f_ts":1700000000000}}}</pre>
+ * <pre>{@code {"op":2,"row":{"id":1,"order_no":"A001","__cdc_f_ts":1700000000000}}}</pre>
  *
  * <p>An update carries the image of the row before the change as well:
  * <pre>{@code {"op":2,"row":{...},"before":{"id":1},"before_key":"1"}}</pre>
@@ -25,7 +25,7 @@ public class MessageBody {
 
     /**
      * Row data. Keys are column names, values are JSON-serializable objects;
-     * the last key is always {@code f_ts} (materialization time, epoch millis).
+     * the last key is always {@code __cdc_f_ts} (materialization time, epoch millis).
      */
     private Map<String, Object> row;
 

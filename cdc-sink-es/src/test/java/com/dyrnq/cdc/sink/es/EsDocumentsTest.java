@@ -46,7 +46,7 @@ class EsDocumentsTest {
         row.put("amount", "10.50");
         row.put("created_at", "2024-01-15T10:20:30.123Z");
         row.put("created_time", "10:20:30.123456Z");
-        row.put("f_ts", 1700000000000L);
+        row.put("__cdc_f_ts", 1700000000000L);
         return row;
     }
 
@@ -76,7 +76,7 @@ class EsDocumentsTest {
      */
     private static Map<String, Object> rowOf(Map<String, Object> content) {
         Map<String, Object> row = new LinkedHashMap<>(content);
-        row.put("f_ts", 1700000000000L);
+        row.put("__cdc_f_ts", 1700000000000L);
         return row;
     }
 
@@ -210,6 +210,32 @@ class EsDocumentsTest {
     }
 
     @Test
+    @DisplayName("a column of the source named f_ts keeps its value in the document")
+    void aColumnOfTheSourceNamedFtsKeepsItsValue() {
+        // The timestamp of the materialization travels under its technical name, so it never
+        // takes the place of a column of the source: the field f_ts holds the value of the
+        // source, not the wall clock of the capture.
+        TableSchemaInfo schema = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("id", 42L);
+        values.put("f_ts", 1700000000123L);
+        values.put("__cdc_f_ts", 1700000000999L);
+        SinkRecord record = new SinkRecord(
+                "flink.demo.t_order", "42", OpType.INSERT, "demo", "t_order", "", 1700000000000L, values, schema);
+
+        JsonNode document = EsDocuments.document(record, false, true);
+
+        assertEquals(
+                1700000000123L,
+                document.path("f_ts").asLong(),
+                "the value of the column of the source was replaced by the timestamp of the capture");
+    }
+
+    @Test
     @DisplayName("the metadata of the change is added to the document")
     void theMetadata() throws Exception {
         JsonNode document = EsDocuments.document(record(OpType.UPDATE_AFTER, "42", row()), true, false);
@@ -295,7 +321,7 @@ class EsDocumentsTest {
         // the same row, published twice: the timestamp of the materialization is different
         Map<String, Object> first = row();
         Map<String, Object> second = row();
-        second.put("f_ts", 1700000000123L);
+        second.put("__cdc_f_ts", 1700000000123L);
 
         assertEquals(
                 EsDocuments.idOf(record(OpType.INSERT, null, first)),

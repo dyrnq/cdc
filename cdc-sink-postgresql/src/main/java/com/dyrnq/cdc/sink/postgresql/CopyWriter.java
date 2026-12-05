@@ -69,7 +69,7 @@ public final class CopyWriter {
                 sb.append('\t');
             }
             WriteColumn column = columns.get(i);
-            Object value = column.technicalKey ? record.key() : record.row().get(column.name);
+            Object value = column.technicalKey ? record.key() : record.row().get(column.valueKey());
             appendValue(sb, column.source, column.target, value);
         }
         sb.append('\n');

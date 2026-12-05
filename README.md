@@ -221,7 +221,7 @@ The sink log prints:
   row={"id":1,"order_no":"A001","amount":12345.6789,"qty":3,
        "born_at":"2024-01-15T13:45:30.123000Z","pay_date":"2024-01-15",
        "biz_time":"13:45:30.123000Z","payload":"3q2+7w==","note":"hello",
-       "status":"new","f_ts":1796098345423}
+       "status":"new","__cdc_f_ts":1796098345423}
 ```
 
 Those lines are written by the built-in landing `log` (`cdc.sink.sink.type`, the default): it proves
@@ -359,14 +359,15 @@ change.
 ### Body
 
 ```bash
-{"op":2,"row":{"id":1,"order_no":"A001","amount":999.0001,"qty":9,"f_ts":1700000000000}}
+{"op":2,"row":{"id":1,"order_no":"A001","amount":999.0001,"qty":9,"__cdc_f_ts":1700000000000}}
 ```
 
 - `op` is a JSON number: `0=INSERT` `1=UPDATE_BEFORE` `2=UPDATE_AFTER` `3=DELETE` `4=DDL`.
 - **An UPDATE only emits `op=2`, never `op=1`** (emitting one extra record would double the
   downstream upsert).
-- The key order of `row` = the column order of the table, and `f_ts` is **last** (materialization
-  time, epoch millis).
+- The key order of `row` = the column order of the table, and `__cdc_f_ts` is **last** (materialization
+  time, epoch millis). It has a technical name, so that it never takes the place of a column of the
+  source: **a column of the source that is named `f_ts` keeps its value**.
 - NULL columns in `row` **keep their key** (`"col":null`), they are not omitted.
 - DECIMAL is an exact decimal and **never uses scientific notation** (`12345.6789` rather than
   `1.23456789E+4`).
@@ -379,12 +380,12 @@ An UPDATE publishes the image **after** the change (`row`), and the image **befo
 (`before`):
 
 ```bash
-{"op":2,"row":{"id":2,"name":"second","f_ts":1700000000000},
+{"op":2,"row":{"id":2,"name":"second","__cdc_f_ts":1700000000000},
  "before":{"id":1,"name":"first"},"before_key":"v2:i1:1"}
 ```
 
 - `before` is the image of the row before the change, in the same rendering rules as `row` (it
-  carries no `f_ts`: it is the state of a row, not a row of its own);
+  carries no `__cdc_f_ts`: it is the state of a row, not a row of its own);
 - `before_key` is the key of that image (the same rule as the key of the message: the values of
   the primary key, or of the whole row when the table has no primary key — see
   [the key](#key)).
@@ -472,7 +473,7 @@ headers (a consumer that only reads the value is completely unaffected):
 | `cdc.op`     | the ASCII number `"0"`~`"4"`                                                                              |
 | `cdc.offset` | the JSON string `{"file":"binlog.000004","position":25969,"eventTs":1796098345000}`                       |
 | `cdc.gtid`   | the current GTID (an empty string when GTID is disabled)                                                  |
-| `cdc.ts`     | the binlog event timestamp (epoch millis) — this is not the same thing as the materialization time `f_ts` |
+| `cdc.ts`     | the binlog event timestamp (epoch millis) — this is not the same thing as the materialization time `__cdc_f_ts` |
 | `cdc.ddl`    | the raw DDL text (DDL records only)                                                                       |
 | `cdc.schema` | the schema of the table (the columns and the primary key)                                                 |
 
@@ -1468,6 +1469,12 @@ is executed, otherwise the landing rewrites the constraint of the destination (a
 A **row that does not fit** fails the **whole batch**, which is retried (the default). With
 `error-policy=skip` the row is logged and skipped, the rest of the batch lands.
 
+**A column of the source that is named `f_ts` keeps its value.** The timestamp of the
+materialization travels under its technical name (`__cdc_f_ts`), so it never takes the place of a
+column of the source. The column of the destination that holds it is still named `f_ts` (the name
+the option `include-f-ts` has always used), but when the source has a column of that name, that
+column is the one that is written: the value of the source, not the wall clock of the capture.
+
 #### The PostgreSQL landing (`cdc-sink-postgresql`, type `postgresql`)
 
 The specialized landing: it carries the generic one with it (a single jar is enough) and adds what
@@ -1503,7 +1510,7 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
   of a batch overwrites the document instead of creating a second one;
 - a **capture that builds no key** (`--cdc.capture.mysql.key-strategy=NONE`) publishes no key: the
   id of a document is then the **digest of the content of the row**. The timestamp of the
-  materialization (`f_ts`) is not part of that content, so the id of a row is the same for every
+  materialization (`__cdc_f_ts`) is not part of that content, so the id of a row is the same for every
   message of that row — a replay still overwrites the document instead of creating a second one;
 - an **update whose row changed its identity** (its primary key changed) deletes the document of
   the old identity before it writes the new one (the old id comes from the image before the change,
@@ -1517,6 +1524,9 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
 - the **document** holds the columns of the row, and the metadata of the change (`op`, `db`,
   `table`, `source`, `key`, `ts`) in an object `__cdc` when the option `include-meta` is on (it is
   on by default);
+- the **timestamp of the materialization** is the field `f_ts` (the option `include-f-ts` writes
+  it): its value comes from the technical name of the protocol (`__cdc_f_ts`), so a column of the
+  source that is named `f_ts` keeps its value — that column is the one that is written;
 - the **mapping** is derived from the schema of the source and is sent with the creation of the
   index; an index that exists is not modified;
 - a batch is one **bulk request** (the NDJSON of the bulk API); a delete is a `delete` action
@@ -1729,7 +1739,7 @@ The options of the **generic JDBC landing** (`cdc-sink-jdbc`, and the PostgreSQL
 | `error-policy`                  | `fail`                        | `fail` (the batch fails and is retried) or `skip` (the row is logged and skipped) |
 | `batch-size`                    | `500`                         | the number of rows of one JDBC batch                                              |
 | `auto-create`                   | `true`                        | whether a table that does not exist is created                                    |
-| `include-f-ts`                  | `false`                       | whether the column `f_ts` (the timestamp of the materialization) is written       |
+| `include-f-ts`                  | `false`                       | whether the column `f_ts` of the destination (the timestamp of the materialization) is written |
 | `connect-timeout-ms`            | `10000`                       | the timeout of the connection                                                     |
 
 The options of the **PostgreSQL landing** (`cdc-sink-postgresql`) are the ones above, plus:
@@ -1748,7 +1758,7 @@ The options of the **Elasticsearch landing** (`cdc-sink-es`):
 | `password`           | —                       | the password of the credentials                                                      |
 | `index-pattern`      | `{db}.{table}`          | the name of the index of a table; the placeholders `{db}` and `{table}` are replaced |
 | `include-meta`       | `true`                  | whether the metadata of the change is added to the document (the object `__cdc`)     |
-| `include-f-ts`       | `false`                 | whether the column `f_ts` is written to the document                                 |
+| `include-f-ts`       | `false`                 | whether the column `f_ts` of the document (the timestamp of the materialization) is written |
 | `auto-create`        | `true`                  | whether an index that does not exist is created (with the mapping)                   |
 | `bulk-size`          | `500`                   | the number of actions of one bulk request                                            |
 | `decimal-handling`   | `scaled-float`          | how a decimal of the source is carried: `scaled-float` (a number of the scale of the column) or `string` (its digits, in a `keyword`) |

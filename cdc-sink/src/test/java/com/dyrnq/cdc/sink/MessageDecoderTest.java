@@ -3,6 +3,7 @@ package com.dyrnq.cdc.sink;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,7 +20,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import com.dyrnq.cdc.model.CdcHeaders;
+import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.mq.SchemaCodec;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 
@@ -244,6 +248,50 @@ class MessageDecoderTest {
 
         assertTrue(records.isEmpty(), "the poison message was not skipped: " + records.size());
         assertEquals(1, decoder.poisoned(), "the poison message was not counted");
+    }
+
+    @Test
+    @DisplayName("the timestamp of an older capture is brought into the current form")
+    void theTimestampOfAnOlderCaptureIsNormalized() throws Exception {
+        MessageDecoder decoder = decoder(null);
+
+        // The captures of the older versions wrote the timestamp of the materialization under
+        // the name f_ts, which a column of the source can have.
+        List<SinkRecord> records =
+                decoder.decode(List.of(message("{\"op\":0,\"row\":{\"id\":42,\"f_ts\":1700000000000}}")));
+
+        SinkRecord record = records.get(0);
+        assertNull(record.row().get("f_ts"), "the old name of the timestamp is still there");
+        assertEquals(1700000000000L, record.row().get("__cdc_f_ts"), "the timestamp was not moved");
+    }
+
+    @Test
+    @DisplayName("a column of the source named f_ts keeps its value")
+    void aColumnOfTheSourceNamedFtsKeepsItsValue() throws Exception {
+        MessageDecoder decoder = decoder(null);
+        TableSchemaInfo schema = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put(CdcHeaders.DB, "demo");
+        headers.put(CdcHeaders.TABLE, "t_order");
+        headers.put(CdcHeaders.TS, "1700000000000");
+        headers.put(CdcHeaders.SCHEMA, new SchemaCodec().encode(schema));
+        MqMessage message = new MqMessage(
+                "flink.demo.t_order",
+                "42",
+                "{\"op\":0,\"row\":{\"id\":42,\"f_ts\":1700000000123}}".getBytes(StandardCharsets.UTF_8),
+                headers);
+
+        List<SinkRecord> records = decoder.decode(List.of(message));
+
+        SinkRecord record = records.get(0);
+        assertEquals(
+                1700000000123L,
+                record.row().get("f_ts"),
+                "the value of the column of the source was replaced by the timestamp of the capture");
     }
 
     @Test

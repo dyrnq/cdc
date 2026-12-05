@@ -72,6 +72,15 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("counter", ColumnSchema.INT, 0, 0, 0, 0, true, false, true)),
             List.of("id"));
 
+    /**
+     * The schema of a table whose column is named f_ts.
+     */
+    private static final TableSchemaInfo FTS = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+            List.of("id"));
+
     static Stream<TestDatabases.Database> databases() {
         return TestDatabases.all().stream();
     }
@@ -115,7 +124,7 @@ class JdbcSinkLandingTest {
         row.put("name", name);
         row.put("amount", amount);
         row.put("created_at", createdAt);
-        row.put("f_ts", 1700000000000L);
+        row.put("__cdc_f_ts", 1700000000000L);
         return row;
     }
 
@@ -139,8 +148,8 @@ class JdbcSinkLandingTest {
     /**
      * The image of a row before a change.
      *
-     * <p>It carries no {@code f_ts}: it is the state of the row before the change, not a row of
-     * its own.
+     * <p>It carries no {@code __cdc_f_ts}: it is the state of the row before the change, not a row
+     * of its own.
      *
      * @param id        the identifier of the row
      * @param name      the name of the row
@@ -199,13 +208,36 @@ class JdbcSinkLandingTest {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", 1L);
         row.put("counter", 4294967295L);
-        row.put("f_ts", 1700000000000L);
+        row.put("__cdc_f_ts", 1700000000000L);
         try (JdbcSinkWriter writer = writer(database)) {
             writer.write(List.of(change(OpType.INSERT, "t_unsigned", row, UNSIGNED, "1")));
         }
         Object value = query(database, "SELECT counter FROM " + table(database, "t_unsigned"));
         assertNotNull(value, "the row is not in the destination");
         assertEquals(4294967295L, ((Number) value).longValue(), "the value of the unsigned int changed on the way");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a column of the source named f_ts keeps its value when it lands")
+    void aColumnNamedFtsKeepsItsValue(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The timestamp of the materialization travels under its technical name, so it never
+        // takes the place of a column of the source: the column named f_ts holds the value of
+        // the source, not the wall clock of the capture.
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1L);
+        row.put("f_ts", 1700000000123L);
+        row.put("__cdc_f_ts", 1700000000999L);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(OpType.INSERT, "t_fts", row, FTS, "1")));
+        }
+        Object value = query(database, "SELECT f_ts FROM " + table(database, "t_fts"));
+        assertNotNull(value, "the row is not in the destination");
+        assertEquals(
+                1700000000123L,
+                ((Number) value).longValue(),
+                "the value of the column of the source was replaced by the timestamp of the capture");
     }
 
     @ParameterizedTest(name = "{0}")

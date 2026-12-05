@@ -694,7 +694,7 @@ public class JdbcSinkWriter implements SinkWriter {
         Map<String, Object> row = action.record.row();
         int index = 1;
         for (WriteColumn column : action.plan.columns) {
-            Object value = column.technicalKey ? action.record.key() : row.get(column.name);
+            Object value = column.technicalKey ? action.record.key() : row.get(column.valueKey());
             binder.bind(statement, index, column.source, column.target, value);
             index++;
         }
@@ -775,16 +775,13 @@ public class JdbcSinkWriter implements SinkWriter {
         }
         List<ColumnSchema> columns = new ArrayList<>();
         for (ColumnSchema column : source.columns()) {
-            if (RowConstants.SYNC_TS.equals(column.name())) {
-                continue;
-            }
             columns.add(column);
         }
         List<String> keys = keyColumns(source);
         if (WritePlanner.isTechnical(keys)) {
             columns.add(WritePlanner.technicalColumn());
         }
-        if (options.includeFts()) {
+        if (options.includeFts() && WritePlanner.canWriteFts(source)) {
             columns.add(WritePlanner.ftsColumn());
         }
         String sql = dialect.createTableSql(dialect.qualifiedName(schema, table), columns, keys);
@@ -810,10 +807,10 @@ public class JdbcSinkWriter implements SinkWriter {
             LOG.info("The technical key column is missing in " + dest.qualifiedName() + ", it is added: " + sql);
             execute(conn, sql);
         }
-        if (options.includeFts() && dest.column(RowConstants.SYNC_TS) == null) {
+        if (options.includeFts() && WritePlanner.canWriteFts(source) && dest.column(WritePlanner.FTS_COLUMN) == null) {
             String sql = dialect.addColumnSql(dest.qualifiedName(), WritePlanner.ftsColumn());
-            LOG.info("The column " + RowConstants.SYNC_TS + " is missing in " + dest.qualifiedName() + ", it is added: "
-                    + sql);
+            LOG.info("The column " + WritePlanner.FTS_COLUMN + " is missing in " + dest.qualifiedName()
+                    + ", it is added: " + sql);
             execute(conn, sql);
         }
     }

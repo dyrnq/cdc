@@ -3,14 +3,17 @@ package com.dyrnq.cdc.sink;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.model.CdcHeaders;
 import com.dyrnq.cdc.model.MessageBody;
 import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.RowConstants;
 import com.dyrnq.cdc.model.TableSchemaInfo;
 import com.dyrnq.cdc.mq.JsonCodec;
 import com.dyrnq.cdc.spi.mq.MqMessage;
@@ -123,6 +126,7 @@ class MessageDecoder {
                     continue;
                 }
             }
+            TableSchemaInfo schema = schemaOf(message);
             records.add(new SinkRecord(
                     message.getTopic(),
                     message.getKey(),
@@ -131,12 +135,38 @@ class MessageDecoder {
                     table,
                     message.header(CdcHeaders.DDL),
                     tsOf(message),
-                    body.getRow(),
-                    schemaOf(message),
+                    normalize(body.getRow(), schema),
+                    schema,
                     body.getBefore(),
                     body.getBeforeKey()));
         }
         return records;
+    }
+
+    /**
+     * Brings the row of a message into the current form.
+     *
+     * <p>The captures of the older versions wrote the timestamp of the materialization under the
+     * name {@code f_ts}, which a column of the source can have: the value under that name is the
+     * timestamp only when the source has no column of that name. The value is then moved to the
+     * technical name, so that the landings have a single name to look for.
+     *
+     * @param row    the row of the message
+     * @param schema the schema of the table, {@code null} when the message carries none
+     * @return the row in the current form
+     */
+    static Map<String, Object> normalize(Map<String, Object> row, TableSchemaInfo schema) {
+        if (row == null || row.containsKey(RowConstants.SYNC_TS) || !row.containsKey(RowConstants.LEGACY_SYNC_TS)) {
+            return row;
+        }
+        if (schema != null && schema.column(RowConstants.LEGACY_SYNC_TS) != null) {
+            // the source has a column of that name: the value is the value of that column
+            return row;
+        }
+        Map<String, Object> normalized = new LinkedHashMap<>(row);
+        Object ts = normalized.remove(RowConstants.LEGACY_SYNC_TS);
+        normalized.put(RowConstants.SYNC_TS, ts);
+        return normalized;
     }
 
     /**

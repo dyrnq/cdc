@@ -12,7 +12,7 @@ import com.dyrnq.cdc.model.ColumnSchema;
 public final class WriteColumn {
 
     /**
-     * The name of the column.
+     * The name of the column of the destination.
      */
     public final String name;
 
@@ -33,15 +33,45 @@ public final class WriteColumn {
     public final boolean technicalKey;
 
     /**
+     * The key of the row that holds the value, {@code null} when the value is under the name of
+     * the column.
+     *
+     * <p>The two names differ for the column of the timestamp of the materialization: the value
+     * is under the technical name of the protocol, the column of the destination keeps the name
+     * it always had.
+     */
+    public final String valueKey;
+
+    /**
      * @param name        the name of the column
      * @param source      the schema of the column of the source
      * @param target      the schema of the column of the destination
      * @param technicalKey whether the value is the key of the message
      */
     public WriteColumn(String name, ColumnSchema source, ColumnSchema target, boolean technicalKey) {
+        this(name, source, target, technicalKey, null);
+    }
+
+    /**
+     * @param name        the name of the column
+     * @param source      the schema of the column of the source
+     * @param target      the schema of the column of the destination
+     * @param technicalKey whether the value is the key of the message
+     * @param valueKey    the key of the row that holds the value, {@code null} when the value is
+     *                    under the name of the column
+     */
+    public WriteColumn(String name, ColumnSchema source, ColumnSchema target, boolean technicalKey, String valueKey) {
         this.name = name;
         this.source = source;
         this.target = target;
         this.technicalKey = technicalKey;
+        this.valueKey = valueKey;
+    }
+
+    /**
+     * @return the key of the row that holds the value
+     */
+    public String valueKey() {
+        return valueKey == null ? name : valueKey;
     }
 }

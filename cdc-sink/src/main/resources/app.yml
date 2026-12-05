@@ -113,8 +113,8 @@ cdc:
       #                              default fail: the batch fails and is retried)
       #             batch-size      (the rows of one JDBC batch, default 500)
       #             auto-create     (whether a table that does not exist is created, default true)
-      #             include-f-ts    (whether the column f_ts of the CDC is written to the
-      #                              destination, default false)
+      #             include-f-ts    (whether the column f_ts of the destination (the timestamp
+      #                              of the materialization) is written, default false)
       #             connect-timeout-ms (the timeout of the connection, default 10000)
       #
       # postgresql: the options of the JDBC landing, plus:
@@ -128,8 +128,8 @@ cdc:
       #             index-pattern   (the name of the index of a table, default {db}.{table})
       #             include-meta    (whether the metadata of the change is added to the document,
       #                              default true)
-      #             include-f-ts    (whether the column f_ts of the CDC is written to the
-      #                              document, default false)
+      #             include-f-ts    (whether the column f_ts of the document (the timestamp of
+      #                              the materialization) is written, default false)
       #             auto-create     (whether an index that does not exist is created, default true)
       #             bulk-size       (the actions of one bulk request, default 500)
       #             timeout-ms      (the timeout of a request, default 30000)

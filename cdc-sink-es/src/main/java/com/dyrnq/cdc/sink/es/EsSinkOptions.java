@@ -44,6 +44,14 @@ public final class EsSinkOptions {
      */
     public static final String META_FIELD = "__cdc";
 
+    /**
+     * The name of the field that holds the timestamp of the materialization.
+     *
+     * <p>The value comes from the technical name of the protocol ({@code __cdc_f_ts}), so that a
+     * column of the source can be named {@code f_ts} without taking the place of the timestamp.
+     */
+    public static final String FTS_FIELD = "f_ts";
+
     private final List<String> hosts;
 
     private final String username;

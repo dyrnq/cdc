@@ -159,12 +159,94 @@ class WritePlannerTest {
         row.put("amount", new BigDecimal("1.00"));
         row.put("flag", Boolean.TRUE);
         row.put("f_ts", 1234L);
+        row.put("__cdc_f_ts", 1700000000000L);
         TableSchemaInfo schema = JdbcSinkWriter.infer(row);
-        assertEquals(4, schema.columns().size());
+        assertEquals(5, schema.columns().size());
         assertEquals(ColumnSchema.INT, schema.column("id").type());
         assertEquals(ColumnSchema.TEXT, schema.column("name").type());
         assertEquals(ColumnSchema.DECIMAL, schema.column("amount").type());
         assertEquals(ColumnSchema.TINYINT, schema.column("flag").type());
-        assertEquals(null, schema.column("f_ts"));
+        // a column of the source named f_ts is a column of the source
+        assertEquals(ColumnSchema.BIGINT, schema.column("f_ts").type());
+        // the technical name is not a column of the source
+        assertEquals(null, schema.column("__cdc_f_ts"));
+    }
+
+    @Test
+    @DisplayName("a column of the source named f_ts is written")
+    void aColumnOfTheSourceNamedFtsIsWritten() {
+        TableSchemaInfo source = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        DestTable target = new DestTable(
+                "demo",
+                "t_order",
+                "`demo`.`t_order`",
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"),
+                Set.of("id"));
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1L);
+        row.put("f_ts", 1700000000123L);
+        SinkRecord record =
+                new SinkRecord("flink.demo.t_order", "1", OpType.INSERT, "demo", "t_order", "", 1L, row, source);
+
+        WritePlan plan = planner().plan(record, source, target);
+
+        assertEquals(List.of("id", "f_ts"), plan.columnNames());
+    }
+
+    @Test
+    @DisplayName("the timestamp of the materialization is not written when the source has a column of that name")
+    void theTimestampIsNotWrittenWhenTheSourceHasThatColumn() {
+        TableSchemaInfo source = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        DestTable target = new DestTable(
+                "demo",
+                "t_order",
+                "`demo`.`t_order`",
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"),
+                Set.of("id"));
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", 1L);
+        row.put("f_ts", 1700000000123L);
+        row.put("__cdc_f_ts", 1700000000999L);
+        SinkRecord record =
+                new SinkRecord("flink.demo.t_order", "1", OpType.INSERT, "demo", "t_order", "", 1L, row, source);
+
+        WritePlan plan = planner("include-f-ts", "true").plan(record, source, target);
+
+        // the column of the source is the one that is written, the timestamp is not
+        assertEquals(List.of("id", "f_ts"), plan.columnNames());
+    }
+
+    @Test
+    @DisplayName("the value of the timestamp of the materialization is under its technical name")
+    void theValueOfTheTimestampIsUnderItsTechnicalName() {
+        DestTable target = new DestTable(
+                "demo",
+                "t_order",
+                "`demo`.`t_order`",
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"),
+                Set.of("id"));
+
+        WritePlan plan = planner("include-f-ts", "true").plan(record(), SOURCE, target);
+
+        WriteColumn column = plan.columns.get(plan.columns.size() - 1);
+        assertEquals("f_ts", column.name);
+        assertEquals("__cdc_f_ts", column.valueKey());
     }
 }

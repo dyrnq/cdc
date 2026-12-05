@@ -72,9 +72,9 @@ public final class EsDocuments {
     /**
      * The digest of the content of a row.
      *
-     * <p>The timestamp of the materialization ({@code f_ts}) is <b>not</b> part of the content:
-     * it is the moment the message was published, and it is different on every message. The
-     * identity of a row has to be the same for every message of that row, otherwise every
+     * <p>The timestamp of the materialization ({@code __cdc_f_ts}) is <b>not</b> part of the
+     * content: it is the moment the message was published, and it is different on every message.
+     * The identity of a row has to be the same for every message of that row, otherwise every
      * message of a row would land on a document of its own, and the document that an update
      * replaces could never be found.
      *
@@ -194,12 +194,20 @@ public final class EsDocuments {
         ObjectNode document = NODES.objectNode();
         TableSchemaInfo schema = record.schema();
         for (Map.Entry<String, Object> entry : record.row().entrySet()) {
-            if (!includeFts && RowConstants.SYNC_TS.equals(entry.getKey())) {
+            String key = entry.getKey();
+            boolean technical = RowConstants.SYNC_TS.equals(key) && !declares(schema, RowConstants.SYNC_TS);
+            if (technical && !includeFts) {
                 continue;
             }
-            ColumnSchema column = schema == null ? null : schema.column(entry.getKey());
-            EsField field = fields == null ? null : fields.get(entry.getKey());
-            document.set(entry.getKey(), value(column, entry.getValue(), field));
+            if (technical && declares(schema, EsSinkOptions.FTS_FIELD)) {
+                // The source has a column of that name: that column is the one that is written
+                // (it holds the value of the source), the timestamp is not written.
+                continue;
+            }
+            String name = technical ? EsSinkOptions.FTS_FIELD : key;
+            ColumnSchema column = schema == null ? null : schema.column(key);
+            EsField field = fields == null ? null : fields.get(name);
+            document.set(name, value(column, entry.getValue(), field));
         }
         if (includeMeta) {
             ObjectNode meta = document.putObject(EsSinkOptions.META_FIELD);
@@ -211,6 +219,17 @@ public final class EsDocuments {
             meta.put("key", record.key() == null ? "" : record.key());
         }
         return document;
+    }
+
+    /**
+     * Whether the schema of the source declares a column of that name.
+     *
+     * @param schema the schema of the source, {@code null} when it is not known
+     * @param name   the name of the column
+     * @return whether the source has such a column
+     */
+    private static boolean declares(TableSchemaInfo schema, String name) {
+        return schema != null && schema.column(name) != null;
     }
 
     /**

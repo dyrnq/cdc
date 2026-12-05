@@ -25,13 +25,13 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * Message encoder/decoder.
  *
  * <p>Produces the body of the wire contract:
- * <pre>{@code {"op":2,"row":{"id":1,"order_no":"A001","f_ts":1700000000000}}}</pre>
+ * <pre>{@code {"op":2,"row":{"id":1,"order_no":"A001","__cdc_f_ts":1700000000000}}}</pre>
  *
  * <p>Jackson's tree model is used instead of serializing the POJO directly, so that the
  * following can be controlled precisely:
  * <ul>
  *     <li>the key order ({@code op} comes first, {@code row} second; inside a row the
- *         column order equals the table column order, with {@code f_ts} last);</li>
+ *         column order equals the table column order, with {@code __cdc_f_ts} last);</li>
  *     <li>{@code BigDecimal} is written as an exact decimal, scientific notation is forbidden
  *         (requires {@code JsonNodeFactory.withExactBigDecimals(true)} +
  *          {@code JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN}).</li>
@@ -114,8 +114,12 @@ public class JsonCodec {
         if (record.getRow() != null) {
             row.putAll(record.getRow());
         }
-        // f_ts is always the last key, it denotes the materialization timestamp
-        row.put(RowConstants.SYNC_TS, System.currentTimeMillis());
+        // The timestamp of the materialization is the last key of the row. It has a technical
+        // name, so that it never takes the place of a column of the source: a column of the
+        // source can be named f_ts, and its value is the value of the source.
+        if (!row.containsKey(RowConstants.SYNC_TS)) {
+            row.put(RowConstants.SYNC_TS, System.currentTimeMillis());
+        }
 
         MessageBody body = new MessageBody(record.getOp().code(), row, record.getBefore(), record.getBeforeKey());
 

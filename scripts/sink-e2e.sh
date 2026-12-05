@@ -1168,7 +1168,7 @@ fi
 # a value that is longer than the column of the destination (VARCHAR(64))
 LONG_VALUE=$(python3 -c "print('x' * 200)")
 NOW_MS=$(date +%s)000
-BAD_BODY="{\"op\":0,\"row\":{\"id\":900001,\"order_no\":\"SINK-BAD\",\"amount\":0,\"qty\":0,\"note\":\"$LONG_VALUE\",\"f_ts\":$NOW_MS}}"
+BAD_BODY="{\"op\":0,\"row\":{\"id\":900001,\"order_no\":\"SINK-BAD\",\"amount\":0,\"qty\":0,\"note\":\"$LONG_VALUE\",\"__cdc_f_ts\":$NOW_MS}}"
 BAD_ID=$(redis_xadd_keyed "$REDIS_PREFIX$MAIN_TOPIC" "SINK-BAD-900001" "$BAD_BODY" \
   "cdc.db=$DB" "cdc.table=$TABLE" "cdc.ts=$NOW_MS" "cdc.schema=$SOURCE_SCHEMA")
 if [ -n "$BAD_ID" ]; then

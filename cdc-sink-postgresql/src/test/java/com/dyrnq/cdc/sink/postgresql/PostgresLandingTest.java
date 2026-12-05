@@ -84,7 +84,7 @@ class PostgresLandingTest {
         row.put("name", name);
         row.put("amount", "10.50");
         row.put("created_at", "2024-01-15T10:20:30.123Z");
-        row.put("f_ts", 1700000000000L);
+        row.put("__cdc_f_ts", 1700000000000L);
         return row;
     }
 
@@ -207,6 +207,61 @@ class PostgresLandingTest {
         }
         assertEquals(3, count("t_event"));
         assertEquals("2", query("SELECT __cdc_key FROM \"" + SCHEMA + "\".\"t_event\" WHERE id = 2"));
+    }
+
+    @Test
+    @DisplayName("a column of the source named f_ts keeps its value in the fast path")
+    void aColumnOfTheSourceNamedFtsKeepsItsValue() throws Exception {
+        assumeAvailable();
+        // The fast path (COPY) has to write the same values as the ordinary path: the value of
+        // the column of the source, not the wall clock of the capture.
+        TableSchemaInfo source = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+                List.of("id"));
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", i);
+            row.put("f_ts", 1700000000123L);
+            row.put("__cdc_f_ts", 1700000000999L);
+            batch.add(new SinkRecord(
+                    "flink.demo.t_fts",
+                    String.valueOf(i),
+                    OpType.INSERT,
+                    "demo",
+                    "t_fts",
+                    "",
+                    1700000000000L,
+                    row,
+                    source));
+        }
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(batch);
+        }
+        assertEquals(3, count("t_fts"));
+        Object value = query("SELECT f_ts FROM \"" + SCHEMA + "\".\"t_fts\" WHERE id = 2");
+        assertEquals(
+                1700000000123L,
+                ((Number) value).longValue(),
+                "the value of the column of the source was replaced by the timestamp of the capture");
+    }
+
+    @Test
+    @DisplayName("the timestamp of the materialization is written in the fast path")
+    void theTimestampIsWrittenInTheFastPath() throws Exception {
+        assumeAvailable();
+        List<SinkRecord> batch = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            batch.add(change(OpType.INSERT, "t_order", row(i, "name " + i), String.valueOf(i)));
+        }
+        try (PostgresSinkWriter writer = writer("include-f-ts", "true")) {
+            writer.write(batch);
+        }
+        Object value = query("SELECT f_ts FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 2");
+        assertEquals(
+                1700000000000L, ((Number) value).longValue(), "the timestamp of the materialization was not written");
     }
 
     @Test

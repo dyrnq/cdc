@@ -43,7 +43,7 @@ class DeadLetterFailureTest {
         headers.put(CdcHeaders.DB, "demo");
         headers.put(CdcHeaders.TABLE, "t_order");
         headers.put(CdcHeaders.TS, "1700000000000");
-        String body = "{\"op\":0,\"row\":{\"id\":" + key + ",\"f_ts\":1700000000000}}";
+        String body = "{\"op\":0,\"row\":{\"id\":" + key + ",\"__cdc_f_ts\":1700000000000}}";
         return new MqMessage("flink.demo.t_order", key, body.getBytes(StandardCharsets.UTF_8), headers);
     }
 
