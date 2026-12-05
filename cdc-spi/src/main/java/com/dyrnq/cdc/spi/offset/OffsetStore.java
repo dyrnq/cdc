@@ -92,6 +92,21 @@ public interface OffsetStore extends Closeable {
     }
 
     /**
+     * The fencing token of the term that is <b>stored</b> right now.
+     *
+     * <p>It is the token of the storage and not the token of this process: a standby reads it and
+     * sees the term of the leader it waits for. A token of 0 means that the storage holds no term
+     * yet (or that the storage does not use one, like the local file).
+     *
+     * <p>It is read from the storage, so it may fail: a storage that cannot be reached throws.
+     *
+     * @return the token of the current term of the storage
+     */
+    default long currentEpoch() {
+        return 0L;
+    }
+
+    /**
      * Whether the storage is shared by all the replicas of the same job.
      *
      * <p>The HA mode requires a shared storage: a standby that takes over has to see the offset of

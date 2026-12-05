@@ -113,7 +113,10 @@ public class JdbcLeaderElector implements LeaderElector {
             this.leader = acquired;
             if (acquired) {
                 this.sessionId = dialect().sessionId(c);
-                LOG.info("Acquired the lock " + lockName);
+                // The lock is taken: the capture takes over (it reads the offset of the storage
+                // and it connects to the source). The leadership is acquired when the term of
+                // the storage is taken, and the capture says so then.
+                LOG.info("The lock of the election was taken: " + lockName + ", the capture takes over");
             } else {
                 this.sessionId = "";
             }

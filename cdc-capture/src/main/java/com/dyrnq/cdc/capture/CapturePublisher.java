@@ -119,6 +119,14 @@ public class CapturePublisher implements Runnable {
     private volatile String lastOffsetDesc = "";
 
     /**
+     * The moment of the last successful delivery (epoch millis).
+     *
+     * <p>It tells an idle capture from a stuck one: the operator sees that nothing was delivered
+     * for a while, and the reason is in the counters (the queue, the failures).
+     */
+    private volatile long lastDeliveryAt = 0;
+
+    /**
      * The moment the last progress line was written (epoch millis).
      */
     private volatile long lastProgressTs = System.currentTimeMillis();
@@ -248,6 +256,7 @@ public class CapturePublisher implements Runnable {
                 producer.flush();
                 published.addAndGet(batch.size());
                 lastError = null;
+                this.lastDeliveryAt = System.currentTimeMillis();
                 if (batch.resumeOffset() != null) {
                     this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
                             + batch.resumeOffset().getPosition();
@@ -337,6 +346,7 @@ public class CapturePublisher implements Runnable {
                 }
                 producer.flush();
                 published.addAndGet(batch.size());
+                this.lastDeliveryAt = System.currentTimeMillis();
                 if (batch.resumeOffset() != null) {
                     this.lastOffsetDesc = batch.resumeOffset().getFile() + ":"
                             + batch.resumeOffset().getPosition();
@@ -457,5 +467,24 @@ public class CapturePublisher implements Runnable {
      */
     public boolean isFenced() {
         return fenced;
+    }
+
+    /**
+     * The offset of the last delivered batch.
+     *
+     * @return the offset, or {@code null} when nothing was delivered yet
+     */
+    public String lastOffset() {
+        String offset = this.lastOffsetDesc;
+        return offset == null || offset.isEmpty() ? null : offset;
+    }
+
+    /**
+     * The moment of the last successful delivery (epoch millis).
+     *
+     * @return the moment, or 0 when nothing was delivered yet
+     */
+    public long lastDeliveryAt() {
+        return lastDeliveryAt;
     }
 }

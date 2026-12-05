@@ -178,6 +178,27 @@ class ZkOffsetStoreTest {
     }
 
     @Test
+    @DisplayName("the term that is stored is visible to the other replicas")
+    void theStoredTermIsVisibleToTheOtherReplicas() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            // no term has been started yet
+            assertEquals(0L, store.currentEpoch());
+            assertEquals(1L, store.beginTerm());
+            assertEquals(1L, store.currentEpoch());
+
+            // the other replica of the same source sees the term that is stored
+            try (ZkOffsetStore standby = store()) {
+                assertEquals(1L, standby.currentEpoch(), "the standby does not see the term of the leader");
+                assertEquals(2L, standby.beginTerm());
+                assertEquals(2L, standby.currentEpoch());
+            }
+            assertEquals(2L, store.currentEpoch(), "the leader does not see the term that took over");
+        }
+    }
+
+    @Test
     @DisplayName("the offset survives the start of a new term")
     void beginTermKeepsTheOffset() {
         Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");

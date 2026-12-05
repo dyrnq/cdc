@@ -165,4 +165,21 @@ class SinkReadinessTest {
             service.stop();
         }
     }
+
+    @Test
+    @DisplayName("the status tells the moment of the last landing")
+    void theStatusTellsTheLastLanding(@TempDir Path dir) throws Exception {
+        FakeMqProvider.messages(List.of(message("1")));
+        SinkService service = service(dir);
+        try {
+            service.startConsuming();
+
+            await(() -> (Long) service.status().get("lastLandedAt") > 0L);
+
+            Map<String, Object> status = service.status();
+            assertTrue((Long) status.get("lastLandedAt") > 0L, "the status does not say when the sink landed");
+        } finally {
+            service.stop();
+        }
+    }
 }

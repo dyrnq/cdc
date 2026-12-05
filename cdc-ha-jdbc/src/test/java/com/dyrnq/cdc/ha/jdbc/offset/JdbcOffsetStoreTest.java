@@ -118,6 +118,29 @@ class JdbcOffsetStoreTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
+    @DisplayName("the term that is stored is visible to the other replicas")
+    void theStoredTermIsVisibleToTheOtherReplicas(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        // no term has been started yet
+        assertEquals(0L, store.currentEpoch());
+
+        assertEquals(1L, store.beginTerm());
+        assertEquals(1L, store.currentEpoch());
+
+        // another replica takes over: the token moves on, and the standby sees the token of the
+        // leader it waits for
+        JdbcOffsetStore standby = store(database);
+        assertEquals(1L, standby.currentEpoch());
+        assertEquals(2L, standby.beginTerm());
+        assertEquals(2L, standby.currentEpoch());
+        assertEquals(2L, store.currentEpoch());
+        store.close();
+        standby.close();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
     @DisplayName("the offset survives a round trip")
     void theOffsetSurvivesARoundTrip(TestDatabases.Database database) {
         assumeAvailable(database);

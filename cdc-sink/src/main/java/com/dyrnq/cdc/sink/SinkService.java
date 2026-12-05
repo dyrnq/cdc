@@ -172,6 +172,15 @@ public class SinkService implements LifecycleBean {
      */
     private volatile String landingError = "";
 
+    /**
+     * The moment of the last successful landing (epoch millis).
+     *
+     * <p>It tells a sink that has nothing to land from a sink that is stuck: the operator sees
+     * that nothing landed for a while, and the reason is in the counters (the failures) and in
+     * the landing error.
+     */
+    private volatile long lastLandedAt = 0;
+
     private volatile String lastSummary = "";
 
     /**
@@ -539,6 +548,7 @@ public class SinkService implements LifecycleBean {
                 // the landing works: the sink is ready again
                 this.landingReady.set(true);
                 this.landingError = "";
+                this.lastLandedAt = System.currentTimeMillis();
                 return LandOutcome.LANDED;
             } catch (NonRetryableException e) {
                 boolean skipped = false;
@@ -874,6 +884,9 @@ public class SinkService implements LifecycleBean {
 
         out.put("last", lastSummary);
         out.put("lastError", lastError);
+        // The moment of the last landing: it tells a sink that has nothing to land from a sink
+        // that is stuck.
+        out.put("lastLandedAt", lastLandedAt);
         out.put("lastPoison", d == null ? "" : d.lastPoison());
         out.put("lastSkipped", lastSkipped);
         out.put("spi", spiStatus());

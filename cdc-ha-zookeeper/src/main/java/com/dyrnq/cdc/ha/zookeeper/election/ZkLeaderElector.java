@@ -141,7 +141,11 @@ public class ZkLeaderElector implements LeaderElector {
             boolean acquired = isLowest(children, name(node));
             this.leader = acquired;
             if (acquired) {
-                LOG.info("Acquired the leadership of " + electionPath + " (the candidate " + name(node) + ")");
+                // The lock is taken: the capture takes over (it reads the offset of the storage
+                // and it connects to the source). The leadership is acquired when the term of
+                // the storage is taken, and the capture says so then.
+                LOG.info("The lock of the election was taken: " + electionPath + " (the candidate " + name(node)
+                        + "), the capture takes over");
             }
             return acquired;
         } catch (ZkAclException e) {

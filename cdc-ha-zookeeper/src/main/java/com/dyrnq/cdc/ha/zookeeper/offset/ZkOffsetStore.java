@@ -501,6 +501,27 @@ public class ZkOffsetStore implements OffsetStore {
     }
 
     /**
+     * The token of the term that is stored right now.
+     *
+     * <p>It is the token of the znode of the term, not the token of this process: a standby reads
+     * it and sees the term of the leader it waits for.
+     *
+     * @return the token of the stored term (0 when the storage holds no term)
+     */
+    @Override
+    public long currentEpoch() {
+        try {
+            byte[] data = client.getData().forPath(termPath);
+            return readEpoch(data);
+        } catch (KeeperException.NoNodeException e) {
+            // the znode of the term does not exist yet: no term has been started
+            return 0L;
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * @return the identity of the stream this store belongs to
      */
     public String sourceId() {

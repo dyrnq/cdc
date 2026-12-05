@@ -1024,6 +1024,10 @@ the log says what has to be repaired and the delivery stops (the batch is replay
 leader, once the storage is repaired). To start over from the beginning, the record of the term
 has to be emptied as well — the window that was lost is lost then.
 
+The token that is stored is visible in `/status` (`ha.storedEpoch`), next to the token of the
+process itself (`ha.epoch`). The two tell a lot apart: a standby has no token of its own (`0`),
+and a storage that was reset has no token either, while the capture that reads it still holds one.
+
 The term is taken **only when the leadership is still held**. The resolution of the start position
 takes a while (the source is queried, the storage is read), and the leadership can be lost in the
 middle of it. A process that lost it does not take the term: the epoch it would write is the
@@ -1270,14 +1274,42 @@ The role of a replica is visible in `/status`:
 "ha": {
   "enabled": true,
   "role": "leader",
+  "phase": "capturing",
   "streamId": "10.0.0.9:3306",
   "lockName": "cdc-capture:10.0.0.9:3306",
   "elector": "jdbc",
   "auto": true,
   "offsetStore": "jdbc",
-  "epoch": 7
+  "epoch": 7,
+  "storedEpoch": 7,
+  "roleSince": 1767225600000,
+  "lastElectionAt": 1767225600000,
+  "lastElectionError": null,
+  "electionAttempts": 3,
+  "takeoverFailures": 0,
+  "takeoverError": null
 }
 ```
+
+The **role** alone does not say enough: a standby that waits for the leader and a standby whose
+takeover keeps failing are both a standby. The **phase** tells them apart:
+
+| Phase         | What it means                                                                      |
+| ------------- | ---------------------------------------------------------------------------------- |
+| `waiting`     | the replica waits for the leader (or the takeover has not started yet)              |
+| `taking-over` | the replica holds the lock and takes over: it reads the offset and connects         |
+| `capturing`   | the replica captures and delivers                                                 |
+| `fenced`      | the write of the offset was refused: another leader has taken over                 |
+
+The **epoch** is the token of this process (`0` for a standby that has not taken a term yet) and
+the **storedEpoch** is the token that is in the shared storage: it is the term of the leader, and
+it tells a storage that holds a term from a storage that was emptied behind the back of the
+capture. The **storedOffset** (at the top level of `/status`) is the position of the stream as
+every replica of the job sees it, next to the **lastOffset** — the position as this process sees
+it, and the **lastDeliveryAt** — the moment of the last delivery (it tells an idle capture from
+a stuck one). The **roleSince**, **lastElectionAt**, **lastElectionError** and
+**electionAttempts** say when the role changed, when the election was tried the last time, how
+often it was tried and why it failed the last time.
 
 The readiness follows the role: a **standby** waits for the leader, so it is ready (an
 orchestrator that restarts a standby would restart it for ever). A replica whose takeover keeps
@@ -2201,7 +2233,7 @@ capture (default 8090):
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health`            | liveness probe                                                                                                             |
 | `GET /ready`             | readiness probe: **200** when the capture can do its work, **503** when it cannot (the reason is in `reason`)              |
-| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, `ha.role` (leader / standby), `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
+| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, the last delivered offset (`lastOffset`) and the moment of the last delivery (`lastDeliveryAt`), the offset that is stored in the shared storage (`storedOffset`), `ha.role` (leader / standby), `ha.phase` (waiting / taking-over / capturing / fenced), `ha.storedEpoch`, `ha.roleSince`, `ha.lastElectionAt`, `ha.lastElectionError`, `ha.electionAttempts`, `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
 | `POST /pause`            | pause publishing (queue full → the binlog thread blocks → the binlog piles up on the source database, **no data is lost**) |
 | `POST /resume`           | resume publishing                                                                                                          |
 | `POST /reload-schema`    | invalidate the whole table schema cache                                                                                    |
@@ -2213,7 +2245,7 @@ sink (default 8091):
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /health`  | liveness probe                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `GET /ready`   | readiness probe: **200** when the sink can land what it polls, **503** when it cannot (the reason is in `reason`)                                                                                                                                                                                                                                                                                                                                                                                              |
-| `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded, `decodeFailures`, the batches that waited for an operator, `skipped`, the changes that could not be landed and were put aside, and `deadLetterFailures`, the writes to the dead letter that failed), the last message, the last poison message (`lastPoison`), the last change that was put aside (`lastSkipped`), the landing in use (`sink.type`), whether the landing is up (`landingReady`) and the reason it is not (`landingError`), and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
+| `GET /status`  | the subscribed topics, the poll/process/failure counters (plus `poisoned`, the messages that could not be decoded, `decodeFailures`, the batches that waited for an operator, `skipped`, the changes that could not be landed and were put aside, and `deadLetterFailures`, the writes to the dead letter that failed), the last message, the moment of the last landing (`lastLandedAt` — it tells an idle sink from a stuck one), the last poison message (`lastPoison`), the last change that was put aside (`lastSkipped`), the landing in use (`sink.type`), whether the landing is up (`landingReady`) and the reason it is not (`landingError`), and the implementations on the classpath (`spi.messageQueues`, `spi.sinks`)                                                                                                                                                            |
 | `GET /offsets` | the progress of the consumer group: `committed` (the offsets of the partitions — Kafka goes through the AdminClient, the Redis Streams have no offset at all, so they return nothing instead of a number that only looks like one), `positions` (the position of the group per topic: the id of the last acknowledged entry for the Redis Streams, `partition:offset` for Kafka, `queueId:offset` for RocketMQ) and `pending` (the messages that were delivered but not acknowledged yet, the window that a crash would replay). The read waits at most 10s for the broker: when the broker does not answer, the endpoint answers with an empty map and an `error` field instead of hanging|
 | `POST /pause`  | pause consuming (nothing is polled and no offset is committed while paused; the batch that has been polled but not processed is kept and is processed after the resume). **Pausing for longer than Kafka's `max.poll.interval.ms` (10 minutes) gets you kicked out of the consumer group and triggers a rebalance**, you rejoin after the resume and duplicate consumption may occur in the meantime (it does not affect correctness, only duplicates) |
 | `POST /resume` | resume consuming                                                                                                                                                                                                                                                                                                                                                                                                                                       |

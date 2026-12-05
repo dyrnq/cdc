@@ -405,6 +405,26 @@ public class JdbcOffsetStore implements OffsetStore {
     }
 
     /**
+     * The token of the term that is stored right now.
+     *
+     * <p>It is the token of the table of the terms, not the token of this process: a standby reads
+     * it and sees the term of the leader it waits for.
+     *
+     * @return the token of the stored term (0 when the storage holds no term)
+     */
+    @Override
+    public long currentEpoch() {
+        // The table of the terms may not exist yet (the first term creates it): then there is no
+        // term, and the answer is "none" instead of a failure.
+        ensureTables();
+        try {
+            return readTermEpoch();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * @return the identity of the stream this store belongs to
      */
     public String sourceId() {

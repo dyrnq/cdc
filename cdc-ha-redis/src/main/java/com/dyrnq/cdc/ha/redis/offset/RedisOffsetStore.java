@@ -459,6 +459,31 @@ public class RedisOffsetStore implements OffsetStore {
     }
 
     /**
+     * The token of the term that is stored right now.
+     *
+     * <p>It is the token of the key of the term, not the token of this process: a standby reads it
+     * and sees the term of the leader it waits for.
+     *
+     * @return the token of the stored term (0 when the storage holds no term)
+     */
+    @Override
+    public long currentEpoch() {
+        try (Jedis jedis = pool.getResource()) {
+            String value = jedis.get(termKey);
+            if (value == null || value.isBlank()) {
+                return 0L;
+            }
+            try {
+                return Long.parseLong(value.trim());
+            } catch (NumberFormatException e) {
+                return 0L;
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to read the term of " + sourceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * @return the identity of the stream this store belongs to
      */
     public String sourceId() {

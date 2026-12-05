@@ -169,8 +169,6 @@ public class CaptureService implements LifecycleBean {
 
     private volatile Thread haHeartbeatThread;
 
-    private volatile BinlogOffset lastOffset;
-
     private volatile String startOffsetDesc = "";
 
     private volatile String sourceId = "";
@@ -178,6 +176,37 @@ public class CaptureService implements LifecycleBean {
     private volatile String lockName = "";
 
     private volatile boolean leader = false;
+
+    /**
+     * What this process is doing right now.
+     *
+     * <p>The role says whether the process is the leader or a standby; the phase says what it is
+     * doing with that role (it waits for the leader, it takes over, it captures, or it lost the
+     * leadership).
+     */
+    private volatile CapturePhase phase = CapturePhase.WAITING;
+
+    /**
+     * The moment the role changed (epoch millis): the moment the process became the leader, or
+     * the moment it went back to standby.
+     */
+    private volatile long roleSince = System.currentTimeMillis();
+
+    /**
+     * The moment of the last election attempt (epoch millis).
+     */
+    private volatile long lastElectionAt = 0;
+
+    /**
+     * The reason of the last failure of the election itself (the lock could not be taken, the
+     * election could not be verified).
+     */
+    private volatile String lastElectionError = "";
+
+    /**
+     * The number of the election attempts.
+     */
+    private final AtomicLong electionAttempts = new AtomicLong();
 
     /**
      * The takeovers that failed in a row.
@@ -223,6 +252,18 @@ public class CaptureService implements LifecycleBean {
      */
     void markStarted() {
         this.running.set(true);
+    }
+
+    /**
+     * Sets the offset storage of the capture.
+     *
+     * <p>The capture creates the storage itself when it starts; a test sets it, because the
+     * application is not started in a test.
+     *
+     * @param store the storage
+     */
+    void setOffsetStore(OffsetStore store) {
+        this.offsetStore = store;
     }
 
     /**
@@ -370,16 +411,26 @@ public class CaptureService implements LifecycleBean {
                         continue;
                     }
                     sleepQuietly(config.ha.leaseCheckInterval);
-                } else if (election.tryAcquire()) {
-                    becomeLeader();
                 } else {
-                    // Another leader holds the lock: this process is a standby and it waits for
-                    // the leader, which is what it is supposed to do. The takeovers that failed
-                    // before are forgotten: they are not the state of this process any more.
-                    forgetTheTakeoverFailures();
-                    sleepQuietly(config.ha.retryInterval);
+                    // Every attempt of the election is counted and dated: the operator has to see
+                    // that the process tries, and when it tried for the last time.
+                    noteTheElectionAttempt();
+                    if (election.tryAcquire()) {
+                        becomeLeader();
+                    } else {
+                        // Another leader holds the lock: this process is a standby and it waits for
+                        // the leader, which is what it is supposed to do. The takeovers that failed
+                        // before are forgotten: they are not the state of this process any more.
+                        this.phase = CapturePhase.WAITING;
+                        forgetTheTakeoverFailures();
+                        sleepQuietly(config.ha.retryInterval);
+                    }
                 }
             } catch (Exception e) {
+                // The election itself failed (the lock could not be taken, the election could not
+                // be verified): the reason is kept, so that the status does not look like a
+                // standby that simply waits.
+                noteTheElectionFailure(e);
                 LOG.log(Level.WARNING, "Error in the election loop: " + e.getMessage(), e);
                 sleepQuietly(config.ha.retryInterval);
             }
@@ -460,6 +511,10 @@ public class CaptureService implements LifecycleBean {
             election.release();
             return;
         }
+        // The lock is taken: the capture takes over (it reads the offset of the storage and it
+        // connects to the source). The phase says so, so that the status does not look like a
+        // standby that waits for the leader.
+        noteTheTakeoverStarted();
         try {
             MySqlSourceConfig sourceConfig = config.toSourceConfig();
             // The offset is read before the term is started: a storage that holds a broken offset
@@ -483,6 +538,7 @@ public class CaptureService implements LifecycleBean {
             if (!stillLeader()) {
                 LOG.warning("The leadership was lost while the capture was taking over: the capture stays in standby");
                 this.leader = false;
+                noteTheLeadershipLost();
                 rollbackPipeline();
                 election.release();
                 // Another leader holds the lock: the takeover did not fail, it was lost.
@@ -490,17 +546,23 @@ public class CaptureService implements LifecycleBean {
                 return;
             }
             this.leader = true;
+            this.roleSince = System.currentTimeMillis();
             // The takeover succeeded: the failures of the attempts before do not describe this
             // process any more (it may become a standby again later).
             forgetTheTakeoverFailures();
-            startPipeline(sourceConfig);
+            // The term is taken: the leadership is really acquired now. The log says so before
+            // the pipeline comes up (that takes a while), so that the log of the election (the
+            // lock was taken) and the log of the leadership (the term is taken) do not tell the
+            // same thing twice.
             LOG.info("Acquired the leadership: lock=" + lockName + " epoch=" + epoch + " start offset="
                     + startOffsetDesc);
+            startPipeline(sourceConfig);
         } catch (LeadershipLostException e) {
             // The leadership was lost while the position was resolved: the term of the shared
             // storage was not taken, so the leader that took over keeps its fencing token.
             LOG.info("The leadership was lost while the capture was taking over: the capture stays in standby");
             this.leader = false;
+            noteTheLeadershipLost();
             rollbackPipeline();
             election.release();
             // Another leader holds the lock: the takeover did not fail, it was lost.
@@ -511,6 +573,7 @@ public class CaptureService implements LifecycleBean {
             // token would have fenced that leader out.
             LOG.info("The leadership was lost while the capture was taking over: the capture stays in standby");
             this.leader = false;
+            noteTheLeadershipLost();
             rollbackPipeline();
             election.release();
             // Another leader holds the lock: the takeover did not fail, it was lost.
@@ -562,6 +625,50 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
+     * Notes that the capture takes over: it holds the lock of the election, it reads the offset
+     * of the storage and it connects to the source.
+     */
+    void noteTheTakeoverStarted() {
+        this.phase = CapturePhase.TAKING_OVER;
+    }
+
+    /**
+     * Notes that the capture captures: the pipeline is up.
+     */
+    void noteTheCaptureStarted() {
+        this.phase = CapturePhase.CAPTURING;
+    }
+
+    /**
+     * Notes that the leadership is lost: the capture does not capture any more.
+     */
+    void noteTheLeadershipLost() {
+        this.phase = CapturePhase.FENCED;
+        this.roleSince = System.currentTimeMillis();
+    }
+
+    /**
+     * Notes an attempt of the election.
+     *
+     * <p>The attempts are counted and dated: the operator has to see that the process tries, and
+     * when it tried for the last time.
+     */
+    void noteTheElectionAttempt() {
+        this.electionAttempts.incrementAndGet();
+        this.lastElectionAt = System.currentTimeMillis();
+    }
+
+    /**
+     * Notes that the election itself failed (the lock could not be taken, the election could not
+     * be verified).
+     *
+     * @param failure the reason of the failure
+     */
+    void noteTheElectionFailure(Exception failure) {
+        this.lastElectionError = String.valueOf(failure.getMessage());
+    }
+
+    /**
      * Forgets the failures of the takeovers.
      *
      * <p>Another leader holds the lock: this process is a standby and it waits for the leader.
@@ -588,6 +695,9 @@ public class CaptureService implements LifecycleBean {
      */
     private void becomeStandby() {
         this.leader = false;
+        // The leadership is lost: the process does not capture any more. The phase says so until
+        // the election loop tries again (it waits for the leader, or it takes over).
+        noteTheLeadershipLost();
         rollbackPipeline();
         election.release();
         LOG.info("Back to standby");
@@ -650,6 +760,8 @@ public class CaptureService implements LifecycleBean {
             rollbackPipeline();
             throw e;
         }
+        // The pipeline is up: the capture captures.
+        noteTheCaptureStarted();
         LOG.info("capture started: " + sourceConfig.getHost() + ":" + sourceConfig.getPort()
                 + " stream=" + sourceId
                 + " serverId=" + sourceConfig.getServerId()
@@ -1004,7 +1116,6 @@ public class CaptureService implements LifecycleBean {
                 s.router().lastPosition(),
                 s.router().executedGtidSet(),
                 s.router().lastEventTs());
-        this.lastOffset = offset;
         return offset;
     }
 
@@ -2069,13 +2180,64 @@ public class CaptureService implements LifecycleBean {
             out.put("published", p.publishedCount());
             out.put("publishFailures", p.failureCount());
         }
-        BinlogOffset offset = this.lastOffset;
-        if (offset != null) {
-            out.put("lastOffset", offset.toString());
-        }
-        out.put("ha", haStatus());
+        // The offset of the last batch this process delivered: it is the position of the stream
+        // as this process sees it. A process that delivered nothing (a standby) does not own a
+        // position any more, and it says so (the offset is null).
+        out.put("lastOffset", p == null ? null : p.lastOffset());
+        // The moment of the last delivery: it tells an idle capture from a stuck one.
+        out.put("lastDeliveryAt", p == null ? 0L : p.lastDeliveryAt());
+        // The offset that is stored in the offset storage: it is the position of the stream as
+        // every replica of the job sees it (the leader writes it, the standby reads it).
+        Map<String, Object> stored = storedOffsetStatus();
+        out.putAll(stored);
+        out.put("ha", haStatus(stored));
         out.put("spi", spiStatus());
         return out;
+    }
+
+    /**
+     * The offset and the term that are stored in the offset storage.
+     *
+     * <p>The storage is read on every call: it is the only place where the position of the stream
+     * and the term of the leader are known. A storage that cannot be read does not break the
+     * status: the reason is in the answer.
+     *
+     * @return the status of the storage
+     */
+    private Map<String, Object> storedOffsetStatus() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        OffsetStore store = this.offsetStore;
+        if (store == null) {
+            out.put("storedOffset", null);
+            out.put("storedEpoch", 0L);
+            return out;
+        }
+        try {
+            BinlogOffset stored = store.load();
+            out.put("storedOffset", describe(stored));
+        } catch (Exception e) {
+            // The storage holds a record that cannot be used (or it cannot be reached): the
+            // status says so instead of pretending that there is no offset.
+            out.put("storedOffset", null);
+            out.put("storedOffsetError", String.valueOf(e.getMessage()));
+        }
+        try {
+            out.put("storedEpoch", store.currentEpoch());
+        } catch (Exception e) {
+            out.put("storedEpoch", 0L);
+            out.put("storedEpochError", String.valueOf(e.getMessage()));
+        }
+        return out;
+    }
+
+    /**
+     * The offset in the short form (the file and the position), the form the log uses.
+     *
+     * @param offset the offset
+     * @return the description of the offset, or {@code null} when there is none
+     */
+    private static String describe(BinlogOffset offset) {
+        return offset == null ? null : offset.getFile() + ":" + offset.getPosition();
     }
 
     /**
@@ -2192,14 +2354,18 @@ public class CaptureService implements LifecycleBean {
     /**
      * The HA state of this process.
      *
+     * @param stored the state of the offset storage (the token that is stored is part of it)
      * @return the state
      */
-    private Map<String, Object> haStatus() {
+    private Map<String, Object> haStatus(Map<String, Object> stored) {
         Map<String, Object> ha = new LinkedHashMap<>();
         boolean enabled = config.ha.haEnabled();
         ha.put("enabled", enabled);
         // without the election there is no role: the process is the only one that captures
         ha.put("role", !enabled ? "standalone" : (this.leader ? "leader" : "standby"));
+        // What the process is doing: the role alone does not tell a standby that waits for the
+        // leader from a standby whose takeover keeps failing.
+        ha.put("phase", currentPhase().label());
         ha.put("streamId", sourceId);
         ha.put("lockName", this.lockName);
         ha.put("elector", enabled ? config.ha.effectiveElector() : "none");
@@ -2207,11 +2373,36 @@ public class CaptureService implements LifecycleBean {
         ha.put("auto", config.ha.enabled == null);
         OffsetStore store = this.offsetStore;
         ha.put("offsetStore", store == null ? "none" : store.type());
+        // The token of this process: a standby has none (it has not taken a term).
         ha.put("epoch", store == null ? 0L : store.epoch());
+        // The token that is stored: it is the term of the leader, and it tells a storage that
+        // holds a term from a storage that was emptied behind the back of the capture.
+        ha.put("storedEpoch", stored.get("storedEpoch"));
+        // The moment the role changed, the moment of the last election attempt, how many there
+        // were, and the reason of the last failure of the election.
+        ha.put("roleSince", roleSince);
+        ha.put("lastElectionAt", lastElectionAt);
+        ha.put("lastElectionError", lastElectionError);
+        ha.put("electionAttempts", electionAttempts.get());
         // the takeovers that failed in a row: they are the reason why a standby is not ready
         ha.put("takeoverFailures", takeoverFailures.get());
         ha.put("takeoverError", takeoverError);
         return ha;
+    }
+
+    /**
+     * The phase of the capture right now.
+     *
+     * @return the phase
+     */
+    private CapturePhase currentPhase() {
+        CapturePublisher p = this.publisher;
+        if (p != null && p.isFenced()) {
+            // The write of the offset was refused: another leader has taken over. The election
+            // loop has not noticed it yet.
+            return CapturePhase.FENCED;
+        }
+        return this.phase;
     }
 
     /**
