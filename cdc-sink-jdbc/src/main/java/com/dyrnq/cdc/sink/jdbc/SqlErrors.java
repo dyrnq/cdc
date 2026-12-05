@@ -145,6 +145,20 @@ public final class SqlErrors {
             // an object that exists (an index, a constraint)
             "42710");
 
+    /**
+     * The codes of MySQL that mean that a unique key is broken.
+     */
+    private static final Set<Integer> DUPLICATE_MYSQL = Set.of(
+            // a duplicate of a unique key
+            1062);
+
+    /**
+     * The SQLStates that mean that a unique key is broken.
+     */
+    private static final Set<String> DUPLICATE_STATES = Set.of(
+            // a unique constraint is broken
+            "23505");
+
     private SqlErrors() {
         // the class is a helper, it is not instantiated
     }
@@ -245,5 +259,27 @@ public final class SqlErrors {
             return true;
         }
         return ALREADY_APPLIED_MYSQL.contains(failure.getErrorCode());
+    }
+
+    /**
+     * Tells whether the failure means that a unique key is broken.
+     *
+     * <p>It is the failure of an insert that hits a unique key of the destination. The sink
+     * needs to tell it from the other permanent failures: a row that hits the conflict target
+     * is already in the destination, a row that hits another unique key is not, and it cannot be
+     * written.
+     *
+     * @param failure the failure of the destination
+     * @return whether a unique key is broken
+     */
+    public static boolean isDuplicateKey(SQLException failure) {
+        if (failure == null) {
+            return false;
+        }
+        String state = failure.getSQLState();
+        if (state != null && DUPLICATE_STATES.contains(state)) {
+            return true;
+        }
+        return DUPLICATE_MYSQL.contains(failure.getErrorCode());
     }
 }

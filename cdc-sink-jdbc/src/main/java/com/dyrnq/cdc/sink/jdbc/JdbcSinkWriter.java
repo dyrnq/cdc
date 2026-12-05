@@ -3,6 +3,7 @@ package com.dyrnq.cdc.sink.jdbc;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
@@ -597,6 +598,12 @@ public class JdbcSinkWriter implements SinkWriter {
             return;
         }
         WritePlan plan = pending.get(0).plan;
+        if (plan.splitInsert) {
+            // The statement of the dialect cannot name its conflict target: the rows that are
+            // in the destination are updated and the new ones are inserted.
+            flushSplit(conn, schema, table, pending, plan);
+            return;
+        }
         String sql = dialect.upsertSql(dialect.qualifiedName(schema, table), plan.columnNames(), plan.keyColumns);
         if (options.errorSkip()) {
             skipBrokenRows(conn, sql, pending);
@@ -629,6 +636,258 @@ public class JdbcSinkWriter implements SinkWriter {
             }
             throw locate(conn, sql, pending, e);
         }
+    }
+
+    /**
+     * Writes the rows when the statement of the dialect cannot name its conflict target.
+     *
+     * <p>MySQL has no conflict target in its upsert: {@code ON DUPLICATE KEY UPDATE} looks at
+     * every unique key of the table, and it overwrites the row it conflicts with. The rows that
+     * are in the destination are updated and the new ones are inserted, so that a row that
+     * breaks another unique key fails the way it fails on the databases whose upsert names its
+     * conflict target (PostgreSQL and the standard SQL).
+     *
+     * @param conn    the connection to the destination
+     * @param schema  the schema of the destination
+     * @param table   the table of the destination
+     * @param pending the rows to write
+     * @param plan    the plan of the rows
+     * @throws Exception when the rows cannot be written
+     */
+    private void flushSplit(Connection conn, String schema, String table, List<Action> pending, WritePlan plan)
+            throws Exception {
+        String qualified = dialect.qualifiedName(schema, table);
+        String update = dialect.updateSql(qualified, plan.columnNames(), plan.keyColumns);
+        String insert = dialect.insertSql(qualified, plan.columnNames());
+        if (options.errorSkip()) {
+            // the rows are written one by one: the row that fails is skipped
+            for (Action action : pending) {
+                Savepoint savepoint = conn.setSavepoint();
+                try {
+                    writeSplitRow(conn, qualified, update, insert, plan, action);
+                } catch (SQLException e) {
+                    conn.rollback(savepoint);
+                    if (!SqlErrors.isPermanent(e)) {
+                        // the destination is down or busy: the row is not lost, the batch is
+                        // written again
+                        throw e;
+                    }
+                    skipRow(action, e);
+                } catch (NonRetryableException e) {
+                    conn.rollback(savepoint);
+                    skipRow(action, e);
+                }
+            }
+            return;
+        }
+        Savepoint batch = null;
+        try {
+            batch = conn.setSavepoint();
+        } catch (SQLException e) {
+            // the driver does not know the savepoints: the batch is written as it is
+            LOG.fine("The connection does not support the savepoints: " + e.getMessage());
+        }
+        try {
+            List<Action> missing = updateExisting(conn, update, plan, pending);
+            if (!missing.isEmpty()) {
+                insertMissing(conn, insert, plan, missing);
+            }
+        } catch (SQLException e) {
+            // The batch failed: the row that is broken has to be found, so that the sink can be
+            // told that it will never land.
+            if (batch != null) {
+                try {
+                    // the transaction may be aborted (PostgreSQL): it has to be usable again
+                    // before the rows are written one by one
+                    conn.rollback(batch);
+                } catch (SQLException ignored) {
+                    // the transaction is rolled back by the caller anyway
+                }
+            }
+            throw locateSplit(conn, qualified, update, insert, plan, pending, e);
+        }
+    }
+
+    /**
+     * Updates the rows that are in the destination and tells which ones are missing.
+     *
+     * <p>The number of the rows that the update touched tells whether the row was there: the
+     * driver counts the rows it matched (not the rows it changed), so a row that holds the
+     * values it is given counts as well.
+     *
+     * @param conn    the connection to the destination
+     * @param sql     the statement that updates a row
+     * @param plan    the plan of the rows
+     * @param pending the rows to write
+     * @return the rows that are not in the destination
+     * @throws SQLException when the rows cannot be updated
+     */
+    private List<Action> updateExisting(Connection conn, String sql, WritePlan plan, List<Action> pending)
+            throws SQLException {
+        int[] counts;
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            for (Action action : pending) {
+                bindRowAndKey(statement, action, plan);
+                statement.addBatch();
+            }
+            counts = statement.executeBatch();
+        }
+        List<Action> missing = new ArrayList<>();
+        for (int i = 0; i < pending.size(); i++) {
+            int count = i < counts.length ? counts[i] : Statement.SUCCESS_NO_INFO;
+            if (count == 0 || count == Statement.SUCCESS_NO_INFO || count == Statement.EXECUTE_FAILED) {
+                // the row is not in the destination (or the driver does not say): it has to be
+                // inserted
+                missing.add(pending.get(i));
+            }
+        }
+        return missing;
+    }
+
+    /**
+     * Inserts the rows that are not in the destination.
+     *
+     * @param conn    the connection to the destination
+     * @param sql     the statement that inserts a row
+     * @param plan    the plan of the rows
+     * @param missing the rows to insert
+     * @throws SQLException when the rows cannot be inserted
+     */
+    private void insertMissing(Connection conn, String sql, WritePlan plan, List<Action> missing) throws SQLException {
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            for (Action action : missing) {
+                bindRow(statement, action);
+                statement.addBatch();
+            }
+            statement.executeBatch();
+        }
+    }
+
+    /**
+     * Writes one row: the row that is in the destination is updated, the new one is inserted.
+     *
+     * @param conn     the connection to the destination
+     * @param qualified the fully qualified name of the table
+     * @param update   the statement that updates a row
+     * @param insert   the statement that inserts a row
+     * @param plan     the plan of the row
+     * @param action   the change to write
+     * @throws SQLException when the row cannot be written
+     */
+    private void writeSplitRow(
+            Connection conn, String qualified, String update, String insert, WritePlan plan, Action action)
+            throws SQLException {
+        int count;
+        try (PreparedStatement statement = conn.prepareStatement(update)) {
+            bindRowAndKey(statement, action, plan);
+            count = statement.executeUpdate();
+        }
+        if (count > 0) {
+            // the row was in the destination: it is updated
+            return;
+        }
+        try (PreparedStatement statement = conn.prepareStatement(insert)) {
+            bindRow(statement, action);
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            if (SqlErrors.isDuplicateKey(e) && exists(conn, qualified, plan, action)) {
+                // The row is in the destination after all: the driver counted the rows it
+                // changed, not the rows it matched, so the update of a row that holds the
+                // values it is given says zero.
+                return;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Whether the row of a change is in the destination.
+     *
+     * @param conn      the connection to the destination
+     * @param qualified the fully qualified name of the table
+     * @param plan      the plan of the change
+     * @param action    the change
+     * @return whether the row is in the destination
+     * @throws SQLException when the destination cannot be read
+     */
+    private boolean exists(Connection conn, String qualified, WritePlan plan, Action action) throws SQLException {
+        String sql = dialect.existsSql(qualified, plan.keyColumns);
+        try (PreparedStatement statement = conn.prepareStatement(sql)) {
+            int index = 1;
+            for (String key : plan.keyColumns) {
+                bindValue(
+                        statement,
+                        index,
+                        key,
+                        plan.source(key),
+                        plan.target(key),
+                        keyValue(action.record, key, plan),
+                        action.record);
+                index++;
+            }
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
+    }
+
+    /**
+     * Finds the row that does not fit the destination, when the rows are written one by one.
+     *
+     * <p>The rows are written one by one, each of them in a savepoint: the row that fails is the
+     * one that is broken for good. When every row can be written, the failure was not a row (a
+     * deadlock of the batch, a connection that broke), and the failure of the batch is thrown.
+     *
+     * @param conn      the connection to the destination
+     * @param qualified the fully qualified name of the table
+     * @param update    the statement that updates a row
+     * @param insert    the statement that inserts a row
+     * @param plan      the plan of the rows
+     * @param pending   the rows to write
+     * @param failure   the failure of the batch
+     * @return the failure to throw
+     */
+    private Exception locateSplit(
+            Connection conn,
+            String qualified,
+            String update,
+            String insert,
+            WritePlan plan,
+            List<Action> pending,
+            SQLException failure) {
+        try {
+            for (Action action : pending) {
+                Savepoint savepoint;
+                try {
+                    savepoint = conn.setSavepoint();
+                } catch (SQLException e) {
+                    // the driver does not know the savepoints: the broken row cannot be found,
+                    // the failure of the batch is thrown
+                    LOG.fine("The connection does not support the savepoints: " + e.getMessage());
+                    return failure;
+                }
+                try {
+                    writeSplitRow(conn, qualified, update, insert, plan, action);
+                } catch (SQLException e) {
+                    conn.rollback(savepoint);
+                    if (SqlErrors.isPermanent(e)) {
+                        return new NonRetryableException(
+                                action.record, "the change cannot be landed: " + e.getMessage(), e);
+                    }
+                    // the failure is transient: the whole batch is written again
+                    return e;
+                } catch (NonRetryableException e) {
+                    // The value of the row does not fit the column of the destination: it will
+                    // never land, and the sink has to know which change it is.
+                    conn.rollback(savepoint);
+                    return e;
+                }
+            }
+        } catch (SQLException e) {
+            return e;
+        }
+        // every row could be written on its own: the failure of the batch was not a row
+        return failure;
     }
 
     /**
@@ -776,6 +1035,35 @@ public class JdbcSinkWriter implements SinkWriter {
         for (WriteColumn column : action.plan.columns) {
             Object value = column.technicalKey ? action.record.key() : row.get(column.valueKey());
             bindValue(statement, index, column.name, column.source, column.target, value, action.record);
+            index++;
+        }
+    }
+
+    /**
+     * Binds the values of one row and the values of its conflict target to the parameters of a
+     * statement.
+     *
+     * <p>It is the binding of the statement that updates a row: the values of the row come
+     * first, the values of the conflict target come after them (the {@code WHERE} of the
+     * statement).
+     *
+     * @param statement the statement
+     * @param action    the change
+     * @param plan      the plan of the change
+     * @throws SQLException when the values cannot be bound
+     */
+    private void bindRowAndKey(PreparedStatement statement, Action action, WritePlan plan) throws SQLException {
+        bindRow(statement, action);
+        int index = plan.columns.size() + 1;
+        for (String key : plan.keyColumns) {
+            bindValue(
+                    statement,
+                    index,
+                    key,
+                    plan.source(key),
+                    plan.target(key),
+                    keyValue(action.record, key, plan),
+                    action.record);
             index++;
         }
     }
@@ -1181,7 +1469,16 @@ public class JdbcSinkWriter implements SinkWriter {
      */
     protected WritePlan plan(SinkRecord record, TableSchemaInfo source, DestTable dest) {
         try {
-            return planner.plan(record, source, dest);
+            WritePlan plan = planner.plan(record, source, dest);
+            if (!dialect.addressesConflictTarget() && dest.hasUniqueOtherThan(plan.keyColumns)) {
+                // The statement of the dialect cannot name its conflict target (MySQL): it
+                // overwrites the row it conflicts with, whatever the unique key is. The rows
+                // that are in the destination are updated and the new ones are inserted, so that
+                // a row that breaks another unique key fails instead of overwriting a row of
+                // the destination.
+                return new WritePlan(plan.columns, plan.keyColumns, plan.technicalKey, true);
+            }
+            return plan;
         } catch (IllegalStateException e) {
             // the conflict target does not exist in the destination: the change cannot be landed
             throw new NonRetryableException(record, e.getMessage(), e);

@@ -8,7 +8,6 @@ import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.ColumnSchema;
@@ -39,7 +38,7 @@ class WritePlannerTest {
                         new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
                         new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
     }
 
     private static SinkRecord record() {
@@ -83,7 +82,7 @@ class WritePlannerTest {
                         new ColumnSchema(
                                 JdbcSinkOptions.KEY_COLUMN, ColumnSchema.VARCHAR, 512, 0, 0, 0, false, true, false)),
                 List.of(JdbcSinkOptions.KEY_COLUMN),
-                Set.of(JdbcSinkOptions.KEY_COLUMN));
+                List.of(List.of(JdbcSinkOptions.KEY_COLUMN)));
         WritePlan plan = planner().plan(record(), source, target);
         assertTrue(plan.technicalKey);
         assertEquals(List.of(JdbcSinkOptions.KEY_COLUMN), plan.keyColumns);
@@ -118,7 +117,7 @@ class WritePlannerTest {
                         new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
                         new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
         WritePlan plan = planner("include-f-ts", "true").plan(record(), SOURCE, target);
         assertEquals(List.of("id", "name", "amount", "f_ts"), plan.columnNames());
     }
@@ -132,7 +131,7 @@ class WritePlannerTest {
                 "`demo`.`t_order`",
                 List.of(new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
         WritePlan plan = planner().plan(record(), SOURCE, target);
         assertEquals(List.of("id"), plan.columnNames());
     }
@@ -146,7 +145,7 @@ class WritePlannerTest {
                 "`demo`.`t_order`",
                 List.of(new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false)),
                 List.of(),
-                Set.of());
+                List.of());
         assertThrows(IllegalStateException.class, () -> planner().plan(record(), SOURCE, target));
     }
 
@@ -188,7 +187,7 @@ class WritePlannerTest {
                         new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
                         new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", 1L);
         row.put("f_ts", 1700000000123L);
@@ -216,7 +215,7 @@ class WritePlannerTest {
                         new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
                         new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", 1L);
         row.put("f_ts", 1700000000123L);
@@ -241,7 +240,7 @@ class WritePlannerTest {
                         new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
                         new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
                 List.of("id"),
-                Set.of("id"));
+                List.of(List.of("id")));
 
         WritePlan plan = planner("include-f-ts", "true").plan(record(), SOURCE, target);
 

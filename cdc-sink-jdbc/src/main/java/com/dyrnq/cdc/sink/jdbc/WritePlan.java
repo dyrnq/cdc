@@ -28,14 +28,36 @@ public final class WritePlan {
     public final boolean technicalKey;
 
     /**
+     * Whether the rows that are not in the destination have to be inserted apart.
+     *
+     * <p>The statement of the dialect cannot name its conflict target (MySQL), so it overwrites
+     * the row it conflicts with, whatever the unique key is. When the table has a unique key the
+     * conflict target does not cover, the rows that are in the destination are updated and the
+     * new ones are inserted, so that a row that breaks that unique key fails instead of
+     * overwriting a row of the destination.
+     */
+    public final boolean splitInsert;
+
+    /**
      * @param columns     the columns that are written
      * @param keyColumns  the columns of the conflict target
      * @param technicalKey whether the conflict target is the technical key column
      */
     public WritePlan(List<WriteColumn> columns, List<String> keyColumns, boolean technicalKey) {
+        this(columns, keyColumns, technicalKey, false);
+    }
+
+    /**
+     * @param columns     the columns that are written
+     * @param keyColumns  the columns of the conflict target
+     * @param technicalKey whether the conflict target is the technical key column
+     * @param splitInsert  whether the rows that are not in the destination are inserted apart
+     */
+    public WritePlan(List<WriteColumn> columns, List<String> keyColumns, boolean technicalKey, boolean splitInsert) {
         this.columns = List.copyOf(columns);
         this.keyColumns = List.copyOf(keyColumns);
         this.technicalKey = technicalKey;
+        this.splitInsert = splitInsert;
     }
 
     /**

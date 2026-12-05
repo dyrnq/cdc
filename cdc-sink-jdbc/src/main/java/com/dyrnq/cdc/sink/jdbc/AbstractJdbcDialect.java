@@ -126,4 +126,61 @@ public abstract class AbstractJdbcDialect implements JdbcDialect {
         }
         return sb.toString();
     }
+
+    @Override
+    public String updateSql(String qualifiedTable, List<String> columns, List<String> keyColumns) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("UPDATE ").append(qualifiedTable).append(" SET ");
+        boolean first = true;
+        for (String column : columns) {
+            if (!first) {
+                sb.append(", ");
+            }
+            first = false;
+            sb.append(quote(column)).append(" = ?");
+        }
+        sb.append(" WHERE ");
+        first = true;
+        for (String key : keyColumns) {
+            if (!first) {
+                sb.append(" AND ");
+            }
+            first = false;
+            sb.append(quote(key)).append(" = ?");
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public String insertSql(String qualifiedTable, List<String> columns) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("INSERT INTO ")
+                .append(qualifiedTable)
+                .append(" (")
+                .append(quoteAll(columns))
+                .append(") VALUES (");
+        for (int i = 0; i < columns.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append("?");
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    @Override
+    public String existsSql(String qualifiedTable, List<String> keyColumns) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT COUNT(*) FROM ").append(qualifiedTable).append(" WHERE ");
+        boolean first = true;
+        for (String key : keyColumns) {
+            if (!first) {
+                sb.append(" AND ");
+            }
+            first = false;
+            sb.append(quote(key)).append(" = ?");
+        }
+        return sb.toString();
+    }
 }

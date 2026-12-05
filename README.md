@@ -1752,6 +1752,14 @@ URL is only the fallback), so a URL that is rewritten by a proxy cannot lead to 
 | PostgreSQL   | `INSERT ... ON CONFLICT (keys) DO UPDATE SET col=EXCLUDED.col` | the primary key     |
 | standard SQL | `MERGE INTO t USING (VALUES ...) s ON ...`                     | the primary key     |
 
+**MySQL has no conflict target in its upsert**: `ON DUPLICATE KEY UPDATE` looks at every unique key
+of the table, and it overwrites the row it conflicts with — even its primary key. When the table of
+the destination has a unique key the conflict target does not cover, the landing writes the rows in
+two steps instead: the rows that are in the destination are updated, the new ones are inserted. A
+row that lands on the other unique key then fails the way it fails on PostgreSQL (a duplicate key
+error), and the row of the destination is not touched. The tables without another unique key keep
+the upsert above, and so do PostgreSQL and the standard SQL.
+
 The **table of the destination is built out of the schema of the source** (the `cdc.schema`
 header), the way the JDBC sink of Debezium does it: the table does not have to exist, the columns
 and their types come from the schema, and the primary key of the source is the constraint of the

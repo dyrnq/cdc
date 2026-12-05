@@ -42,13 +42,22 @@ public class DestTable {
 
     private final Set<String> uniqueColumns;
 
+    /**
+     * The unique indexes of the table, the columns of each of them in the order of the index.
+     *
+     * <p>They are needed to tell whether the conflict target covers every unique key of the
+     * table: a statement that cannot name its conflict target (MySQL) overwrites the row it
+     * conflicts with, whatever the unique key is.
+     */
+    private final List<List<String>> uniqueIndexes;
+
     DestTable(
             String schema,
             String table,
             String qualifiedName,
             List<ColumnSchema> columns,
             List<String> primaryKeys,
-            Set<String> uniqueColumns) {
+            List<List<String>> uniqueIndexes) {
         this.schema = schema;
         this.table = table;
         this.qualifiedName = qualifiedName;
@@ -60,8 +69,18 @@ public class DestTable {
         }
         this.byName = Collections.unmodifiableMap(index);
         Set<String> unique = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        unique.addAll(uniqueColumns);
+        List<List<String>> indexes = new ArrayList<>();
+        for (List<String> columnsOfIndex : uniqueIndexes) {
+            if (columnsOfIndex == null || columnsOfIndex.isEmpty()) {
+                continue;
+            }
+            // only the first column of an index is kept: a unique index on (a, b) does not make
+            // b unique on its own
+            unique.add(columnsOfIndex.get(0));
+            indexes.add(List.copyOf(columnsOfIndex));
+        }
         this.uniqueColumns = Collections.unmodifiableSet(unique);
+        this.uniqueIndexes = Collections.unmodifiableList(indexes);
     }
 
     /**
@@ -97,27 +116,29 @@ public class DestTable {
             }
         }
         primaryKeys.addAll(keys.values());
-        Set<String> unique = uniqueColumns(meta, catalog, schemaPattern, table);
+        List<List<String>> unique = uniqueIndexes(meta, catalog, schemaPattern, table);
         return new DestTable(schema, table, dialect.qualifiedName(schema, table), columns, primaryKeys, unique);
     }
 
     /**
-     * Reads the columns the unique indexes of the table are built on.
+     * Reads the unique indexes of the table.
      *
-     * <p>Only the first column of an index is kept: a unique index on {@code (a, b)} does not
-     * make {@code b} unique on its own.
+     * <p>Every column of an index is kept: the sink has to know which unique keys the conflict
+     * target does not cover, because a statement that cannot name its conflict target (MySQL)
+     * overwrites the row it conflicts with, whatever the unique key is.
      *
      * @param meta          the metadata of the database
      * @param catalog       the catalog of the schema
      * @param schemaPattern the schema of the tables
      * @param table         the name of the table
-     * @return the names of the columns, without regard to the case
+     * @return the columns of every unique index, in the order of the index
      * @throws SQLException when the metadata cannot be read
      */
-    private static Set<String> uniqueColumns(DatabaseMetaData meta, String catalog, String schemaPattern, String table)
-            throws SQLException {
-        Set<String> columns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        Map<String, String> first = new TreeMap<>();
+    private static List<List<String>> uniqueIndexes(
+            DatabaseMetaData meta, String catalog, String schemaPattern, String table) throws SQLException {
+        // the rows of the metadata are not ordered, so the columns of an index are sorted by
+        // their position in it
+        Map<String, TreeMap<Integer, String>> indexes = new TreeMap<>();
         try (ResultSet rs = meta.getIndexInfo(catalog, schemaPattern, table, false, false)) {
             while (rs.next()) {
                 if (rs.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic) {
@@ -128,13 +149,17 @@ public class DestTable {
                 }
                 String index = rs.getString("INDEX_NAME");
                 String column = rs.getString("COLUMN_NAME");
-                if (index == null || column == null || rs.getShort("ORDINAL_POSITION") != 1) {
+                if (index == null || column == null) {
                     continue;
                 }
-                first.putIfAbsent(index, column);
+                indexes.computeIfAbsent(index, name -> new TreeMap<>())
+                        .put((int) rs.getShort("ORDINAL_POSITION"), column);
             }
         }
-        columns.addAll(first.values());
+        List<List<String>> columns = new ArrayList<>();
+        for (TreeMap<Integer, String> index : indexes.values()) {
+            columns.add(new ArrayList<>(index.values()));
+        }
         return columns;
     }
 
@@ -290,5 +315,42 @@ public class DestTable {
      */
     public boolean hasUniqueOn(String column) {
         return column != null && uniqueColumns.contains(column);
+    }
+
+    /**
+     * Whether the table has a unique key that the conflict target does not cover.
+     *
+     * <p>The primary key is a unique key as well, so a table whose primary key is the conflict
+     * target answers {@code false}.
+     *
+     * @param keyColumns the columns of the conflict target
+     * @return whether the table has another unique key
+     */
+    public boolean hasUniqueOtherThan(List<String> keyColumns) {
+        for (List<String> index : uniqueIndexes) {
+            if (!sameColumns(index, keyColumns)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether two lists of columns are the same columns, without regard to the case and to the
+     * order.
+     *
+     * @param one   the columns of one index
+     * @param other the columns of the other index
+     * @return whether they are the same columns
+     */
+    private static boolean sameColumns(List<String> one, List<String> other) {
+        if (one.size() != other.size()) {
+            return false;
+        }
+        Set<String> left = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        left.addAll(one);
+        Set<String> right = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        right.addAll(other);
+        return left.equals(right);
     }
 }

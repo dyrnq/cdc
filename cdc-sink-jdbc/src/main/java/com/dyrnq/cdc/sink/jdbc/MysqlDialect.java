@@ -11,6 +11,10 @@ import com.dyrnq.cdc.model.ColumnSchema;
  * <p>The upsert is {@code INSERT ... ON DUPLICATE KEY UPDATE}: MySQL does not need a conflict
  * target, it looks at every unique key of the table - so the row is overwritten when the primary
  * key matches, and the technical key column is honoured as well.
+ *
+ * <p>That is also why the upsert cannot be used on a table that has a unique key the conflict
+ * target does not cover: MySQL would overwrite the row it conflicts with (see
+ * {@link #addressesConflictTarget()}).
  */
 public class MysqlDialect extends AbstractJdbcDialect {
 
@@ -87,6 +91,13 @@ public class MysqlDialect extends AbstractJdbcDialect {
             sb.append(quote(column)).append(" = VALUES(").append(quote(column)).append(")");
         }
         return sb.toString();
+    }
+
+    @Override
+    public boolean addressesConflictTarget() {
+        // MySQL has no conflict target in its upsert: it looks at every unique key of the
+        // table, and it overwrites the row it conflicts with.
+        return false;
     }
 
     @Override

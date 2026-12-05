@@ -164,6 +164,49 @@ public interface JdbcDialect {
     String upsertSql(String qualifiedTable, List<String> columns, List<String> keyColumns);
 
     /**
+     * Whether the statement of the upsert names the conflict target.
+     *
+     * <p>PostgreSQL ({@code ON CONFLICT (id) DO UPDATE}) and the standard SQL ({@code MERGE})
+     * name it: a row that breaks another unique key of the destination is refused. MySQL does
+     * not ({@code ON DUPLICATE KEY UPDATE} looks at every unique key of the table): such a row
+     * overwrites the row it conflicts with, and the sink cannot use that statement when the
+     * table has a unique key the conflict target does not cover.
+     *
+     * @return whether the statement names the conflict target
+     */
+    default boolean addressesConflictTarget() {
+        return true;
+    }
+
+    /**
+     * The statement that writes a row that is in the destination already.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @param columns        the columns that are written, in the order of the parameters
+     * @param keyColumns     the columns that identify the row
+     * @return the statement
+     */
+    String updateSql(String qualifiedTable, List<String> columns, List<String> keyColumns);
+
+    /**
+     * The statement that writes a row that is not in the destination.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @param columns        the columns that are written, in the order of the parameters
+     * @return the statement
+     */
+    String insertSql(String qualifiedTable, List<String> columns);
+
+    /**
+     * The statement that tells whether a row is in the destination.
+     *
+     * @param qualifiedTable the fully qualified name of the table
+     * @param keyColumns     the columns that identify the row
+     * @return the statement
+     */
+    String existsSql(String qualifiedTable, List<String> keyColumns);
+
+    /**
      * The statement that deletes a row.
      *
      * @param qualifiedTable the fully qualified name of the table
