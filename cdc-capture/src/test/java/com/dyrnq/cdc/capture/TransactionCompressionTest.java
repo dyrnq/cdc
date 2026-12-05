@@ -31,6 +31,19 @@ class TransactionCompressionTest {
     }
 
     @Test
+    @DisplayName("the mode of the compression is read in the numeric form")
+    void theModeIsReadInTheNumericForm() {
+        // The option is read with "SELECT @@global.binlog_transaction_compression", and the
+        // server answers with the number (0 or 1) instead of the name (OFF or ON).
+        assertNull(
+                CaptureService.transactionCompressionProblem("0"),
+                "the source does not compress its transactions (the server answered with the number)");
+        assertTrue(
+                CaptureService.transactionCompressionProblem("1") != null,
+                "the capture does not start with a compressed transaction");
+    }
+
+    @Test
     @DisplayName("a source that compresses its transactions does not start")
     void aSourceWithCompressionIsRefused() {
         String problem = CaptureService.transactionCompressionProblem("ON");

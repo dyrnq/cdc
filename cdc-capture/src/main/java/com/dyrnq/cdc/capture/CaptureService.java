@@ -1128,7 +1128,9 @@ public class CaptureService implements LifecycleBean {
             return null;
         }
         String value = mode.trim();
-        if ("OFF".equalsIgnoreCase(value)) {
+        // The option is read with "SELECT @@global.<name>", and the server answers with the
+        // number (0 or 1) instead of the name (OFF or ON): the two forms are the same thing.
+        if ("OFF".equalsIgnoreCase(value) || "0".equals(value)) {
             return null;
         }
         return "the source compresses its transactions (binlog_transaction_compression=" + value + ")";
