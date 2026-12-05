@@ -36,6 +36,7 @@ import com.dyrnq.cdc.mysql.TableSchema;
 import com.dyrnq.cdc.mysql.TableSchemaCache;
 import com.dyrnq.cdc.spi.JdbcUrls;
 import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.ha.ElectionConnectionState;
 import com.dyrnq.cdc.spi.ha.LeaderElector;
 import com.dyrnq.cdc.spi.ha.LeaderElectorContext;
 import com.dyrnq.cdc.spi.ha.LeaderElectorFactory;
@@ -186,6 +187,16 @@ public class CaptureService implements LifecycleBean {
      * does not have to wait for the next poll. When it does not, the capture polls.
      */
     private volatile boolean electionNotifies = false;
+
+    /**
+     * The state of the connection to the backend of the election.
+     *
+     * <p>It is the state that says whether the leadership can still be held: the backends whose
+     * lock is released by the failure of the connection itself lose it with the connection, while
+     * the backend of zookeeper holds an ephemeral node that stays as long as its session stays
+     * alive.
+     */
+    private volatile ElectionConnectionState electionConnectionState = ElectionConnectionState.UNKNOWN;
 
     private volatile String startOffsetDesc = "";
 
@@ -376,6 +387,10 @@ public class CaptureService implements LifecycleBean {
         // the safety net, and the notification decides nothing: the loop reads the real state of
         // the election when it wakes up.
         listenToTheElection(this.election);
+        // The backends that can tell the state of their connection say it when it changes: the
+        // loop gives the leadership up at once when the session of the backend is gone, instead of
+        // waiting for its next check.
+        listenToTheConnection(this.election);
         // The lease of the leadership has to be renewed in time: a lease that is shorter than the
         // interval of the capture expires before it is renewed, and the capture loses the
         // leadership over and over again.
@@ -428,6 +443,90 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
+     * Listens to the connection of the backend of the election.
+     *
+     * <p>The state of the connection says whether the leadership can still be held:
+     *
+     * <ul>
+     *     <li>a <b>disconnection</b> is a temporary failure: the lock of the backends that survive
+     *     it (the ephemeral node of zookeeper) can still be held, so the capture keeps the
+     *     leadership and says what happened. It does not give the leadership up, because nobody
+     *     else can take it while the lock is there;</li>
+     *     <li>the <b>loss of the session</b> is the end of the leadership: the capture gives it up
+     *     at once instead of waiting for its next check.</li>
+     * </ul>
+     *
+     * <p>The listener does not change the role of the process by itself: it wakes the election loop
+     * up, and the loop reads the real state of the election (the lock is checked again). That is
+     * what keeps the notification from racing with a takeover that is running.
+     *
+     * @param election the election
+     */
+    void listenToTheConnection(LeaderElector election) {
+        // the backend knows the state of its connection before it tells anything: the client may
+        // have been connected already when the listener was registered
+        this.electionConnectionState = election.connectionState();
+        election.addConnectionListener((state, reason) -> {
+            this.electionConnectionState = state;
+            switch (state) {
+                case LOST:
+                    LOG.severe("The connection of the election is lost (" + reason
+                            + "), the capture gives the leadership up at once");
+                    break;
+                case DISCONNECTED:
+                    LOG.warning("The connection of the election is broken (" + reason
+                            + "), the capture keeps the leadership as long as the session of the backend"
+                            + " is alive");
+                    break;
+                case CONNECTED:
+                    LOG.info("The connection of the election is back (" + reason + ")");
+                    break;
+                default:
+                    LOG.info("The state of the connection of the election is unknown (" + reason + ")");
+                    break;
+            }
+            electionSignal.signal();
+        });
+    }
+
+    /**
+     * Whether the leadership is lost for good: the session of the backend is gone.
+     *
+     * <p>The backends whose lock is released by the failure of the connection itself do not have
+     * to tell it: their lock is gone with the connection, and the check of the lock says so. The
+     * backend of zookeeper holds an ephemeral node that outlives a broken connection, so it tells
+     * when the session is gone: that is the end of the leadership.
+     *
+     * @return whether the leadership cannot be held any more
+     */
+    boolean theLeadershipIsLost() {
+        LeaderElector e = this.election;
+        if (e != null && e.connectionState() == ElectionConnectionState.LOST) {
+            return true;
+        }
+        return this.electionConnectionState == ElectionConnectionState.LOST;
+    }
+
+    /**
+     * The state of the connection to the backend of the election.
+     *
+     * <p>The backend is the one that knows it: the capture asks it, and it falls back on the last
+     * state it was told when the backend does not tell any.
+     *
+     * @return the state of the connection
+     */
+    ElectionConnectionState connectionState() {
+        LeaderElector e = this.election;
+        if (e != null) {
+            ElectionConnectionState state = e.connectionState();
+            if (state != ElectionConnectionState.UNKNOWN) {
+                return state;
+            }
+        }
+        return this.electionConnectionState;
+    }
+
+    /**
      * Waits for a change of the election, or for the time of the poll to be over.
      *
      * @param timeoutMs how long the wait lasts when nothing happens
@@ -455,6 +554,14 @@ public class CaptureService implements LifecycleBean {
         while (running.get()) {
             try {
                 if (this.leader) {
+                    if (theLeadershipIsLost()) {
+                        // The session of the backend is gone: the lock cannot be held any more,
+                        // whatever the check of the lock says. The capture gives the leadership up
+                        // at once instead of waiting for the next check.
+                        LOG.warning("The session of the election is lost, going back to standby");
+                        becomeStandby();
+                        continue;
+                    }
                     CapturePublisher p = this.publisher;
                     if (p != null && p.isFenced()) {
                         Throwable reason = p.lastError();
@@ -2461,6 +2568,10 @@ public class CaptureService implements LifecycleBean {
         // capture checks the lock as soon as it is told that it changed, and it does not wait for
         // the next poll
         ha.put("notifiesChanges", electionNotifies);
+        // the state of the connection to the backend of the election: it says whether the
+        // leadership can still be held (the backends whose lock is released by the failure of the
+        // connection lose it with the connection, the others keep it until their session expires)
+        ha.put("connectionState", connectionState().name().toLowerCase());
         return ha;
     }
 

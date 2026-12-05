@@ -26,7 +26,9 @@
 #      that the lock changed and it checks it at once, without waiting for its poll;
 #   6. no row is lost and no row is delivered out of order across the failover;
 #   7. the offset of a stream is stored under its identity, and not under the address of the
-#      source.
+#      source;
+#   8. the status tells the state of the connection to the backend of the election: the backend of
+#      zookeeper tells it, the other ones do not.
 #
 # The combination of the offset storage and of the leader election is chosen with the environment:
 #   OFFSET_STORE  jdbc | zookeeper | redis   (the storage of the offset, default jdbc)
@@ -377,6 +379,13 @@ shared_epoch() {
 role_of() {
   curl -s --max-time 3 "localhost:$1/status" 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["ha"]["role"])' 2>/dev/null || echo "unreachable"
+}
+
+# the state of the connection to the backend of the election: connected / disconnected / lost /
+# unknown / unreachable
+connection_state_of() {
+  curl -s --max-time 3 "localhost:$1/status" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["ha"]["connectionState"])' 2>/dev/null || echo "unreachable"
 }
 
 # the number of the delivered rows (op=0) in the stream of the topic
@@ -756,6 +765,25 @@ else
 fi
 echo "    the leader is on port $LEADER_PORT, the standby on port $STANDBY_PORT"
 
+# The backend of zookeeper tells the state of its connection: the status of the capture says that
+# the connection to the ensemble is up. The other backends do not tell it (their lock is released
+# by the failure of the connection itself), and the status says "unknown" for them.
+CONNECTION_A=$(connection_state_of "$PORT_A")
+CONNECTION_B=$(connection_state_of "$PORT_B")
+if [ "$ELECTOR" = "zookeeper" ]; then
+  if [ "$CONNECTION_A" = "connected" ] && [ "$CONNECTION_B" = "connected" ]; then
+    pass "the status tells that the connection to the ensemble is up"
+  else
+    fail "the status does not tell the state of the connection (A=$CONNECTION_A, B=$CONNECTION_B)"
+  fi
+else
+  if [ "$CONNECTION_A" = "unknown" ] && [ "$CONNECTION_B" = "unknown" ]; then
+    pass "the status says that the backend does not tell the state of its connection"
+  else
+    fail "the status tells a state that the backend does not know (A=$CONNECTION_A, B=$CONNECTION_B)"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # 3. the leader captures the stream
 # ---------------------------------------------------------------------------
@@ -894,6 +922,21 @@ if wait_for_role "$FROZEN_PORT" standby 60; then
   pass "the frozen leader went back to standby"
 else
   fail "the frozen leader did not go back to standby"
+fi
+
+# The session of the frozen leader expired while it was frozen: the backend of zookeeper tells
+# it, and the capture gives the leadership up at once instead of waiting for its next check.
+if [ "$ELECTOR" = "zookeeper" ]; then
+  if [ "$FROZEN_PORT" = "$PORT_A" ]; then
+    FROZEN_LOG="$WORK/a.log"
+  else
+    FROZEN_LOG="$WORK/b.log"
+  fi
+  if [ -f "$FROZEN_LOG" ] && grep -q "The connection of the election is lost" "$FROZEN_LOG"; then
+    pass "the capture was told that the session of the ensemble was lost"
+  else
+    fail "the capture was not told that the session of the ensemble was lost"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

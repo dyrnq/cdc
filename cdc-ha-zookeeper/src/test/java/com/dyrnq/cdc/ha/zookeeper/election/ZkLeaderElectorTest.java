@@ -4,12 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.curator.framework.CuratorFramework;
+import org.apache.curator.framework.state.ConnectionState;
 import org.apache.zookeeper.data.ACL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
@@ -21,6 +23,7 @@ import com.dyrnq.cdc.ha.zookeeper.ZkAcls;
 import com.dyrnq.cdc.ha.zookeeper.ZkClients;
 import com.dyrnq.cdc.ha.zookeeper.ZkOptions;
 import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.ha.ElectionConnectionState;
 
 /**
  * Tests of {@link ZkLeaderElector}, the leader election of ZooKeeper.
@@ -177,5 +180,91 @@ class ZkLeaderElectorTest {
             assertTrue(told.await(30, TimeUnit.SECONDS), "the listener was not told that the candidates changed");
             assertTrue(reason.get().contains("candidates"), "the reason has to tell what changed: " + reason.get());
         }
+    }
+
+    @Test
+    @DisplayName("the loss of the session costs the leadership at once")
+    void theLossOfTheSessionCostsTheLeadership() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        List<ElectionConnectionState> states = new ArrayList<>();
+        try (ZkLeaderElector leader = elector()) {
+            assertTrue(leader.tryAcquire());
+            assertTrue(
+                    leader.addConnectionListener((state, reason) -> states.add(state)),
+                    "the backend does not tell the state of its connection");
+
+            // the session of the client expires: the node of the candidate is gone with it
+            leader.connectionChanged(ConnectionState.LOST);
+
+            assertEquals(
+                    ElectionConnectionState.LOST, leader.connectionState(), "the state of the connection is wrong");
+            assertEquals(List.of(ElectionConnectionState.LOST), states, "the loss of the session was not told");
+            assertFalse(leader.isLeader(), "the process still thinks it is the leader");
+            assertFalse(leader.verify(), "the leadership was kept after the session was lost");
+        }
+    }
+
+    @Test
+    @DisplayName("a broken connection does not cost the leadership")
+    void aBrokenConnectionDoesNotCostTheLeadership() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        List<ElectionConnectionState> states = new ArrayList<>();
+        try (ZkLeaderElector leader = elector()) {
+            assertTrue(leader.tryAcquire());
+            leader.addConnectionListener((state, reason) -> states.add(state));
+
+            // the ensemble cannot be reached: the session can still be alive, and the node of the
+            // candidate is still there, so nobody else can take the leadership
+            leader.connectionChanged(ConnectionState.SUSPENDED);
+
+            assertEquals(
+                    ElectionConnectionState.DISCONNECTED,
+                    leader.connectionState(),
+                    "a broken connection is not a disconnection");
+            assertEquals(List.of(ElectionConnectionState.DISCONNECTED), states, "the disconnection was not told");
+            assertTrue(leader.isLeader(), "the process lost the leadership on a temporary failure");
+            assertTrue(leader.verify(), "the leadership was lost on a temporary failure");
+        }
+    }
+
+    @Test
+    @DisplayName("the connection that comes back does not give the leadership back")
+    void theConnectionThatComesBackDoesNotGiveTheLeadershipBack() {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkLeaderElector leader = elector()) {
+            assertTrue(leader.tryAcquire());
+
+            // the session is gone, and then the connection comes back: the role of the process is
+            // not decided by the connection, it is decided by the state of the election
+            leader.connectionChanged(ConnectionState.LOST);
+            leader.connectionChanged(ConnectionState.RECONNECTED);
+
+            assertEquals(
+                    ElectionConnectionState.CONNECTED,
+                    leader.connectionState(),
+                    "the state of the connection is wrong");
+            assertFalse(leader.isLeader(), "the process took the leadership back on the connection alone");
+            assertFalse(leader.verify(), "the leadership was given back on the connection alone");
+        }
+    }
+
+    @Test
+    @DisplayName("a failure that is not the connection costs the leadership")
+    void aFailureThatIsNotTheConnectionCostsTheLeadership() {
+        // The state of the election is unknown after such a failure, and the leadership is not held
+        // on an unknown state.
+        assertTrue(
+                ZkLeaderElector.isTheEnsembleUnreachable(
+                        new org.apache.zookeeper.KeeperException.ConnectionLossException()),
+                "a connection failure is not a failure of the connection");
+        assertTrue(
+                ZkLeaderElector.isTheEnsembleUnreachable(new java.io.IOException("the socket is broken")),
+                "a broken socket is not a failure of the connection");
+        assertFalse(
+                ZkLeaderElector.isTheEnsembleUnreachable(new IllegalStateException("the client is closed")),
+                "a closed client is not a failure of the connection");
     }
 }

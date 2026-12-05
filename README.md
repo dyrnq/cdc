@@ -1183,6 +1183,41 @@ poll interval.
 The status tells which of the two the process has: `ha.notifiesChanges` is `true` when the backend
 tells the changes of the lock.
 
+### The state of the connection to the backend
+
+The connection to the backend of the election is not the same thing as the leadership, and the two
+backends that ship with the CDC do not treat it the same way:
+
+- the **JDBC** backend holds the named lock of a session of the database, and the **Redis** backend
+  holds a lease on a key. The server releases that lock as soon as the connection breaks, so the
+  failure of the connection is the loss of the leadership: the capture gives it up at its next
+  check;
+- the **ZooKeeper** backend holds an ephemeral node, and that node stays as long as the session of
+  the client stays alive. A broken connection therefore does **not** cost the leadership right away:
+  the node is still there, and nobody else can take the leadership while it is there. The backend
+  tells the state of its connection, so that the capture knows the difference between:
+  - a **disconnection** (`SUSPENDED`, `READ_ONLY`): the session can still be alive, the leadership
+    is kept, and the capture says what happened;
+  - the **loss of the session** (`LOST`): the node of the candidate is gone with the session, the
+    leadership cannot be held any more, and the capture gives it up **at once** instead of waiting
+    for its next check.
+
+The capture keeps the leadership while the session can be alive on purpose: the lock is still held,
+and giving it up would only stop the capture for the time of the outage and make it take the
+leadership again afterwards (a takeover that replays the rows that were already delivered). The
+price of that choice is a window in which the old leader may still publish: the session of the
+ensemble expires at the same moment on the server, and the client learns about it when it comes
+back. The window is bounded by the session timeout, and the **fencing token of the offset** stays
+the guard that matters — the offset of a leader that was replaced is refused (see
+[the fencing token](#the-fencing-token)).
+
+A connection state never decides the role of the process on its own: the capture reads the real
+state of the election when it wakes up, so a state that is repeated, out of order or lost does not
+change anything.
+
+The status tells the state of the connection: `ha.connectionState` is `connected`, `disconnected`,
+`lost` or `unknown` (`unknown` when the backend does not tell it).
+
 ### The configuration
 
 ```yaml
@@ -1356,6 +1391,11 @@ failing is not ready: it is not waiting for a leader, it is broken (see
   still deliver for up to one lease check — keep the interval small (the default is 5s). The
   backends that tell the change of the lock themselves (the ZooKeeper one) shrink that window: the
   leader is told that it lost the lock at the moment it happens;
+- **a duplicate window of at most the session timeout when the connection to the backend breaks**:
+  the leader of the ZooKeeper backend keeps its leadership while its session can be alive, so it can
+  deliver until the session expires (the ensemble expires it at the same moment). The offset of the
+  leader that was replaced is refused by the fencing of the epoch all the same (see
+  [the state of the connection to the backend](#the-state-of-the-connection-to-the-backend));
 - **the batches of a term that lost the leadership are not delivered**: every leadership term gets
   its own queue, and the batches that were still waiting in it are dropped when the term ends — the
   new leader replays them from the shared offset. Without that, the new term would deliver the
@@ -1600,7 +1640,7 @@ by hand (the shade plugin only merges them *within* one fat jar).
 | SPI                | Interface                                                                          | What an implementation has to do                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | offset storage     | `OffsetStore` (`load` / `save` / `beginTerm` / `beginTerm(lock)` / `type` / `shared`) | keep the offset; a **shared** one bumps a fencing token and rejects the write of a replaced leader |
-| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release` / `lock`)        | hand out the leadership to **at most one** process and release it automatically when the holder dies; `addListener` is optional and tells the capture when the state of the lock changes |
+| leader election    | `LeaderElector` (`tryAcquire` / `verify` / `isLeader` / `release` / `lock`)        | hand out the leadership to **at most one** process and release it automatically when the holder dies; `addListener` is optional and tells the capture when the state of the lock changes; `addConnectionListener` is optional and tells the capture when the connection to the backend breaks or when its session is gone |
 | message queue      | `MqProducer` / `MqConsumer` (`send` / `poll` / `commit` / `subscribe` / ...)        | carry the messages of the CDC topic space: the topic, the key, the headers and the body               |
 | landing            | `SinkWriter` (`write` / `flush` / `close`)                                          | land the changes in the destination (a database, an index, a lake table)                             |
 
@@ -2926,7 +2966,10 @@ log of the `log` landing, which the end-to-end test parses.
 8. **The failover of the ZooKeeper election is slower than the one of the JDBC backend**: the
    ephemeral node of the dead leader only disappears when its session expires, so the takeover takes
    `session-timeout-ms` (10s by default) — about 10-12s against about 1s for the named lock of
-   MySQL. The correctness is not affected (the epoch fencing still holds), the downtime is.
+   MySQL. The correctness is not affected (the epoch fencing still holds), the downtime is. The same
+   session timeout bounds the window in which a leader whose connection to the ensemble broke may
+   still deliver (see
+   [the state of the connection to the backend](#the-state-of-the-connection-to-the-backend)).
 9. **The backends of the HA mode are not in the fat jar**: the capture jar ships the file offset
    storage and no election, so `offset-store=jdbc` / `ha.elector=jdbc` only work when
    `cdc-ha-jdbc.jar` is in the `lib/` directory next to the jar (and the launcher is used to put it

@@ -79,6 +79,41 @@ public interface LeaderElector extends Closeable {
     }
 
     /**
+     * Registers the listener that is told when the state of the connection to the backend changes.
+     *
+     * <p>The connection to the backend is not the same thing as the leadership: the backends whose
+     * lock is released by the failure of the connection itself (the named lock of a JDBC database,
+     * the lease of a key of redis) lose the leadership with it, and the capture sees it at its next
+     * check. The backend of zookeeper is different: its lock is an ephemeral node, and that node
+     * stays as long as the session of the client stays alive, so a broken connection does not cost
+     * the leadership right away. Such a backend tells the state of its connection, so that the
+     * capture knows the difference between a temporary failure (the leadership may still be held)
+     * and the end of the session (the leadership is gone for good).
+     *
+     * <p>The notification is only a hint: the capture reads the real state of the election when it
+     * wakes up. It decides nothing on its own.
+     *
+     * <p>The default registers nothing and tells that the backend cannot notify: the capture then
+     * polls, as it did before.
+     *
+     * @param listener the listener
+     * @return whether the backend tells the state of its connection
+     */
+    default boolean addConnectionListener(ElectionConnectionListener listener) {
+        return false;
+    }
+
+    /**
+     * The state of the connection to the backend of this election.
+     *
+     * @return the state of the connection; {@link ElectionConnectionState#UNKNOWN} when the backend
+     *         does not tell it
+     */
+    default ElectionConnectionState connectionState() {
+        return ElectionConnectionState.UNKNOWN;
+    }
+
+    /**
      * The lease of the leadership: how long the leadership of this backend survives without a
      * renewal.
      *
