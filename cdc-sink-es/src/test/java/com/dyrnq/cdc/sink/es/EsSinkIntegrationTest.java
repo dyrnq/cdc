@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.sink.es;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -56,7 +57,8 @@ class EsSinkIntegrationTest {
             List.of(
                     new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, true),
                     new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 20, 4, 0, true, false, false),
-                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false)),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id"));
 
     private static String index;
@@ -209,5 +211,26 @@ class EsSinkIntegrationTest {
         assertEquals("scaled_float", properties.path("amount").path("type").asText());
         assertEquals(10000d, properties.path("amount").path("scaling_factor").asDouble());
         assertTrue(properties.path("name").path("type").asText().equals("keyword"));
+    }
+
+    @Test
+    @DisplayName("a document that the cluster refuses is a permanent failure")
+    void aDocumentThatTheClusterRefuses() throws Exception {
+        Assumptions.assumeTrue(available, "no Elasticsearch on 127.0.0.1:9200");
+        // The landing cannot check the value of a date (the mapping of the index does not say
+        // which format the dates have): the cluster refuses the document, and the refusal is
+        // permanent. The change must be refused with the change it belongs to, so that the
+        // policy of the landing of the sink applies.
+        Map<String, Object> row = row(5L, new java.math.BigDecimal("10.5000"));
+        row.put("created_at", "not a date");
+        SinkRecord record = record(row);
+        try (SinkWriter writer = writer()) {
+            NonRetryableException failure =
+                    assertThrows(NonRetryableException.class, () -> writer.write(List.of(record)));
+            assertSame(record, failure.record(), "the failure does not carry the change that failed");
+            assertTrue(
+                    failure.getMessage().contains("created_at"),
+                    "the failure does not say which field is broken: " + failure.getMessage());
+        }
     }
 }

@@ -29,12 +29,15 @@
 #  13. a change whose value cannot be converted (a text in the numeric column of the
 #      destination) does not block the partition either: it goes to the dead letter, it is
 #      counted, and the changes behind it land all the same.
-#  14. two sinks of the same consumer group share the work: every message of the group is handled
+#  14. a DDL that cannot be translated (a view of MySQL, which the translation of the DDL does
+#      not know) does not block the partition either: it is refused, it goes to the dead letter,
+#      it is counted, and the changes behind it land all the same;
+#  15. two sinks of the same consumer group share the work: every message of the group is handled
 #      by exactly one of them;
-#  15. a member of the group that dies does not stop the group: the other one goes on;
-#  16. the messages that a dead member had read but not acknowledged are taken over by the
+#  16. a member of the group that dies does not stop the group: the other one goes on;
+#  17. the messages that a dead member had read but not acknowledged are taken over by the
 #      survivors: no row is lost;
-#  17. the text of the Asian languages lands as it was written: the Chinese, the Japanese and the
+#  18. the text of the Asian languages lands as it was written: the Chinese, the Japanese and the
 #      Korean of a column of utf8mb4 land byte for byte, and the text of a column that is not
 #      utf8mb4 (a gbk column, a latin1 column) is decoded with the charset of that column and
 #      lands as UTF-8, without a character that is lost.
@@ -193,6 +196,12 @@ TOPIC_PATTERN="^flink\\.$DB\\.($TABLE|$NOPK_TABLE|$CJK_TABLE)$"
 # The topic of the table of the test: the messages of the group of the MySQL landing are
 # published in it
 MAIN_TOPIC="flink.$DB.$TABLE"
+# The messages that the test writes into the stream directly and that the sinks land: the
+# counters of the handled messages are compared with the ones of the capture, and the capture
+# does not publish these ones. The other messages that the test writes directly are skipped
+# (a poison message, a change that cannot be landed), so they are not handled.
+LANDED_DIRECT_MYSQL=0
+LANDED_DIRECT_PG=0
 
 FAILED=0
 PIDS=()
@@ -448,6 +457,38 @@ wait_for_skipped() {
     local count
     count=$(sink_counter "$port" skipped)
     if [ -n "$count" ] && [ "$count" -ge "$want" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until a sink counted more than <want> changes that it skipped (the changes that could
+# not be landed): wait_for_skipped_over <port> <want> <timeout>
+wait_for_skipped_over() {
+  local port="$1" want="$2" timeout="$3"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    local count
+    count=$(sink_counter "$port" skipped)
+    if [ -n "$count" ] && [ "$count" -gt "$want" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until a sink handled more than <want> messages: wait_for_handled_over <port> <want>
+# <timeout>
+wait_for_handled_over() {
+  local port="$1" want="$2" timeout="$3"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    local count
+    count=$(sink_counter "$port" handled)
+    if [ -n "$count" ] && [ "$count" -gt "$want" ]; then
       return 0
     fi
     sleep 1
@@ -1367,7 +1408,125 @@ PG_CONVERT=$(psql_root -t -A -c "SELECT COUNT(*) FROM \"$DEST\".\"$TABLE\" WHERE
 write_workload
 
 # ---------------------------------------------------------------------------
-# 8. two sinks of the same consumer group
+# 8. a DDL that cannot be translated
+# ---------------------------------------------------------------------------
+# The DDL is written into the stream of the table directly, the way the poison message is: it is
+# a DDL of this protocol (the sink decodes it), but it is a statement that the landing does not
+# know (a view of MySQL: the translation of the DDL knows the tables and the indexes, not the
+# views). Such a DDL is broken for good: applying it again fails in the same way, so it must not
+# block the partition either: the change that is published behind it has to land all the same.
+#
+# The sink of MySQL does not apply the DDL at all (apply-ddl is off), so it ignores it. The sink
+# of PostgreSQL applies the DDL (apply-ddl is on) and refuses the one it cannot translate: the
+# failure is permanent, so the policy of the landing applies (the policy is 'skip'): the DDL
+# goes to the dead letter, it is counted, and the offset is committed.
+log "publishing a DDL that cannot be translated"
+
+MYSQL_SKIPPED_BEFORE=$(sink_counter "$SINK_PORT" skipped)
+[ -n "$MYSQL_SKIPPED_BEFORE" ] || MYSQL_SKIPPED_BEFORE=0
+PG_SKIPPED_BEFORE=$(sink_counter "$PG_SINK_PORT" skipped)
+[ -n "$PG_SKIPPED_BEFORE" ] || PG_SKIPPED_BEFORE=0
+MYSQL_HANDLED_BEFORE=$(sink_counter "$SINK_PORT" handled)
+[ -n "$MYSQL_HANDLED_BEFORE" ] || MYSQL_HANDLED_BEFORE=0
+
+NOW_MS=$(date +%s)000
+DDL_BODY='{"op":4,"row":{}}'
+DDL_ID=$(redis_xadd_keyed "$REDIS_PREFIX$MAIN_TOPIC" "SINK-DDL-900003" "$DDL_BODY" \
+  "cdc.db=$DB" "cdc.table=$TABLE" "cdc.ts=$NOW_MS" \
+  "cdc.ddl=CREATE VIEW v_sink_ddl AS SELECT 1")
+if [ -n "$DDL_ID" ]; then
+  info "the DDL that cannot be translated is $DDL_ID"
+else
+  fail "the DDL that cannot be translated was published" \
+       "the DDL could not be written into the stream of $MAIN_TOPIC"
+fi
+DDL_MS=${DDL_ID%%-*}
+
+# the sink of PostgreSQL refuses it: the counter of the skipped changes grows
+if wait_for_skipped_over "$PG_SINK_PORT" "$PG_SKIPPED_BEFORE" 120; then
+  pass "the sink of PostgreSQL skipped the DDL that cannot be translated" \
+       "PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+else
+  fail "the sink of PostgreSQL did not skip the DDL that cannot be translated" \
+       "PostgreSQL: $(sink_counter "$PG_SINK_PORT" skipped)"
+fi
+
+# the DDL is in the dead letter, so that it is not lost: the reason of the failure holds the
+# statement of the source
+DEAD_DDL=$(cat "$DEAD_LETTER"/*.json 2>/dev/null | grep -c 'v_sink_ddl' || true)
+if [ "$DEAD_DDL" -ge 1 ]; then
+  pass "the DDL that cannot be translated is in the dead letter" \
+       "$DEAD_DDL changes in $DEAD_LETTER"
+else
+  fail "the DDL that cannot be translated is not in the dead letter" \
+       "$DEAD_DDL changes in $DEAD_LETTER"
+fi
+
+# the position moved past the DDL: the partition is not blocked
+PG_POSITION=$(committed_position "$PG_SINK_PORT" "$MAIN_TOPIC")
+if [ -n "$PG_POSITION" ] && [ -n "$DDL_MS" ] && [ "$PG_POSITION" -ge "$DDL_MS" ]; then
+  pass "the sink of PostgreSQL committed its position past the DDL that cannot be translated" \
+       "the position is $PG_POSITION, the DDL was $DDL_ID"
+else
+  fail "the sink of PostgreSQL did not commit its position past the DDL that cannot be translated" \
+       "the position is $PG_POSITION, the DDL was $DDL_ID"
+fi
+
+# the sink of MySQL ignores it: the DDL is not applied (apply-ddl is off), so it is not skipped
+# either (it is not a failure: there is nothing to apply)
+if wait_for_handled_over "$SINK_PORT" "$MYSQL_HANDLED_BEFORE" 120; then
+  MYSQL_SKIPPED=$(sink_counter "$SINK_PORT" skipped)
+  [ "${MYSQL_SKIPPED:-0}" -eq "$MYSQL_SKIPPED_BEFORE" ] \
+    && pass "the sink of MySQL ignored the DDL that cannot be translated" \
+         "the DDL is not applied (apply-ddl is off), $MYSQL_SKIPPED changes were skipped" \
+    || fail "the sink of MySQL did not ignore the DDL that cannot be translated" \
+            "$MYSQL_SKIPPED changes were skipped, $MYSQL_SKIPPED_BEFORE were skipped before"
+  # the sink of MySQL landed the DDL (it did not apply it, so it was not a failure): the counter
+  # of the messages it handled counts it, and the capture did not publish it
+  LANDED_DIRECT_MYSQL=$(( LANDED_DIRECT_MYSQL + 1 ))
+else
+  fail "the sink of MySQL did not handle the DDL that cannot be translated" \
+       "MySQL: $(sink_counter "$SINK_PORT" handled)"
+fi
+
+# the change behind it lands: the note of the row is the one of the last update
+PUBLISHED=$(published_count)
+mysql_root "$DB" -e "UPDATE $TABLE SET note='after-ddl' WHERE order_no='SINK-01';"
+if wait_for_published $(( PUBLISHED + 1 )) 60; then
+  info "the message behind the DDL that cannot be translated is published"
+else
+  fail "the capture published the message behind the DDL that cannot be translated" \
+       "the capture published $(published_count) of $(( PUBLISHED + 1 )) messages"
+fi
+
+DEADLINE=$(( $(date +%s) + 120 ))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+  MYSQL_NOTE=$(mysql_root -N -B "$DEST" -e "SELECT note FROM $TABLE WHERE order_no='SINK-01';")
+  PG_NOTE=$(psql_root -t -A -c "SELECT note FROM \"$DEST\".\"$TABLE\" WHERE order_no='SINK-01';")
+  [ "$MYSQL_NOTE" = "after-ddl" ] && [ "$PG_NOTE" = "after-ddl" ] && break
+  sleep 1
+done
+[ "$MYSQL_NOTE" = "after-ddl" ] \
+  && pass "the message behind the DDL that cannot be translated landed in MySQL" \
+       "the note is $MYSQL_NOTE" \
+  || fail "the message behind the DDL that cannot be translated did not land in MySQL" \
+          "the note is $MYSQL_NOTE"
+[ "$PG_NOTE" = "after-ddl" ] \
+  && pass "the message behind the DDL that cannot be translated landed in PostgreSQL" \
+       "the note is $PG_NOTE" \
+  || fail "the message behind the DDL that cannot be translated did not land in PostgreSQL" \
+          "the note is $PG_NOTE"
+
+# the DDL was refused, not applied: the view is not there
+PG_VIEW=$(psql_root -t -A -c "SELECT COUNT(*) FROM information_schema.views WHERE table_schema = '$DEST' AND table_name = 'v_sink_ddl';")
+[ "$PG_VIEW" = "0" ] && pass "the DDL that cannot be translated was not applied in PostgreSQL" \
+                         "the view v_sink_ddl does not exist" \
+                      || fail "the DDL that cannot be translated was applied in PostgreSQL" \
+                             "$PG_VIEW views hold v_sink_ddl"
+write_workload
+
+# ---------------------------------------------------------------------------
+# 9. two sinks of the same consumer group
 # ---------------------------------------------------------------------------
 # The second sink of the MySQL landing is a member of the same consumer group as the first one:
 # the two of them share the work, and a message of the group is handled by exactly one of them.
@@ -1466,7 +1625,7 @@ publish_and_check "$GROUP_ROWS" "GROUP-B" "$BEFORE" \
   "the member of the group that came back handled the work of the group"
 
 # ---------------------------------------------------------------------------
-# 9. the entries that a dead member of the group left behind
+# 10. the entries that a dead member of the group left behind
 # ---------------------------------------------------------------------------
 # The last member of the group dies, and a consumer that is not a member of the sink reads the
 # entries that are published: they stay in the pending list of the group, and the member that
@@ -1542,7 +1701,7 @@ fi
 write_workload
 
 # ---------------------------------------------------------------------------
-# 10. the verification
+# 11. the verification
 # ---------------------------------------------------------------------------
 log "comparing the rows of the source with the rows of the destinations"
 SOURCE_ROWS=$(mysql_root -N -B "$DB" -e "SELECT CONCAT_WS('|', id, order_no, amount, qty, COALESCE(note, '#NULL#'), COALESCE(extra, '#NULL#')) FROM $TABLE ORDER BY id;")
@@ -1619,24 +1778,30 @@ fi
 
 # every message of the capture was handled by the group, and by one of its members only: the sum
 # of the counters of the members is the number of the messages
+#
+# The messages that the test writes into the stream directly are counted too: the capture did
+# not publish them, so the expected number of the messages is the number of the ones of the
+# capture plus the ones that the test wrote itself.
 log "checking that every message of the capture was handled once by the group"
 PUBLISHED_TOTAL=$(published_count)
-if wait_for_handled "$PUBLISHED_TOTAL" 60; then
+GROUP_EXPECTED=$(( PUBLISHED_TOTAL + LANDED_DIRECT_MYSQL ))
+PG_EXPECTED=$(( PUBLISHED_TOTAL + LANDED_DIRECT_PG ))
+if wait_for_handled "$PG_EXPECTED" 60 && wait_for_group_handled "$GROUP_EXPECTED" 60; then
   GROUP_TOTAL=$(group_handled)
   PG_TOTAL=$(handled_count "$PG_SINK_PORT")
-  if [ "$GROUP_TOTAL" = "$PUBLISHED_TOTAL" ]; then
+  if [ "$GROUP_TOTAL" = "$GROUP_EXPECTED" ]; then
     pass "the members of the group handled every message of the capture once" \
          "$GROUP_TOTAL messages"
   else
-    fail "the members of the group handled $GROUP_TOTAL messages of the $PUBLISHED_TOTAL of the capture" \
-         "$GROUP_TOTAL messages instead of $PUBLISHED_TOTAL"
+    fail "the members of the group handled $GROUP_TOTAL messages of the $GROUP_EXPECTED expected" \
+         "$GROUP_TOTAL messages instead of $GROUP_EXPECTED"
   fi
-  if [ "$PG_TOTAL" = "$PUBLISHED_TOTAL" ]; then
+  if [ "$PG_TOTAL" = "$PG_EXPECTED" ]; then
     pass "the sink of PostgreSQL handled every message of the capture" \
          "$PG_TOTAL messages"
   else
-    fail "the sink of PostgreSQL handled $PG_TOTAL messages of the $PUBLISHED_TOTAL of the capture" \
-         "$PG_TOTAL messages instead of $PUBLISHED_TOTAL"
+    fail "the sink of PostgreSQL handled $PG_TOTAL messages of the $PG_EXPECTED expected" \
+         "$PG_TOTAL messages instead of $PG_EXPECTED"
   fi
 else
   rc=$?
@@ -1644,7 +1809,7 @@ else
     fail "a sink died" \
          "the sink died before it handled the messages: $(tail -5 "$SINK_DEAD_LOG" 2>/dev/null | tr '\n' ' ')"
   else
-    fail "the group and the sink of PostgreSQL did not handle the $PUBLISHED_TOTAL messages of the capture" \
+    fail "the group and the sink of PostgreSQL did not handle the $GROUP_EXPECTED messages" \
          "the group handled $(group_handled), PostgreSQL: $(handled_count "$PG_SINK_PORT")"
   fi
 fi
@@ -1783,7 +1948,7 @@ MYSQL_TECH=$(mysql_root -N -B "$DEST" -e "SELECT __cdc_key FROM $NOPK_TABLE WHER
   || fail "the technical key column holds '$MYSQL_TECH'" "$MYSQL_TECH"
 
 # ---------------------------------------------------------------------------
-# 11. the positions
+# 12. the positions
 # ---------------------------------------------------------------------------
 log "checking the committed positions"
 POSITIONS=$(json_get "localhost:$SINK_PORT/offsets" positions)

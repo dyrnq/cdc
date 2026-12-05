@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.sink.postgresql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
@@ -20,8 +21,10 @@ import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.TableSchemaInfo;
 import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.sink.NonRetryableException;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
+import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
 
 /**
  * Tests of the landing into a PostgreSQL.
@@ -76,6 +79,18 @@ class PostgresLandingTest {
         }
         SinkContext context = new SinkContext("postgresql", "test", List.of(), "", SpiOptions.of(values));
         return new PostgresSinkWriter(context);
+    }
+
+    private static PostgresSinkWriter writer(SkippedRecordHandler skipped, String... options) throws Exception {
+        Map<String, String> values = new LinkedHashMap<>();
+        values.put("url", URL);
+        values.put("username", USER);
+        values.put("password", PASSWORD);
+        values.put("schema", SCHEMA);
+        for (int i = 0; i < options.length; i += 2) {
+            values.put(options[i], options[i + 1]);
+        }
+        return new PostgresSinkWriter(PostgresSinkOptions.from(SpiOptions.of(values)), skipped);
     }
 
     private static Map<String, Object> row(long id, String name) {
@@ -277,6 +292,62 @@ class PostgresLandingTest {
         assertEquals("character varying", columnType("t_order", "note"));
         // the row that was written before the column existed gets the default of MySQL
         assertEquals("", query("SELECT note FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 1"));
+    }
+
+    @Test
+    @DisplayName("a DDL that cannot be translated is a permanent failure")
+    void aDdlThatCannotBeTranslated() throws Exception {
+        assumeAvailable();
+        // The syntax of MySQL is not the syntax of PostgreSQL: the statement is not applied as
+        // it is (the destination would answer with a syntax error, and the sink could not tell
+        // it from a transient failure). The failure is permanent, so the sink waits for an
+        // operator, or it writes the change to the dead letter and goes on with the rest of the
+        // batch.
+        String ddl = "ALTER DATABASE `demo` DEFAULT CHARACTER SET utf8mb4";
+        try (PostgresSinkWriter writer = writer("apply-ddl", "true")) {
+            writer.write(List.of(change(OpType.INSERT, "t_order", row(1L, "first"), "1")));
+            NonRetryableException failure = assertThrows(
+                    NonRetryableException.class,
+                    () -> writer.write(List.of(new SinkRecord(
+                            "flink.demo.t_order", "", OpType.DDL, "demo", "t_order", ddl, 1700000000000L, Map.of()))));
+            assertTrue(
+                    failure.getMessage().contains("cannot be translated"),
+                    "the failure does not say what is wrong: " + failure.getMessage());
+            assertEquals("demo", failure.record().database(), "the failure carries the wrong change");
+        }
+        // the row that was written before the DDL is still there
+        assertEquals(1, count("t_order"));
+    }
+
+    @Test
+    @DisplayName("a DDL that cannot be translated is skipped when the policy says so")
+    void aDdlThatCannotBeTranslatedIsSkipped() throws Exception {
+        assumeAvailable();
+        // The policy of the DDL is 'skip': the statement is dropped, and it is written to the
+        // dead letter, so that it is not lost.
+        List<SinkRecord> reported = new ArrayList<>();
+        String ddl = "ALTER DATABASE `demo` DEFAULT CHARACTER SET utf8mb4";
+        try (PostgresSinkWriter writer =
+                writer((record, reason) -> reported.add(record), "apply-ddl", "true", "ddl-policy", "skip")) {
+            writer.write(List.of(change(OpType.INSERT, "t_order", row(1L, "first"), "1")));
+            writer.write(List.of(new SinkRecord(
+                    "flink.demo.t_order", "", OpType.DDL, "demo", "t_order", ddl, 1700000000000L, Map.of())));
+        }
+        assertEquals(1, count("t_order"));
+        assertEquals(1, reported.size(), "the skipped DDL was not reported: " + reported.size());
+        assertEquals(OpType.DDL, reported.get(0).op(), "the wrong change was reported");
+    }
+
+    @Test
+    @DisplayName("a DDL that carries no statement is not a failure")
+    void aDdlThatCarriesNoStatement() throws Exception {
+        assumeAvailable();
+        // A DDL change that carries no statement has nothing to apply: it is not a failure, and
+        // it does not block the partition.
+        try (PostgresSinkWriter writer = writer("apply-ddl", "true")) {
+            writer.write(List.of(new SinkRecord(
+                    "flink.demo.t_order", "", OpType.DDL, "demo", "t_order", "", 1700000000000L, Map.of())));
+        }
     }
 
     /**

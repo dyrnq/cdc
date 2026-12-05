@@ -10,6 +10,7 @@ import com.dyrnq.cdc.sink.jdbc.JdbcDialect;
 import com.dyrnq.cdc.sink.jdbc.JdbcSinkOptions;
 import com.dyrnq.cdc.sink.jdbc.JdbcSinkWriter;
 import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
+import com.dyrnq.cdc.sink.jdbc.UntranslatableDdlException;
 import com.dyrnq.cdc.sink.jdbc.ValueConversionException;
 import com.dyrnq.cdc.sink.jdbc.WriteColumn;
 import com.dyrnq.cdc.sink.jdbc.WritePlan;
@@ -251,12 +252,32 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
         return sb.toString();
     }
 
+    /**
+     * The statements that apply a DDL of the source to the destination.
+     *
+     * <p>A statement of MySQL that the translation does not know is <b>refused</b>: it is not
+     * applied as it is. The syntax of MySQL is not the syntax of PostgreSQL, so the statement
+     * would be refused by the destination with an error that says nothing about the real cause
+     * (a syntax error), and the sink could not tell it from a transient failure: the batch
+     * would be retried for ever.
+     *
+     * @param ddl    the statement of the source
+     * @param record the DDL
+     * @param schema the schema of the destination
+     * @param table  the table of the destination
+     * @return the statements to execute
+     * @throws UntranslatableDdlException when the statement cannot be translated
+     */
     @Override
     protected List<String> ddlStatements(String ddl, SinkRecord record, String schema, String table) {
+        if (ddl == null || ddl.isBlank()) {
+            // there is no statement to apply: a DDL change that carries no text is not a failure
+            return List.of();
+        }
         List<String> translated = MysqlDdlTranslator.translate(ddl, record.database(), record.table(), schema, table);
         if (translated == null) {
-            // the statement is not a DDL of MySQL: it is applied as it is
-            return super.ddlStatements(ddl, record, schema, table);
+            throw new UntranslatableDdlException("The DDL of the source cannot be translated into the DDL of"
+                    + " PostgreSQL, so it cannot be applied to the destination: " + ddl);
         }
         return translated;
     }

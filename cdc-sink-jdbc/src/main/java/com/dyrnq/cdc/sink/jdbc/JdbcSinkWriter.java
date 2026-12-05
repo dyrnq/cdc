@@ -981,6 +981,13 @@ public class JdbcSinkWriter implements SinkWriter {
     /**
      * Applies the DDL of the source to the destination.
      *
+     * <p>A DDL that the destination cannot understand (a statement of MySQL that cannot be
+     * translated into the DDL of a PostgreSQL) is broken for good: the failure is permanent, so
+     * the policy of the landing of the sink applies (the change waits for an operator, or it goes
+     * to the dead letter and the rest of the batch lands). The policy of the DDL
+     * ({@code ddl-policy=skip}) skips it as well, and the DDL is then written to the dead letter,
+     * so that it is not lost.
+     *
      * @param conn   the connection to the destination
      * @param record the DDL
      * @param group  the group of the DDL
@@ -991,7 +998,19 @@ public class JdbcSinkWriter implements SinkWriter {
             LOG.info("The DDL is not applied (apply-ddl is off): " + record.ddl());
             return;
         }
-        for (String sql : ddlStatements(record.ddl(), record, group.schema, group.table)) {
+        List<String> statements;
+        try {
+            statements = ddlStatements(record.ddl(), record, group.schema, group.table);
+        } catch (UntranslatableDdlException e) {
+            if (!options.ddlSkip()) {
+                throw new NonRetryableException(record, e.getMessage(), e);
+            }
+            LOG.log(Level.SEVERE, "The DDL is skipped: " + e.getMessage(), e);
+            // the DDL is dropped: it is written to the dead letter, so that it is not lost
+            skipped.onSkipped(record, e.getMessage());
+            return;
+        }
+        for (String sql : statements) {
             if (sql == null || sql.isBlank()) {
                 continue;
             }
@@ -1129,13 +1148,22 @@ public class JdbcSinkWriter implements SinkWriter {
     /**
      * Builds the plan of a change: the columns that are written and the conflict target.
      *
+     * <p>A change whose conflict target does not exist in the destination will never land: the
+     * failure is permanent, and the policy of the landing of the sink applies (the change waits
+     * for an operator, or it goes to the dead letter and the rest of the batch lands).
+     *
      * @param record the change
      * @param source the schema of the source
      * @param dest   the table of the destination
      * @return the plan
      */
     protected WritePlan plan(SinkRecord record, TableSchemaInfo source, DestTable dest) {
-        return planner.plan(record, source, dest);
+        try {
+            return planner.plan(record, source, dest);
+        } catch (IllegalStateException e) {
+            // the conflict target does not exist in the destination: the change cannot be landed
+            throw new NonRetryableException(record, e.getMessage(), e);
+        }
     }
 
     /**

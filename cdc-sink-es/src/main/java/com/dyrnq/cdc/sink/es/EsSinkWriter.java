@@ -28,6 +28,14 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  * request is split when it is bigger than the option {@code bulk-size}). A bulk that holds an
  * error fails the whole batch, so the batch is retried and nothing is lost.
  *
+ * <p><b>The failures of the items of a bulk are told apart</b>: a failure that is permanent (the
+ * document does not fit the mapping of the index, a date that is not a date) is the failure of
+ * one document, and the change is refused (a {@link NonRetryableException}), so that the policy
+ * of the landing of the sink applies (it waits for an operator, or the change goes to the dead
+ * letter and the rest of the batch lands). A failure that is not known to be permanent (the
+ * cluster is busy, a shard is missing) is a transient one: the batch is retried and nothing is
+ * lost.
+ *
  * <p>The DDL of the source is <b>not</b> applied: an index has no table to alter. It is logged,
  * and the mapping of the index comes from the schema of the source instead.
  *
@@ -129,12 +137,88 @@ public final class EsSinkWriter implements SinkWriter {
         for (int i = 0; i < records.size(); i += size) {
             List<SinkRecord> chunk = records.subList(i, Math.min(records.size(), i + size));
             StringBuilder body = new StringBuilder(chunk.size() * 256);
+            // The number of the first action of every change: a change can carry two actions
+            // (the document of the old identity is removed before the new one is written), so
+            // the number of the item of the answer is the number of the action, not of the
+            // change.
+            List<Integer> actions = new ArrayList<>();
+            int count = 0;
             for (SinkRecord record : chunk) {
                 check(record, fields);
-                EsDocuments.append(body, index, record, options.includeMeta(), options.includeFts(), fields);
+                actions.add(count);
+                count += EsDocuments.append(body, index, record, options.includeMeta(), options.includeFts(), fields);
             }
-            client.bulk(body.toString());
+            List<EsBulkFailure> failures = client.bulk(body.toString());
+            if (!failures.isEmpty()) {
+                throw failure(chunk, actions, failures);
+            }
         }
+    }
+
+    /**
+     * Turns the failures of a bulk into the failure of the landing.
+     *
+     * <p>A failure that is permanent (the document does not fit the mapping of the index, a date
+     * that is not a date) is the failure of one document: the change is refused with a
+     * {@link NonRetryableException}, so that the policy of the landing of the sink applies (the
+     * change waits for an operator, or it goes to the dead letter and the rest of the batch
+     * lands). A failure that is not known to be permanent (the cluster is busy, a shard is
+     * missing) is transient: the batch is retried and nothing is lost.
+     *
+     * @param chunk    the changes of the request
+     * @param actions  the number of the first action of every change
+     * @param failures the failures of the items
+     * @return the failure to throw
+     */
+    static Exception failure(List<SinkRecord> chunk, List<Integer> actions, List<EsBulkFailure> failures) {
+        for (EsBulkFailure failure : failures) {
+            if (!failure.permanent()) {
+                // one of the failures is not known to be permanent: the batch is retried
+                return new java.io.IOException("The bulk request of Elasticsearch failed: " + reasons(failures));
+            }
+        }
+        EsBulkFailure broken = failures.get(0);
+        SinkRecord record = recordOf(chunk, actions, broken.item());
+        String subject =
+                record == null ? "a change" : record.database() + "." + record.table() + " (key " + record.key() + ")";
+        return new NonRetryableException(
+                record, "The document of " + subject + " cannot be indexed: " + broken.type() + ": " + broken.reason());
+    }
+
+    /**
+     * The reasons of the failures of a bulk, as a text.
+     *
+     * @param failures the failures of the items
+     * @return the reasons
+     */
+    private static String reasons(List<EsBulkFailure> failures) {
+        List<String> reasons = new ArrayList<>();
+        for (EsBulkFailure failure : failures) {
+            reasons.add(failure.type() + ": " + failure.reason());
+        }
+        return String.join(", ", reasons);
+    }
+
+    /**
+     * The change an item of a bulk belongs to.
+     *
+     * <p>The actions of a change are contiguous and in the order of the changes, so the change
+     * of an item is the last one whose first action comes before the item.
+     *
+     * @param chunk   the changes of the request
+     * @param actions the number of the first action of every change
+     * @param item    the number of the item of the answer
+     * @return the change the item belongs to, {@code null} when it is not known
+     */
+    static SinkRecord recordOf(List<SinkRecord> chunk, List<Integer> actions, int item) {
+        SinkRecord found = null;
+        for (int i = 0; i < chunk.size(); i++) {
+            if (actions.get(i) > item) {
+                break;
+            }
+            found = chunk.get(i);
+        }
+        return found;
     }
 
     /**

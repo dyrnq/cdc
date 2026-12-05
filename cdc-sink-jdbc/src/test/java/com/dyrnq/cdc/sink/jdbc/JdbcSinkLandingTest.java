@@ -701,6 +701,59 @@ class JdbcSinkLandingTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
+    @DisplayName("a change whose conflict target is not in the destination is a permanent failure")
+    void aConflictTargetThatIsNotInTheDestination(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The conflict target of the source is the column 'id', but the table of the destination
+        // does not have it (the evolution of the schema is off): the upsert can never be
+        // written. The failure is permanent, so the sink waits for an operator, or it writes
+        // the change to the dead letter and goes on with the rest of the batch.
+        createTable(database, "t_order", "name VARCHAR(64) NOT NULL, PRIMARY KEY (name)");
+        try (JdbcSinkWriter writer = writer(database, "schema-evolution", "none", "apply-ddl", "true")) {
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "1"))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+            SinkRecord broken = ((NonRetryableException) failure).record();
+            assertNotNull(broken, "the failure does not carry the change that cannot be landed");
+            assertEquals("1", broken.key(), "the failure carries the wrong change: " + broken.summary());
+            assertTrue(
+                    failure.getMessage().contains("id"),
+                    "the failure does not say which column is missing: " + failure.getMessage());
+        }
+    }
+
+    /**
+     * Creates a table of the destination, the way the test needs it.
+     *
+     * @param database the database
+     * @param table    the name of the table
+     * @param columns  the columns of the table
+     */
+    private static void createTable(TestDatabases.Database database, String table, String columns) {
+        boolean mysql = "mysql".equals(database.name());
+        String schema = mysql ? "`" + SCHEMA + "`" : "\"" + SCHEMA + "\"";
+        try (Connection c = TestDatabases.connect(database);
+                Statement statement = c.createStatement()) {
+            statement.execute(
+                    mysql ? "CREATE DATABASE IF NOT EXISTS " + schema : "CREATE SCHEMA IF NOT EXISTS " + schema);
+            statement.execute("CREATE TABLE " + schema + "." + (mysql ? "`" + table + "`" : "\"" + table + "\"") + " ("
+                    + columns + ")");
+        } catch (SQLException e) {
+            throw new IllegalStateException("the table of the test cannot be created", e);
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
     @DisplayName("a value that cannot be converted is a permanent failure, the sink is told which one it is")
     void aValueThatCannotBeConverted(TestDatabases.Database database) throws Exception {
         assumeAvailable(database);

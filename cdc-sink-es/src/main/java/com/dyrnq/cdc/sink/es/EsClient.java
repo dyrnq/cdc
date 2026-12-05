@@ -39,7 +39,7 @@ public final class EsClient implements AutoCloseable {
 
     private final RestClient client;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /**
      * Opens the client.
@@ -151,9 +151,9 @@ public final class EsClient implements AutoCloseable {
         Response response = client.performRequest(request);
         String answer = body(response);
         if (answer.isEmpty()) {
-            return mapper.createObjectNode();
+            return MAPPER.createObjectNode();
         }
-        return mapper.readTree(answer);
+        return MAPPER.readTree(answer);
     }
 
     /**
@@ -172,33 +172,66 @@ public final class EsClient implements AutoCloseable {
     /**
      * Sends a bulk request.
      *
+     * <p>The request itself can fail (the cluster is not reachable): the failure is then an
+     * {@link IOException}, which is a transient one. The request can also succeed while some of
+     * the documents are refused: the failures of the items are returned then, and the caller
+     * tells the permanent ones from the transient ones.
+     *
      * @param body the body of the request (the NDJSON of the actions)
-     * @throws IOException when the request fails or when one of the actions fails
+     * @return the failures of the items, empty when every item was accepted
+     * @throws IOException when the request cannot be sent
      */
-    public void bulk(String body) throws IOException {
+    public List<EsBulkFailure> bulk(String body) throws IOException {
         Request request = new Request("POST", "/_bulk");
         request.setJsonEntity(body);
         Response response = client.performRequest(request);
-        String answer = body(response);
-        if (answer.isEmpty()) {
-            return;
+        return failures(body(response));
+    }
+
+    /**
+     * The failures of the items of a bulk request.
+     *
+     * <p>The answer of a bulk holds one item per action, in the order of the actions: the number
+     * of the item is the number of the action, so that the change that failed is known.
+     *
+     * @param answer the answer of the cluster, as a text
+     * @return the failures of the items, empty when every item was accepted
+     * @throws IOException when the answer cannot be read
+     */
+    static List<EsBulkFailure> failures(String answer) throws IOException {
+        List<EsBulkFailure> failures = new ArrayList<>();
+        if (answer == null || answer.isEmpty()) {
+            return failures;
         }
-        JsonNode root = mapper.readTree(answer);
-        if (!root.path("errors").asBoolean(false)) {
-            return;
-        }
-        List<String> errors = new ArrayList<>();
-        for (JsonNode item : root.path("items")) {
-            JsonNode error = item.path("index").path("error");
-            if (error.isMissingNode()) {
-                error = item.path("delete").path("error");
+        JsonNode root = MAPPER.readTree(answer);
+        int item = 0;
+        for (JsonNode node : root.path("items")) {
+            JsonNode error = errorOf(node);
+            if (error != null) {
+                failures.add(new EsBulkFailure(
+                        item,
+                        error.path("type").asText("error"),
+                        error.path("reason").asText("")));
             }
+            item++;
+        }
+        return failures;
+    }
+
+    /**
+     * The error of an item of a bulk, whatever the action of the item is.
+     *
+     * @param item the item of the answer
+     * @return the error, {@code null} when the item was accepted
+     */
+    private static JsonNode errorOf(JsonNode item) {
+        for (String action : List.of("index", "create", "update", "delete")) {
+            JsonNode error = item.path(action).path("error");
             if (!error.isMissingNode()) {
-                errors.add(error.path("type").asText("error") + ": "
-                        + error.path("reason").asText(""));
+                return error;
             }
         }
-        throw new IOException("The bulk request of Elasticsearch failed: " + String.join(", ", errors));
+        return null;
     }
 
     /**

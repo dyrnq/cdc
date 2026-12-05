@@ -25,9 +25,10 @@ import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
  *     <li>the foreign keys are dropped: the table they point at may not exist yet.</li>
  * </ul>
  *
- * <p>The translation is a best effort: a statement it does not know is left alone (the caller
- * then applies it as it is), so an unknown statement fails in the database instead of being
- * silently dropped.
+ * <p>The translation is a best effort: a statement it does not know is <b>not</b> translated
+ * ({@link #translate} returns {@code null}), so that the caller refuses it instead of applying
+ * the syntax of MySQL to a PostgreSQL: an unknown statement fails in the database instead of
+ * being silently dropped.
  */
 public final class MysqlDdlTranslator {
 
@@ -60,7 +61,7 @@ public final class MysqlDdlTranslator {
      * @param schema      the schema of the destination
      * @param table       the table of the destination
      * @return the statements of PostgreSQL, {@code null} when the statement is not a DDL of MySQL
-     *         this class knows (the caller applies it as it is then)
+     *         this class knows (the caller refuses it then)
      */
     public static List<String> translate(String ddl, String sourceDb, String sourceTable, String schema, String table) {
         if (ddl == null || ddl.isBlank()) {

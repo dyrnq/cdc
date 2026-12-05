@@ -429,14 +429,21 @@ public final class EsDocuments {
      * @param includeMeta whether the metadata of the change is added to the document
      * @param includeFts  whether the column of the timestamp of the materialization is written to
      *                    the document
+     * @return the number of the actions that were appended
      */
-    public static void append(
+    public static int append(
             StringBuilder sb, String index, SinkRecord record, boolean includeMeta, boolean includeFts) {
-        append(sb, index, record, includeMeta, includeFts, EsMapping.fields(record.schema(), EsDecimal.SCALED_FLOAT));
+        return append(
+                sb, index, record, includeMeta, includeFts, EsMapping.fields(record.schema(), EsDecimal.SCALED_FLOAT));
     }
 
     /**
      * Appends one change to the body of a bulk request.
+     *
+     * <p>A change can carry two actions (the document of the old identity is removed before the
+     * new one is written), so the number of the actions it carries is returned: the answer of
+     * the cluster holds one item per action, and the number of the item is the number of the
+     * action.
      *
      * @param sb          the buffer
      * @param index       the name of the index
@@ -445,8 +452,9 @@ public final class EsDocuments {
      * @param includeFts  whether the column of the timestamp of the materialization is written to
      *                    the document
      * @param fields      the fields of the index, by the name of the column
+     * @return the number of the actions that were appended
      */
-    public static void append(
+    public static int append(
             StringBuilder sb,
             String index,
             SinkRecord record,
@@ -456,12 +464,14 @@ public final class EsDocuments {
         String id = idOf(record);
         if (record.op() == OpType.DELETE) {
             appendDelete(sb, index, id);
-            return;
+            return 1;
         }
+        int actions = 0;
         String oldId = oldIdOf(record);
         if (oldId != null && !oldId.equals(id)) {
             // the row changed its identity: the document of the old identity is removed
             appendDelete(sb, index, oldId);
+            actions++;
         }
         ObjectNode action = NODES.objectNode();
         ObjectNode indexAction = action.putObject("index");
@@ -469,6 +479,7 @@ public final class EsDocuments {
         indexAction.put("_id", id);
         sb.append(action.toString()).append('\n');
         sb.append(document(record, includeMeta, includeFts, fields).toString()).append('\n');
+        return actions + 1;
     }
 
     /**
