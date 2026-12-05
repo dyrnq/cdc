@@ -1,5 +1,8 @@
 package com.dyrnq.cdc.mq.kafka;
 
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -41,7 +44,9 @@ import com.dyrnq.cdc.spi.SpiOptions;
  * cdc.capture.mq.options.sasl.jaas.config: org.apache.kafka.common.security.plain.PlainLoginModule required username="cdc" password="secret";
  * }</pre>
  * The names of the properties of the client are the ones of Kafka itself (with the dots), the
- * options of this implementation are the ones above (with the dashes).
+ * options of this implementation are the ones above (with the dashes). The camel case spelling
+ * of an option is the same option: {@code maxPollRecords} configures {@code max-poll-records},
+ * and the name with the dashes wins when both are set.
  */
 public class KafkaOptions {
 
@@ -53,12 +58,13 @@ public class KafkaOptions {
     /**
      * The options that this implementation reads itself; the other ones are handed over to the
      * client of Kafka.
+     *
+     * <p>The name of an option is written with the dashes, and the camel case spelling of it is
+     * the same option (see {@link SpiOptions#camelCase(String)}).
      */
-    private static final Set<String> OWN_OPTIONS = Set.of(
+    private static final List<String> OWN_OPTIONS = List.of(
             "bootstrap-servers",
-            "bootstrapServers",
             "client-id",
-            "clientId",
             "acks",
             "idempotence",
             "max-in-flight",
@@ -67,19 +73,35 @@ public class KafkaOptions {
             "max-request-size",
             "buffer-memory",
             "compression-type",
-            "compressionType",
             "topic-partitions",
-            "topicPartitions",
             "replication-factor",
-            "replicationFactor",
             "max-poll-records",
-            "maxPollRecords",
             "auto-offset-reset",
-            "autoOffsetReset",
             "max-poll-interval-ms",
-            "maxPollIntervalMs",
-            "ensure-topic-retry-ms",
-            "ensureTopicRetryMs");
+            "ensure-topic-retry-ms");
+
+    /**
+     * The keys of the options that this implementation reads itself: the name with the dashes and
+     * the camel case spelling of it.
+     *
+     * <p>Both of them are kept away from the client of Kafka: the client complains about a
+     * configuration it does not know, and the value of the option would be ignored anyway.
+     */
+    private static final Set<String> OWN_KEYS = ownKeys();
+
+    /**
+     * The keys of the options that this implementation reads itself.
+     *
+     * @return the keys
+     */
+    private static Set<String> ownKeys() {
+        Set<String> keys = new HashSet<>();
+        for (String name : OWN_OPTIONS) {
+            keys.add(name);
+            keys.add(SpiOptions.camelCase(name));
+        }
+        return Collections.unmodifiableSet(keys);
+    }
 
     private final SpiOptions options;
 
@@ -94,7 +116,7 @@ public class KafkaOptions {
      * @return the brokers, comma separated
      */
     public String bootstrapServers() {
-        return options.getAny(DEFAULT_BOOTSTRAP_SERVERS, "bootstrap-servers", "bootstrapServers");
+        return options.getAny(DEFAULT_BOOTSTRAP_SERVERS, "bootstrap-servers");
     }
 
     /**
@@ -102,7 +124,7 @@ public class KafkaOptions {
      * @return the client id
      */
     public String clientId(String defaultClientId) {
-        return options.getAny(defaultClientId, "client-id", "clientId");
+        return options.getAny(defaultClientId, "client-id");
     }
 
     /**
@@ -158,7 +180,7 @@ public class KafkaOptions {
      * @return the compression type
      */
     public String compressionType() {
-        return options.getAny("none", "compression-type", "compressionType");
+        return options.getAny("none", "compression-type");
     }
 
     /**
@@ -186,7 +208,7 @@ public class KafkaOptions {
      * @return the initial offset strategy ({@code earliest} or {@code latest})
      */
     public String autoOffsetReset() {
-        return options.getAny("earliest", "auto-offset-reset", "autoOffsetReset");
+        return options.getAny("earliest", "auto-offset-reset");
     }
 
     /**
@@ -223,7 +245,7 @@ public class KafkaOptions {
     public Properties clientProperties() {
         Properties p = new Properties();
         for (Map.Entry<String, String> e : options.asMap().entrySet()) {
-            if (!OWN_OPTIONS.contains(e.getKey())) {
+            if (!OWN_KEYS.contains(e.getKey())) {
                 p.put(e.getKey(), e.getValue());
             }
         }

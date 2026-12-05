@@ -1,6 +1,7 @@
 package com.dyrnq.cdc.mq.kafka;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Map;
@@ -108,5 +109,88 @@ class KafkaOptionsTest {
         // passthrough of the property of the client ("bootstrap.servers") does not replace them
         Properties props = KafkaMqProducer.buildProps(options(Map.of("bootstrap.servers", "10.0.0.9:9092")));
         assertEquals(KafkaOptions.DEFAULT_BOOTSTRAP_SERVERS, props.get(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG));
+    }
+
+    @Test
+    @DisplayName("an option spelled in camel case is the option")
+    void theCamelCaseSpellingIsTheOption() {
+        KafkaOptions options = options(Map.ofEntries(
+                Map.entry("bootstrapServers", "10.0.0.9:9092"),
+                Map.entry("clientId", "cdc-1"),
+                Map.entry("acks", "all"),
+                Map.entry("idempotence", "false"),
+                Map.entry("maxInFlight", "3"),
+                Map.entry("lingerMs", "50"),
+                Map.entry("batchSize", "32768"),
+                Map.entry("maxRequestSize", "1048576"),
+                Map.entry("bufferMemory", "2097152"),
+                Map.entry("compressionType", "lz4"),
+                Map.entry("topicPartitions", "8"),
+                Map.entry("replicationFactor", "3"),
+                Map.entry("maxPollRecords", "100"),
+                Map.entry("autoOffsetReset", "latest"),
+                Map.entry("maxPollIntervalMs", "300000"),
+                Map.entry("ensureTopicRetryMs", "15000")));
+
+        assertEquals("10.0.0.9:9092", options.bootstrapServers());
+        assertEquals("cdc-1", options.clientId("cdc-capture"));
+        assertEquals("all", options.acks());
+        assertFalse(options.idempotence());
+        assertEquals(3, options.maxInFlight());
+        assertEquals(50, options.lingerMs());
+        assertEquals(32768, options.batchSize());
+        assertEquals(1048576L, options.maxRequestSize());
+        assertEquals(2097152L, options.bufferMemory());
+        assertEquals("lz4", options.compressionType());
+        assertEquals(8, options.topicPartitions());
+        assertEquals((short) 3, options.replicationFactor());
+        assertEquals(100, options.maxPollRecords());
+        assertEquals("latest", options.autoOffsetReset());
+        assertEquals(300000, options.maxPollIntervalMs());
+        assertEquals(15000L, options.ensureTopicRetryMs());
+    }
+
+    @Test
+    @DisplayName("the name with the dashes wins when both are set")
+    void theNameWithTheDashesWins() {
+        KafkaOptions options = options(Map.of(
+                "max-in-flight", "3",
+                "maxInFlight", "9",
+                "linger-ms", "50",
+                "lingerMs", "900"));
+        assertEquals(3, options.maxInFlight());
+        assertEquals(50, options.lingerMs());
+    }
+
+    @Test
+    @DisplayName("the options of this implementation do not reach the client of Kafka")
+    void theOwnOptionsDoNotReachTheClient() {
+        Properties props = options(Map.ofEntries(
+                        Map.entry("maxInFlight", "3"),
+                        Map.entry("lingerMs", "50"),
+                        Map.entry("batchSize", "32768"),
+                        Map.entry("maxRequestSize", "1048576"),
+                        Map.entry("bufferMemory", "2097152"),
+                        Map.entry("topicPartitions", "8"),
+                        Map.entry("replicationFactor", "3"),
+                        Map.entry("maxPollRecords", "100"),
+                        Map.entry("maxPollIntervalMs", "300000"),
+                        Map.entry("ensureTopicRetryMs", "15000"),
+                        Map.entry("security.protocol", "PLAINTEXT")))
+                .clientProperties();
+        assertFalse(
+                props.containsKey("maxInFlight"),
+                "the options of this implementation are not the properties of the client");
+        assertFalse(props.containsKey("lingerMs"));
+        assertFalse(props.containsKey("batchSize"));
+        assertFalse(props.containsKey("maxRequestSize"));
+        assertFalse(props.containsKey("bufferMemory"));
+        assertFalse(props.containsKey("topicPartitions"));
+        assertFalse(props.containsKey("replicationFactor"));
+        assertFalse(props.containsKey("maxPollRecords"));
+        assertFalse(props.containsKey("maxPollIntervalMs"));
+        assertFalse(props.containsKey("ensureTopicRetryMs"));
+        // the properties of the client are handed over as they are
+        assertEquals("PLAINTEXT", props.get("security.protocol"));
     }
 }

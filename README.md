@@ -1936,7 +1936,9 @@ against it.
 
 The options are read from a free form namespace of the configuration, and the keys are handed over
 **verbatim** (the kebab case included — the name of an option in the configuration is the name of
-the key in the code):
+the key in the code). The **camel case spelling of an option is the same option**: an option that
+is named `max-poll-records` is read under the name `maxPollRecords` too, and the name with the
+dashes wins when both are set:
 
 | Namespace                     | Read by            | Example                                                                                      |
 | ----------------------------- | ------------------ | -------------------------------------------------------------------------------------------- |

@@ -42,6 +42,27 @@ class SpiOptionsTest {
     }
 
     @Test
+    @DisplayName("the camel case spelling of an option is the option")
+    void theCamelCaseSpellingIsTheOption() {
+        // the name of an option is written with the dashes, and the camel case spelling of it
+        // is the same option
+        SpiOptions options = SpiOptions.of(Map.of("autoCreate", "true"));
+        assertEquals("true", options.get("auto-create"));
+        assertEquals("true", options.get("auto-create", "false"));
+        assertTrue(options.getBoolean("auto-create", false));
+        assertTrue(options.has("auto-create"));
+        assertEquals("true", options.getAny("false", "auto-create"));
+    }
+
+    @Test
+    @DisplayName("the name with the dashes wins when both are set")
+    void theNameWithTheDashesWins() {
+        SpiOptions options = SpiOptions.of(Map.of("auto-create", "true", "autoCreate", "false"));
+        assertEquals("true", options.get("auto-create"));
+        assertTrue(options.getBoolean("auto-create", false));
+    }
+
+    @Test
     @DisplayName("an option can be spelled in more than one way")
     void readsAnySpelling() {
         assertEquals("true", options().getAny("false", "auto-create", "autoCreate"));

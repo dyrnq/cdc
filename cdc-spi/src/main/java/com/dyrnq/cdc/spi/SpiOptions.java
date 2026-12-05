@@ -15,6 +15,10 @@ import java.util.Properties;
  * <b>verbatim</b> (kebab case included), so the name of an option in the configuration is the name
  * of the key in the code.
  *
+ * <p>The name of an option is written with the dashes, and the <b>camel case spelling of it is
+ * the same option</b>: an option that is named {@code max-poll-records} is read under the name
+ * {@code maxPollRecords} too. The name with the dashes wins when both are set.
+ *
  * <p>The keys are the contract of an implementation: an implementation has to document the options
  * it understands. The ones that are not understood are ignored, so that a configuration can carry
  * the options of several implementations at the same time.
@@ -80,11 +84,15 @@ public final class SpiOptions {
     /**
      * Reads an option.
      *
+     * <p>The camel case spelling of the name is read as well: an option that is named
+     * {@code max-poll-records} is read under the name {@code maxPollRecords} too. The name with
+     * the dashes wins when both are set.
+     *
      * @param key the name of the option
      * @return the value, or {@code null} when the option is not set
      */
     public String get(String key) {
-        return values.get(key);
+        return value(key);
     }
 
     /**
@@ -95,7 +103,7 @@ public final class SpiOptions {
      * @return the value
      */
     public String get(String key, String defaultValue) {
-        String value = values.get(key);
+        String value = value(key);
         return value == null ? defaultValue : value;
     }
 
@@ -109,7 +117,7 @@ public final class SpiOptions {
      */
     public String getAny(String defaultValue, String... keys) {
         for (String key : keys) {
-            String value = values.get(key);
+            String value = value(key);
             if (value != null) {
                 return value;
             }
@@ -125,7 +133,7 @@ public final class SpiOptions {
      * @return the value
      */
     public boolean getBoolean(String key, boolean defaultValue) {
-        String value = values.get(key);
+        String value = value(key);
         if (value == null || value.isBlank()) {
             return defaultValue;
         }
@@ -144,7 +152,7 @@ public final class SpiOptions {
      * @throws IllegalArgumentException when the option is set but is not a number
      */
     public int getInt(String key, int defaultValue) {
-        String value = values.get(key);
+        String value = value(key);
         if (value == null || value.isBlank()) {
             return defaultValue;
         }
@@ -164,7 +172,7 @@ public final class SpiOptions {
      * @throws IllegalArgumentException when the option is set but is not a number
      */
     public long getLong(String key, long defaultValue) {
-        String value = values.get(key);
+        String value = value(key);
         if (value == null || value.isBlank()) {
             return defaultValue;
         }
@@ -180,7 +188,56 @@ public final class SpiOptions {
      * @return whether the option is set
      */
     public boolean has(String key) {
-        return values.containsKey(key);
+        return value(key) != null;
+    }
+
+    /**
+     * The value of an option: the name as it is, and the camel case spelling of it.
+     *
+     * <p>The name with the dashes is the name of the option, and the camel case spelling of it
+     * is the same option: a configuration that writes {@code maxPollRecords} configures the
+     * option {@code max-poll-records}. The name with the dashes wins when both are set.
+     *
+     * @param key the name of the option
+     * @return the value, or {@code null} when the option is not set
+     */
+    private String value(String key) {
+        if (key == null) {
+            return null;
+        }
+        String value = values.get(key);
+        if (value != null) {
+            return value;
+        }
+        String camel = camelCase(key);
+        if (camel.equals(key)) {
+            return null;
+        }
+        return values.get(camel);
+    }
+
+    /**
+     * The camel case spelling of the name of an option.
+     *
+     * @param key the name of the option
+     * @return the name in camel case
+     */
+    public static String camelCase(String key) {
+        if (key == null || key.indexOf('-') < 0) {
+            return key;
+        }
+        StringBuilder sb = new StringBuilder(key.length());
+        boolean upper = false;
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c == '-') {
+                upper = true;
+                continue;
+            }
+            sb.append(upper ? Character.toUpperCase(c) : c);
+            upper = false;
+        }
+        return sb.toString();
     }
 
     @Override
