@@ -437,6 +437,146 @@ class JdbcSinkLandingTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
+    @DisplayName("a change without a key is not landed in a table without a primary key")
+    void aChangeWithoutAKeyIsNotLanded(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The table of the source has no primary key: the identity of the row is the key of the
+        // message. The capture builds no key (key-strategy=NONE), so the change has no identity
+        // at all: it cannot be written (the technical key column would be NULL, and a NULL never
+        // matches a unique constraint) and it cannot be folded with the other changes either
+        // (they would all look like the same row).
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_event", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), source, "1")));
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(
+                            change(
+                                    OpType.INSERT,
+                                    "t_event",
+                                    row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                                    source,
+                                    null),
+                            change(
+                                    OpType.INSERT,
+                                    "t_event",
+                                    row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                                    source,
+                                    null))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+            assertTrue(
+                    failure.getMessage().contains("has no key"),
+                    "the failure does not say that the change has no key: " + failure.getMessage());
+            SinkRecord broken = ((NonRetryableException) failure).record();
+            assertNotNull(broken, "the failure does not carry the change that cannot be landed");
+            assertEquals("second", broken.row().get("name"), "the failure carries the wrong change");
+        }
+        // The batch that cannot be landed is not written: the row of the first change is the only
+        // one there.
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_event"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a delete without a key is refused, it does not remove a row silently")
+    void aDeleteWithoutAKeyIsRefused(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The delete of a row that cannot be identified removes nothing: the row of the
+        // destination is not the one that the source deleted, and the change is not even a
+        // failure. It has to be refused.
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_event", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), source, "1")));
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(change(
+                            OpType.DELETE,
+                            "t_event",
+                            row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                            source,
+                            null))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+            assertTrue(
+                    failure.getMessage().contains("has no key"),
+                    "the failure does not say that the change has no key: " + failure.getMessage());
+        }
+        // The row of the destination is still there: the delete did not remove a row that it
+        // cannot identify.
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_event"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("the changes that cannot be identified are not folded into one row")
+    void theChangesThatCannotBeIdentifiedAreNotFolded(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The table of the destination is not the one the landing creates: its technical key
+        // column accepts NULL (the table of a destination that was not created by the landing,
+        // the one of an older version of the tool). The changes of a batch that cannot be
+        // identified all have the same fold key, so only the last one of them would be written
+        // and the others would be lost without a trace.
+        createTableWithANullableKey(database, "t_event");
+        TableSchemaInfo source = new TableSchemaInfo(ORDER.columns(), List.of());
+        try (JdbcSinkWriter writer = writer(database)) {
+            Exception failure = assertThrows(
+                    Exception.class,
+                    () -> writer.write(List.of(
+                            change(
+                                    OpType.INSERT,
+                                    "t_event",
+                                    row(2L, "second", "20.00", "2024-01-15T10:20:30.123Z"),
+                                    source,
+                                    null),
+                            change(
+                                    OpType.INSERT,
+                                    "t_event",
+                                    row(3L, "third", "30.00", "2024-01-15T10:20:30.123Z"),
+                                    source,
+                                    null))));
+            assertTrue(
+                    failure instanceof NonRetryableException,
+                    "the failure is not a permanent one: " + failure.getClass().getName() + ": "
+                            + failure.getMessage());
+        }
+        // Neither of the two changes is written: before the fix, one of them was written and the
+        // other one was lost.
+        assertEquals(0, TestDatabases.count(database, SCHEMA, "t_event"));
+    }
+
+    /**
+     * Creates the table of the destination with a technical key column that accepts NULL.
+     *
+     * @param database the database
+     * @param table    the name of the table
+     * @throws SQLException when the table cannot be created
+     */
+    private static void createTableWithANullableKey(TestDatabases.Database database, String table) throws SQLException {
+        try (Connection c = TestDatabases.connect(database);
+                Statement statement = c.createStatement()) {
+            JdbcDialect dialect = JdbcDialects.detect(c, database.url());
+            statement.execute(dialect.createSchemaSql(SCHEMA));
+            statement.execute(
+                    "mysql".equals(database.name())
+                            ? "CREATE TABLE IF NOT EXISTS `" + SCHEMA + "`.`" + table
+                                    + "` (`id` BIGINT NOT NULL, `name`"
+                                    + " VARCHAR(64), `amount` DECIMAL(10,2), `created_at` DATETIME(3), `__cdc_key` VARCHAR(512))"
+                            : "CREATE TABLE IF NOT EXISTS \"" + SCHEMA + "\".\"" + table
+                                    + "\" (\"id\" BIGINT NOT NULL, \"name\""
+                                    + " VARCHAR(64), \"amount\" NUMERIC(10,2), \"created_at\" TIMESTAMP(3), \"__cdc_key\""
+                                    + " VARCHAR(512))");
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
     @DisplayName("a column that is missing in the destination is added")
     void aColumnIsAdded(TestDatabases.Database database) throws Exception {
         assumeAvailable(database);

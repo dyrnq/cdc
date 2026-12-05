@@ -1436,6 +1436,17 @@ target, so the landing writes the key of the message into a **technical column `
 puts a unique constraint on it (the key of a table without a primary key is the encoded values of
 the row, see [the key](#key)).
 
+A change that has **no key** cannot be landed in a table without a primary key: the identity of the
+row is the key of the message, so a capture that builds no key
+(`--cdc.capture.mysql.key-strategy=NONE`) publishes changes that cannot be identified. The landing
+**refuses** them instead of writing them: the technical column would be NULL (a NULL never
+matches a unique constraint, so every change would insert a new row), and the changes of the batch
+would be folded into one (only the last one of them would be written, the others would be lost
+without a trace). The refusal is a permanent failure: with the default policy
+(`cdc.sink.landing-policy=block`) the batch waits for an operator, with
+`cdc.sink.landing-policy=skip` the change goes to the dead letter and the rest of the batch is
+landed.
+
 **An update whose row changed its identity** (its primary key changed) is landed in two steps: the
 row of the old identity is deleted, then the new row is written. Without the delete the row of the
 old primary key would stay in the destination next to the new one. The landing knows the old

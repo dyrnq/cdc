@@ -303,6 +303,10 @@ public class JdbcSinkWriter implements SinkWriter {
      * before it are overwritten by it anyway, and PostgreSQL refuses a statement that touches the
      * same row twice ({@code ON CONFLICT DO UPDATE cannot affect row a second time}).
      *
+     * <p>A change that cannot be identified (the conflict target is the technical key column and
+     * the change carries no key) is refused: folding it with the other changes that cannot be
+     * identified either would write one of them and lose the others without a trace.
+     *
      * <p><b>An update whose row changed its identity</b> (its primary key changed) is written in
      * two steps: the row the update replaces is deleted, then the new row is written. Without
      * the delete, the row of the destination would keep the old primary key next to the new one.
@@ -320,6 +324,10 @@ public class JdbcSinkWriter implements SinkWriter {
         Map<String, Action> pending = new LinkedHashMap<>();
         String signature = null;
         for (Action action : actions) {
+            // A change that cannot be identified is not landed: it would be folded with the
+            // changes of the other rows that cannot be identified either, and only one of them
+            // would be written
+            checkLandable(action);
             String current = action.plan.signature();
             if (pending.isEmpty()) {
                 signature = current;
@@ -346,6 +354,47 @@ public class JdbcSinkWriter implements SinkWriter {
             }
         }
         flush(conn, schema, table, new ArrayList<>(pending.values()));
+    }
+
+    /**
+     * Refuses a change that cannot be landed.
+     *
+     * <p>The conflict target is the technical key column when the source table has no primary
+     * key: the row of the destination is identified by the key of the message. A change that has
+     * no key (the capture does not publish one) cannot be identified:
+     *
+     * <ul>
+     *     <li>the key column would be written as NULL, and a NULL never matches a unique index:
+     *     the upsert would insert a new row for every change, and the rows of the destination
+     *     would pile up;</li>
+     *     <li>the changes of the batch would be folded by an empty key: they would all look like
+     *     the same row, and only the last one of them would be written - the others would be lost
+     *     without a trace.</li>
+     * </ul>
+     *
+     * <p>Such a change is not landed: the failure is for good, so the sink applies its landing
+     * policy (the change waits for an operator, or it goes to the dead letter and the rest of the
+     * batch is landed).
+     *
+     * @param action the change
+     * @throws NonRetryableException when the change cannot be landed
+     */
+    static void checkLandable(Action action) {
+        WritePlan plan = action.plan;
+        if (!plan.technicalKey) {
+            // the conflict target is a column of the source: the row is identified by its values
+            return;
+        }
+        String key = action.record.key();
+        if (key != null && !key.isBlank()) {
+            return;
+        }
+        throw new NonRetryableException(
+                action.record,
+                "the change has no key, so the row of the destination cannot be identified: the conflict target is the"
+                        + " technical key column (the table of the source has no primary key) and the change carries no"
+                        + " key (a capture that builds no key: cdc.capture.mysql.key-strategy=NONE). The change cannot be"
+                        + " landed.");
     }
 
     /**
