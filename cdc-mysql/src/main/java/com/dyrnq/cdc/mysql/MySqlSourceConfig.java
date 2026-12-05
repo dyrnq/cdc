@@ -142,6 +142,17 @@ public class MySqlSourceConfig {
     private PartialJsonMode partialJson = PartialJsonMode.DIFF;
 
     /**
+     * The limit of the size of a transaction (bytes); 0 means no limit.
+     *
+     * <p>The capture buffers a whole transaction in memory (the rows of a transaction are either
+     * all visible or all invisible on the sink side), so a transaction that is bigger than the
+     * heap of the capture cannot be read. The capture stops on such a transaction instead of
+     * dying with an {@code OutOfMemoryError}, and the operator raises the limit or leaves that
+     * table out.
+     */
+    private long maxTransactionBytes = 0L;
+
+    /**
      * @return database address
      */
     public String getHost() {
@@ -407,6 +418,21 @@ public class MySqlSourceConfig {
      */
     public void setPartialJson(PartialJsonMode partialJson) {
         this.partialJson = partialJson;
+    }
+
+    /**
+     * @return the limit of the size of a transaction (bytes), 0 means no limit
+     */
+    public long getMaxTransactionBytes() {
+        return maxTransactionBytes;
+    }
+
+    /**
+     * @param maxTransactionBytes the limit of the size of a transaction (bytes), 0 means no
+     *                            limit
+     */
+    public void setMaxTransactionBytes(long maxTransactionBytes) {
+        this.maxTransactionBytes = maxTransactionBytes;
     }
 
     /**

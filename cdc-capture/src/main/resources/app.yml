@@ -67,6 +67,14 @@ cdc:
       #           row is published with the document of the source (the default)
       # reject -> the row is refused: the capture blocks on it (the row is not lost) and says why
       # partial-json: diff
+      # The limit of the size of a transaction (bytes); 0 means no limit.
+      #
+      # The capture buffers a whole transaction in memory (the rows of a transaction are either
+      # all visible or all invisible on the sink side), so a transaction that is bigger than the
+      # heap of the capture cannot be read. With a limit, the capture stops on such a
+      # transaction (it does not publish it and it does not move the position past it) and says
+      # how big it is, instead of dying with an OutOfMemoryError. The size is estimated.
+      # max-transaction-bytes: 0
     mq:
       # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
       # other implementation of the Java SPI.

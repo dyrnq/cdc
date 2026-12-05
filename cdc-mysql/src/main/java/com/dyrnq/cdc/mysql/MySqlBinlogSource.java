@@ -704,6 +704,19 @@ public class MySqlBinlogSource implements Closeable {
             cutByCapture = true;
             cutConnection();
             return;
+        } catch (TransactionTooLargeException e) {
+            // The transaction does not fit in the memory of the capture: it must not be consumed
+            // either (the offset would move past it and it would never be read again). The
+            // connection is cut, and the capture reads the transaction again from its beginning -
+            // it is published as soon as the limit is raised.
+            blocked = true;
+            logBlocked(
+                    "a transaction is too big for the capture, the capture is blocked and the connection is cut: "
+                            + e.getMessage(),
+                    e);
+            cutByCapture = true;
+            cutConnection();
+            return;
         }
         if (!records.isEmpty() && recordListener != null) {
             recordListener.onRecords(records);

@@ -164,6 +164,19 @@ public class CaptureConfig {
          * the capture blocks on it.
          */
         public String partialJson = "diff";
+
+        /**
+         * The limit of the size of a transaction (bytes); 0 means no limit.
+         *
+         * <p>The capture buffers a whole transaction in memory (the rows of a transaction are
+         * either all visible or all invisible on the sink side), so a transaction that is bigger
+         * than the heap of the capture cannot be read. The capture stops on such a transaction
+         * (it does not publish it and it does not move the position past it) and says how big it
+         * is, instead of dying with an {@code OutOfMemoryError}.
+         *
+         * <p>The size is estimated, it does not have to be exact.
+         */
+        public long maxTransactionBytes = 0L;
     }
 
     /**
@@ -589,6 +602,7 @@ public class CaptureConfig {
         c.setKeyStrategy(parseKeyStrategy(mysql.keyStrategy));
         c.setJdbcParams(mysql.jdbcParams);
         c.setPartialJson(parsePartialJson(mysql.partialJson));
+        c.setMaxTransactionBytes(mysql.maxTransactionBytes);
         return c;
     }
 

@@ -75,7 +75,7 @@ public class BinlogEventRouter {
 
     private final RowDecoder rowDecoder = new RowDecoder();
 
-    private final TransactionAssembler tx = new TransactionAssembler();
+    private final TransactionAssembler tx;
 
     private final AtomicLong schemaMismatch = new AtomicLong();
 
@@ -139,6 +139,10 @@ public class BinlogEventRouter {
         this.config = config;
         this.tableMaps = tableMaps;
         this.schemaCache = schemaCache;
+        // The buffer of a transaction holds the whole transaction, so it is the memory of the
+        // capture that depends on it: the limit stops the capture on a transaction that is
+        // bigger than that (instead of letting it die with an OutOfMemoryError).
+        this.tx = new TransactionAssembler(config.getMaxTransactionBytes());
         // The GTIDs of the start set are already executed: they belong to the position from the
         // first event on, so a reconnect asks the server for the transactions that are not in
         // them (and the offset storage carries them too).
@@ -152,6 +156,8 @@ public class BinlogEventRouter {
      * @return the change records produced by that event (usually 0 or 1)
      * @throws UndecodableRowException when the rows of the event cannot be decoded: they must
      *     not be consumed, so the position does not move past them and the event is read again
+     * @throws TransactionTooLargeException when the transaction is bigger than the limit of the
+     *     capture: it must not be consumed either, so the position does not move past it
      */
     public List<CdcRecord> route(Event event) {
         List<CdcRecord> out = new ArrayList<>();
@@ -220,6 +226,13 @@ public class BinlogEventRouter {
             // The transaction is not complete either: the records that were decoded until now are
             // dropped, and the position does not move (the line below is not reached), so the
             // transaction is read again from its beginning.
+            tx.reset();
+            throw e;
+        } catch (TransactionTooLargeException e) {
+            // The transaction does not fit in the memory of the capture: the records that were
+            // decoded until now are dropped, and the position does not move (the line below is
+            // not reached), so the transaction is read again from its beginning - as long as it
+            // does not fit, it is not consumed.
             tx.reset();
             throw e;
         }
