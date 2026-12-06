@@ -211,9 +211,9 @@ public class JdbcOffsetStore implements OffsetStore {
                         return null;
                     }
                     String name = rs.getString(1);
-                    long position = rs.getLong(2);
+                    long position = readLong(rs, 2);
                     String gtid = rs.getString(3);
-                    long eventTs = rs.getLong(4);
+                    long eventTs = readLong(rs, 4);
                     if (name == null || name.isBlank()) {
                         if (position == 0 && (gtid == null || gtid.isBlank()) && eventTs <= 0) {
                             // the row of a term that has not written an offset yet: there is no
@@ -239,6 +239,34 @@ public class JdbcOffsetStore implements OffsetStore {
             // start from the current position of the server and the increments in between would
             // be skipped silently. Only a missing row means "no offset yet".
             throw new IllegalStateException("Failed to read the offset from " + table + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Reads a number of the row of the offset.
+     *
+     * <p>A column that does not hold a number is a broken record, like a position that is not one:
+     * the capture has to know that the offset was lost (it fails fast), instead of starting at the
+     * current position of the source and skipping the increments of the window. The message says so,
+     * because the exception of the driver ("For input string: ...") says nothing about the offset.
+     *
+     * @param rs     the row of the offset
+     * @param column the column of the number
+     * @return the number, 0 when the column is empty
+     * @throws SQLException            when the row cannot be read
+     * @throws OffsetStoreCorruptedException when the column does not hold a number
+     */
+    private long readLong(ResultSet rs, int column) throws SQLException {
+        String text = rs.getString(column);
+        if (text == null || text.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(text.trim());
+        } catch (NumberFormatException e) {
+            throw new OffsetStoreCorruptedException(
+                    "the offset of " + sourceId + " in " + table + " cannot be used: the value of the column " + column
+                            + " is '" + text + "', and it is not a number");
         }
     }
 

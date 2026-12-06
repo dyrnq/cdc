@@ -3394,10 +3394,26 @@ rows of the lost window are gone in the two cases. The script checks the **takeo
 the leader is killed, the standby refuses to take over when the policy is `fail`, and it starts
 at the oldest binlog file of the source when the policy is `earliest`.
 
+The end-to-end verification of the **corrupted offset** (the storage of the offset holds a record
+that cannot be used) is a script too:
+
+```bash
+./scripts/offset-corrupt-e2e.sh    # a MySQL and a ZooKeeper of their own are started with docker
+```
+
+The script writes a broken offset in the three shared storages (the table of a JDBC database, the
+hash of a Redis, the znode of a ZooKeeper) and in the file of the capture — an illegal position, a
+value that cannot be parsed, an empty value — and checks that the capture **refuses to start** and
+says that the storage is broken. It checks that the capture never falls back to the current position
+of the source on its own: nothing is published for the rows of the window. It checks that the
+policy does not apply to the shared storages (they hold the offset of the whole group, so they
+always fail fast, whatever the policy says) and that the file storage honours the three policies
+(`fail`, `earliest`, `latest`), the default being `fail`.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
-implementation of the message queue, the refusal of Kafka and the purged binlog on every push and
-pull request of `main`.
+implementation of the message queue, the refusal of Kafka, the purged binlog and the corrupted
+offset on every push and pull request of `main`.
 
 ### The matrix of the combinations
 

@@ -347,6 +347,24 @@ class JdbcOffsetStoreTest {
         store.close();
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a position that is not a number is a corrupted offset")
+    void aPositionThatIsNotANumberIsACorruptedOffset(TestDatabases.Database database) {
+        assumeAvailable(database);
+        JdbcOffsetStore store = store(database);
+        store.beginTerm();
+        // the column of the position holds a text: the number cannot be read any more
+        alterThePositionColumn(database);
+        breakTheRecord(database, "binlog_position = 'not-a-number'");
+
+        // The capture has to know that the offset was lost: the message says that the offset
+        // cannot be used, and not what the driver says.
+        OffsetStoreCorruptedException e = assertThrows(OffsetStoreCorruptedException.class, store::load);
+        assertTrue(e.getMessage().contains("cannot be used"), e.getMessage());
+        store.close();
+    }
+
     /**
      * Breaks the record of the source in the table of the offset.
      *
@@ -600,5 +618,25 @@ class JdbcOffsetStoreTest {
         return "mysql".equals(database.name())
                 ? "`" + database.schema() + "`.`" + table + "`"
                 : "\"" + database.schema() + "\".\"" + table + "\"";
+    }
+
+    /**
+     * Turns the column of the position into a text, so that a position that is not a number can be
+     * written in it.
+     *
+     * @param database the database
+     */
+    private static void alterThePositionColumn(TestDatabases.Database database) {
+        String statement = "mysql".equals(database.name())
+                ? "ALTER TABLE " + qualified(database, database.table())
+                        + " MODIFY binlog_position VARCHAR(64) NOT NULL DEFAULT ''"
+                : "ALTER TABLE " + qualified(database, database.table())
+                        + " ALTER COLUMN binlog_position TYPE VARCHAR(64)";
+        try (Connection c = TestDatabases.connect(database);
+                Statement st = c.createStatement()) {
+            st.executeUpdate(statement);
+        } catch (SQLException e) {
+            throw new IllegalStateException("failed to alter the column of the position: " + e.getMessage(), e);
+        }
     }
 }
