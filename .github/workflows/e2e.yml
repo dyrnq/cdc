@@ -242,9 +242,9 @@ jobs:
         run: ./mvnw -B clean install -DskipTests
       - name: the client of ZooKeeper
         run: |
-          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.3/apache-zookeeper-3.9.3-bin.tar.gz \
+          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.7/apache-zookeeper-3.9.7-bin.tar.gz \
             | tar xz -C "$RUNNER_TEMP"
-          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.3-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
+          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.7-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
       - name: the ZooKeeper is up
         run: |
           for i in $(seq 1 30); do
@@ -562,9 +562,9 @@ jobs:
         run: ./mvnw -B clean install -DskipTests
       - name: the client of ZooKeeper
         run: |
-          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.3/apache-zookeeper-3.9.3-bin.tar.gz \
+          curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.7/apache-zookeeper-3.9.7-bin.tar.gz \
             | tar xz -C "$RUNNER_TEMP"
-          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.3-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
+          echo "ZK_CLI=$RUNNER_TEMP/apache-zookeeper-3.9.7-bin/bin/zkCli.sh" >> "$GITHUB_ENV"
       - name: the ZooKeeper is up
         run: |
           for i in $(seq 1 30); do

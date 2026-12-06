@@ -44,7 +44,7 @@
         <jedis.version>8.1.0</jedis.version>
         <jackson.version>2.23.0</jackson.version>
         <curator.version>5.9.0</curator.version>
-        <zookeeper.version>3.9.3</zookeeper.version>
+        <zookeeper.version>3.9.7</zookeeper.version>
         <solon.version>4.2.0</solon.version>
         <slf4j.version>2.0.20</slf4j.version>
         <junit.version>5.14.5</junit.version>
@@ -177,8 +177,11 @@
                 <artifactId>jedis</artifactId>
                 <version>${jedis.version}</version>
             </dependency>
-            <!-- The ZooKeeper client of the offset storage and of the leader election. Curator
-                 pins zookeeper 3.9.3, which is the version of the server the tests run against. -->
+            <!-- The ZooKeeper client of the offset storage and of the leader election. The
+                 version is pinned here because Curator drags its own one in (3.9.3): 3.9.7 is
+                 the latest patch of the 3.9 line, and it fixes the client that does not
+                 reconnect after a network failure (ZOOKEEPER-4921) and the hole that the DIFF
+                 sync leaves in the log of a stale follower (ZOOKEEPER-4925). -->
             <dependency>
                 <groupId>org.apache.curator</groupId>
                 <artifactId>curator-framework</artifactId>

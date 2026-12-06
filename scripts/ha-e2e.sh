@@ -267,13 +267,23 @@ psql_cmd() {
 #
 # When the backend uses a credential, the nodes are protected: the CLI has to prove it before it
 # reads them, otherwise the ensemble refuses the read.
+#
+# The payload is looked up anywhere in the output of the CLI, and not only on a line of its own:
+# the commands that the CLI reads from its standard input were echoed on a line of their own by the
+# older line reader, the newer one does not echo them any more, so the payload ends up behind the
+# prompt of the next command.
 zk_get() {
   if [ -n "$ZK_USERNAME" ]; then
     printf 'addauth digest %s:%s\nget %s\n' "$ZK_USERNAME" "$ZK_AUTH" "$1" \
-      | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" 2>/dev/null | grep -E '^\{.*\}$' | head -1
+      | "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" 2>/dev/null | zk_json_payload
   else
-    "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" get "$1" 2>/dev/null | grep -E '^\{.*\}$' | head -1
+    "${ZK_CLI_CMD[@]}" -server "$ZK_CONNECT" get "$1" 2>/dev/null | zk_json_payload
   fi
+}
+
+# the JSON object of the output of the CLI, on a line of its own
+zk_json_payload() {
+  grep -oE '\{"[A-Za-z_][A-Za-z0-9_]*":.*\}' | head -1
 }
 
 # removes a subtree of ZooKeeper
