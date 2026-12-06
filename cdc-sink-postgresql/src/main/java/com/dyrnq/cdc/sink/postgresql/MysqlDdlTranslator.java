@@ -1,5 +1,6 @@
 package com.dyrnq.cdc.sink.postgresql;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -24,7 +25,10 @@ import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
  *         of its own is kept, because that is what MySQL does;</li>
  *     <li>the indexes of the table ({@code KEY}, {@code UNIQUE KEY}) become indexes of their
  *         own;</li>
- *     <li>the foreign keys are dropped: the table they point at may not exist yet.</li>
+ *     <li>the foreign keys are dropped: the table they point at may not exist yet;</li>
+ *     <li>what PostgreSQL does not know is dropped as well: the position of a column
+ *         ({@code AFTER}, {@code FIRST}), the storage of a column ({@code COLUMN_FORMAT},
+ *         {@code STORAGE}) and the reference of a foreign key of a column.</li>
  * </ul>
  *
  * <p>The translation is a best effort: a statement it does not know is <b>not</b> translated
@@ -648,6 +652,9 @@ public final class MysqlDdlTranslator {
         List<String> attributes = new ArrayList<>();
         boolean notNull = false;
         boolean autoUpdated = false;
+        // the type of PostgreSQL is needed to translate the default of the column: a bit
+        // literal is a boolean, a number or a string of bytes, depending on the type
+        String postgresType = PostgresTypes.of(type.toString());
         while (index < tokens.size()) {
             String token = tokens.get(index);
             String upper = token.toUpperCase(Locale.ROOT);
@@ -665,11 +672,14 @@ public final class MysqlDdlTranslator {
                     index++;
                     break;
                 case "DEFAULT":
-                    attributes.add("DEFAULT");
                     index++;
                     if (index < tokens.size()) {
-                        attributes.add(tokens.get(index));
+                        String value = defaultValue(tokens.get(index), postgresType);
                         index++;
+                        if (value != null) {
+                            attributes.add("DEFAULT");
+                            attributes.add(value);
+                        }
                     }
                     break;
                 case "AUTO_INCREMENT":
@@ -679,6 +689,10 @@ public final class MysqlDdlTranslator {
                 case "UNIQUE":
                     attributes.add("UNIQUE");
                     index++;
+                    // MySQL writes UNIQUE KEY, PostgreSQL writes UNIQUE
+                    if (index < tokens.size() && "KEY".equalsIgnoreCase(tokens.get(index))) {
+                        index++;
+                    }
                     break;
                 case "PRIMARY":
                     if (index + 1 < tokens.size() && "KEY".equalsIgnoreCase(tokens.get(index + 1))) {
@@ -687,6 +701,11 @@ public final class MysqlDdlTranslator {
                     } else {
                         index++;
                     }
+                    break;
+                case "KEY":
+                    // MySQL writes KEY for the primary key of a column
+                    attributes.add("PRIMARY KEY");
+                    index++;
                     break;
                 case "CHECK":
                     attributes.add("CHECK");
@@ -699,10 +718,18 @@ public final class MysqlDdlTranslator {
                 case "COMMENT":
                 case "COLLATE":
                 case "SRID":
+                case "COLUMN_FORMAT":
+                case "STORAGE":
                 case "INVISIBLE":
                 case "VISIBLE":
                     // the attribute and its value are dropped
-                    index += upper.equals("COMMENT") || upper.equals("COLLATE") || upper.equals("SRID") ? 2 : 1;
+                    index += upper.equals("COMMENT")
+                                    || upper.equals("COLLATE")
+                                    || upper.equals("SRID")
+                                    || upper.equals("COLUMN_FORMAT")
+                                    || upper.equals("STORAGE")
+                            ? 2
+                            : 1;
                     break;
                 case "CHARACTER":
                     // CHARACTER SET xxx
@@ -725,17 +752,20 @@ public final class MysqlDdlTranslator {
                     }
                     break;
                 case "REFERENCES":
-                    // the foreign keys are not created
+                    // The foreign keys are not created: the reference is dropped, with the name
+                    // of the table (with its database when it has one), the columns of the
+                    // reference and the actions of the reference.
+                    index = endOfReference(tokens, index + 1);
+                    break;
+                case "AFTER":
+                    // AFTER <column>: PostgreSQL has no such clause, the position of the
+                    // column is dropped
+                    index += 2;
+                    break;
+                case "FIRST":
+                    // FIRST: PostgreSQL has no such clause, the position of the column is
+                    // dropped
                     index++;
-                    if (index < tokens.size()) {
-                        index++;
-                    }
-                    if (index < tokens.size() && tokens.get(index).startsWith("(")) {
-                        index++;
-                    }
-                    if (index < tokens.size() && "ON".equalsIgnoreCase(tokens.get(index))) {
-                        index += 3;
-                    }
                     break;
                 default:
                     attributes.add(token);
@@ -750,7 +780,220 @@ public final class MysqlDdlTranslator {
             attributes.add("DEFAULT");
             attributes.add("CURRENT_TIMESTAMP");
         }
-        return new Column(name, PostgresTypes.of(type.toString()), notNull, attributes);
+        return new Column(name, postgresType, notNull, attributes);
+    }
+
+    /**
+     * The index after the reference of a foreign key.
+     *
+     * <p>The reference is made of the name of the table (with its database when it has one), of
+     * the columns of the reference and of the actions of the reference ({@code ON DELETE CASCADE},
+     * {@code ON UPDATE NO ACTION}, ...). None of it is kept: the foreign keys are not created.
+     *
+     * @param tokens the tokens of the definition of the column
+     * @param index  the index of the token that follows {@code REFERENCES}
+     * @return the index after the reference
+     */
+    private static int endOfReference(List<String> tokens, int index) {
+        // the name of the table: it is made of several tokens when it is qualified
+        while (index < tokens.size() && !tokens.get(index).startsWith("(")) {
+            index++;
+        }
+        // the columns of the reference
+        if (index < tokens.size()) {
+            index++;
+        }
+        // the actions of the reference
+        while (index < tokens.size() && "ON".equalsIgnoreCase(tokens.get(index))) {
+            index = endOfReferenceAction(tokens, index + 1);
+        }
+        return index;
+    }
+
+    /**
+     * The index after the action of a reference.
+     *
+     * <p>An action is made of {@code DELETE} or {@code UPDATE}, then of the action itself:
+     * {@code CASCADE}, {@code RESTRICT}, {@code NO ACTION} (two tokens), {@code SET NULL} and
+     * {@code SET DEFAULT} (two tokens).
+     *
+     * @param tokens the tokens of the definition of the column
+     * @param index  the index of the token that follows {@code ON}
+     * @return the index after the action
+     */
+    private static int endOfReferenceAction(List<String> tokens, int index) {
+        // DELETE or UPDATE
+        if (index < tokens.size()) {
+            index++;
+        }
+        if (index < tokens.size() && "NO".equalsIgnoreCase(tokens.get(index))) {
+            // NO ACTION
+            index += 2;
+            return index;
+        }
+        if (index < tokens.size() && "SET".equalsIgnoreCase(tokens.get(index))) {
+            // SET NULL or SET DEFAULT
+            index += 2;
+            return index;
+        }
+        // CASCADE or RESTRICT
+        if (index < tokens.size()) {
+            index++;
+        }
+        return index;
+    }
+
+    /**
+     * The default of a column, as PostgreSQL writes it.
+     *
+     * <p>MySQL writes the default of a bit column as a bit literal ({@code b'0'}), and PostgreSQL
+     * does not know it: a boolean is {@code false} or {@code true}, a number is the number the
+     * bits stand for, and the bytes of a bit string have no default at all.
+     *
+     * @param value the value of the default, as MySQL writes it
+     * @param type  the type of the column, as PostgreSQL names it
+     * @return the default, {@code null} when the column has no default
+     */
+    private static String defaultValue(String value, String type) {
+        String bits = bitString(value);
+        if (bits == null) {
+            String literal = stringLiteral(value);
+            if ("BOOLEAN".equals(type)) {
+                // PostgreSQL refuses a number as the default of a boolean: it wants true or
+                // false
+                String number = number(literal);
+                if (number != null) {
+                    if ("0".equals(number)) {
+                        return "false";
+                    }
+                    if ("1".equals(number)) {
+                        return "true";
+                    }
+                    // a number that is neither 0 nor 1 is not a boolean
+                    return null;
+                }
+            }
+            return literal;
+        }
+        if ("BOOLEAN".equals(type)) {
+            return bits.indexOf('1') >= 0 ? "true" : "false";
+        }
+        if ("BYTEA".equals(type)) {
+            // the bytes of a bit string have no default in PostgreSQL
+            return null;
+        }
+        // a number: the bits stand for it
+        return new BigInteger(bits.isEmpty() ? "0" : bits, 2).toString();
+    }
+
+    /**
+     * The number of a value, when it is a number.
+     *
+     * @param value the value, as it is written in the DDL
+     * @return the number, {@code null} when the value is not a number
+     */
+    private static String number(String value) {
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+        int start = value.charAt(0) == '-' ? 1 : 0;
+        if (start >= value.length()) {
+            return null;
+        }
+        for (int i = start; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) {
+                return null;
+            }
+        }
+        return value;
+    }
+
+    /**
+     * A string of MySQL, as PostgreSQL writes it.
+     *
+     * <p>MySQL writes a string with double quotes as well ({@code DEFAULT "0"}), and PostgreSQL
+     * reads double quotes as a name: the default would be taken for a reference to a column. The
+     * string is written with the quote of PostgreSQL, and the escapes of MySQL are resolved.
+     *
+     * @param value the value, as MySQL writes it
+     * @return the value, as PostgreSQL writes it
+     */
+    private static String stringLiteral(String value) {
+        if (value == null || value.length() < 2 || value.charAt(0) != '"') {
+            return value;
+        }
+        int end = value.lastIndexOf('"');
+        if (end < 1) {
+            return value;
+        }
+        // the quote of PostgreSQL is doubled
+        return "'" + unescape(value.substring(1, end)).replace("'", "''") + "'";
+    }
+
+    /**
+     * The text of a string of MySQL, with the escapes of MySQL resolved.
+     *
+     * @param text the text between the quotes
+     * @return the text, as it is stored
+     */
+    private static String unescape(String text) {
+        StringBuilder result = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c != '\\' || i + 1 >= text.length()) {
+                result.append(c);
+                continue;
+            }
+            char escaped = text.charAt(++i);
+            switch (escaped) {
+                case '0':
+                    result.append('\0');
+                    break;
+                case 'b':
+                    result.append('\b');
+                    break;
+                case 'n':
+                    result.append('\n');
+                    break;
+                case 'r':
+                    result.append('\r');
+                    break;
+                case 't':
+                    result.append('\t');
+                    break;
+                case 'Z':
+                    result.append('\032');
+                    break;
+                default:
+                    result.append(escaped);
+                    break;
+            }
+        }
+        return result.toString();
+    }
+
+    /**
+     * The bits of a bit literal of MySQL ({@code b'0101'}).
+     *
+     * @param value the value of the default, as MySQL writes it
+     * @return the bits, {@code null} when the value is not a bit literal
+     */
+    private static String bitString(String value) {
+        if (value == null || value.length() < 3) {
+            return null;
+        }
+        char first = value.charAt(0);
+        if (first != 'b' && first != 'B') {
+            return null;
+        }
+        if (value.charAt(1) != '\'') {
+            return null;
+        }
+        int end = value.lastIndexOf('\'');
+        if (end < 2) {
+            return null;
+        }
+        return value.substring(2, end);
     }
 
     /**

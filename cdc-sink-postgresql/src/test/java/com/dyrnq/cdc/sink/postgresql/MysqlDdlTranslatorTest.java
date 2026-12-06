@@ -273,4 +273,113 @@ class MysqlDdlTranslatorTest {
     void anUnknownStatement() {
         assertNull(translate("CREATE DATABASE `demo`"));
     }
+
+    @Test
+    @DisplayName("the position of a column is dropped")
+    void thePositionOfAColumnIsDropped() {
+        List<String> statements =
+                translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT NOT NULL DEFAULT 0 AFTER `name`");
+        assertEquals(1, statements.size());
+        // PostgreSQL has no "AFTER": the position of a column is of no use to it
+        assertEquals(
+                "ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER NOT NULL DEFAULT 0",
+                statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the first position of a column is dropped")
+    void theFirstPositionOfAColumnIsDropped() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT FIRST");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the reference of a foreign key of a column is dropped")
+    void theReferenceOfAColumnIsDropped() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT"
+                + " REFERENCES `demo`.`other` (`id`) ON DELETE CASCADE ON UPDATE NO ACTION");
+        assertEquals(1, statements.size());
+        // the foreign keys are not created: the table they point at may not exist yet
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the default of a bit column is a boolean")
+    void theDefaultOfABitColumn() {
+        List<String> statements =
+                translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` BIT(1) NOT NULL DEFAULT b'0'");
+        assertEquals(1, statements.size());
+        assertEquals(
+                "ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" BOOLEAN NOT NULL DEFAULT false",
+                statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the default of a bit column is a number")
+    void theDefaultOfABitNumber() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` TINYINT(1) DEFAULT b'1'");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" BOOLEAN DEFAULT true", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the bytes of a bit column have no default")
+    void theBytesOfABitColumn() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` BIT(4) DEFAULT b'0101'");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" BYTEA", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the default of a boolean column is a boolean")
+    void theDefaultOfABooleanColumn() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` TINYINT(1) DEFAULT 0");
+        assertEquals(1, statements.size());
+        // PostgreSQL refuses a number as the default of a boolean
+        assertEquals(
+                "ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" BOOLEAN DEFAULT false", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the unique key of a column is a unique constraint")
+    void theUniqueKeyOfAColumn() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT UNIQUE KEY");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER UNIQUE", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the key of a column is the primary key")
+    void theKeyOfAColumn() {
+        List<String> statements =
+                translate("CREATE TABLE `demo`.`t_order` (`id` BIGINT NOT NULL, `name` VARCHAR(10) KEY)");
+        assertEquals(1, statements.size());
+        // MySQL writes KEY for the primary key of a column
+        assertEquals(
+                "CREATE TABLE IF NOT EXISTS \"landing\".\"t_order\""
+                        + " (\"id\" BIGINT NOT NULL, \"name\" VARCHAR(10) PRIMARY KEY)",
+                statements.get(0));
+    }
+
+    @Test
+    @DisplayName("the storage of a column is dropped")
+    void theStorageOfAColumn() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT COLUMN_FORMAT FIXED");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER", statements.get(0));
+        statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` INT STORAGE DISK");
+        assertEquals(1, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" INTEGER", statements.get(0));
+    }
+
+    @Test
+    @DisplayName("a default that MySQL writes with double quotes is a string")
+    void aDefaultWithDoubleQuotes() {
+        List<String> statements = translate("ALTER TABLE `demo`.`t_order` ADD COLUMN `note` VARCHAR(64) DEFAULT \"x\"");
+        assertEquals(1, statements.size());
+        // PostgreSQL reads double quotes as a name: the default would be taken for a column
+        assertEquals(
+                "ALTER TABLE \"landing\".\"t_order\" ADD COLUMN \"note\" VARCHAR(64) DEFAULT 'x'", statements.get(0));
+    }
 }
