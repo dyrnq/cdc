@@ -262,7 +262,12 @@ it never goes backwards. A sink that is behind therefore holds the stream above 
 producer warns about it instead of dropping the messages it had not consumed yet (see
 [the known limitations](#known-limitations)). A stream that has **no consumer group at all** is not
 trimmed either: nobody has read its entries, so all of them are still to be read, and the
-trimming waits for a group. An entry whose content was trimmed before it could be
+trimming waits for a group. The check of the consumer groups and the trimming are **one atomic
+operation** (a Lua script of Redis): the groups are read again inside it, and the trimming is
+skipped when the stream changed under the check. A sink that starts at the same moment as the
+trimming (a consumer group that reads from the first entry) therefore keeps the entries that it
+has to read, and a message that is written at the same moment is not dropped either. An entry
+whose content was trimmed before it could be
 read is acknowledged by the consumer and reported as a loss: it goes to the dead letter of the
 sink, and the partition moves on.
 
@@ -3110,7 +3115,11 @@ log of the `log` landing, which the end-to-end test parses.
    until the sink catches up) instead of dropping the messages it had not consumed yet. A stream
    that has **no consumer group** — a new topic that the sink has not discovered yet, a sink
    that is stopped, or a group that was deleted — is **not trimmed at all**: nobody has read its
-   entries, so all of them are still to be read, and the trimming waits for a group. The
+   entries, so all of them are still to be read, and the trimming waits for a group. The check
+   of the consumer groups and the trimming are **one atomic operation** (a Lua script of Redis),
+   so a consumer group that appears at the same moment as the trimming — a sink that starts, a
+   group that reads from the first entry — does not lose the entries that it has to read: the
+   trimming is skipped and it waits for the next batch. The
    producer watches the length of the streams (`XLEN`) and warns when they reach 80 % of the cap,
    and it shouts when they are over it. The other bound is `maxlen-age-seconds` (the retention by
    age, `XTRIM ... MINID`, Redis 6.2 or newer): it drops the entries of a window that is old

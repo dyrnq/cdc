@@ -37,6 +37,7 @@ import redis.clients.jedis.params.XAddParams;
 import redis.clients.jedis.params.XPendingParams;
 import redis.clients.jedis.resps.StreamConsumerInfo;
 import redis.clients.jedis.resps.StreamEntry;
+import redis.clients.jedis.resps.StreamGroupInfo;
 import redis.clients.jedis.resps.StreamPendingEntry;
 
 /**
@@ -577,10 +578,12 @@ class RedisMqIntegrationTest {
 
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            RedisTrim.Bound bound = RedisTrim.bound(jedis, prefix + "no-such-stream");
-            assertTrue(
-                    bound.keepsEverything(),
-                    "the bound of a stream that does not exist is not 'nothing may be dropped'");
+            Map<String, String> groups = RedisTrim.groups(jedis, prefix + "no-such-stream");
+            assertTrue(groups.isEmpty(), "the groups of a stream that does not exist are not empty");
+            assertEquals(
+                    0L,
+                    RedisTrim.trim(jedis, prefix + "no-such-stream", groups, 1, 0, System.currentTimeMillis()),
+                    "a stream that does not exist was trimmed");
         }
     }
 
@@ -625,17 +628,106 @@ class RedisMqIntegrationTest {
         StreamEntryID id;
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            id = jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "one"));
+            jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "one"));
+            id = jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "two"));
             // a consumer group that starts at the entry of the stream: it has read everything
             jedis.xgroupCreate(prefix + TOPIC, "test-group", id, true);
         }
 
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            RedisTrim.Bound bound = RedisTrim.bound(jedis, prefix + TOPIC);
-            assertTrue(
-                    bound.dropsEverything(),
-                    "the bound of a stream that every group has read is not 'everything may be dropped'");
+            Map<String, String> groups = RedisTrim.groups(jedis, prefix + TOPIC);
+            assertEquals(1, groups.size(), "the consumer group of the stream is missing");
+            // every group has read everything: the entries may be dropped, up to the cap
+            assertEquals(
+                    1L,
+                    RedisTrim.trim(jedis, prefix + TOPIC, groups, 1, 0, System.currentTimeMillis()),
+                    "the entries that every consumer group has read were not trimmed");
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(1, entries.size(), "the stream holds more entries than its cap: " + entries);
+            assertEquals("two", entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY));
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer group that appears between the check and the trimming keeps the entries")
+    void aConsumerGroupThatAppearsBetweenTheCheckAndTheTrimming() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // two entries in the stream, and a consumer group that has read both of them
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "first"));
+            StreamEntryID id =
+                    jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "second"));
+            jedis.xgroupCreate(prefix + TOPIC, "test-group", id, true);
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            // the check of the producer: the group has read everything
+            Map<String, String> groups = RedisTrim.groups(jedis, prefix + TOPIC);
+            assertEquals(1, groups.size(), "the consumer group of the stream is missing");
+
+            // A new sink starts in the window between the check and the trimming: its group
+            // reads from the first entry, so it has to read both of them.
+            jedis.xgroupCreate(prefix + TOPIC, "late-group", new StreamEntryID(0, 0), true);
+
+            // The trimming: the entries that the new group has to read must not be dropped. The
+            // check and the trimming are one atomic operation, so the group that appeared is
+            // seen by the trimming.
+            long left = RedisTrim.trim(jedis, prefix + TOPIC, groups, 1, 0, System.currentTimeMillis());
+            assertEquals(2L, left, "the entries that the new consumer group has to read were trimmed");
+
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(2, entries.size(), "the entries of the stream are gone: " + entries);
+            assertEquals("first", entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY));
+            assertEquals("second", entries.get(1).getFields().get(RedisMqProducer.FIELD_BODY));
+
+            // the new group has not received anything: it reads both of them
+            StreamGroupInfo group = jedis.xinfoGroups(prefix + TOPIC).stream()
+                    .filter(g -> "late-group".equals(g.getName()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals(
+                    new StreamEntryID(0, 0),
+                    group.getLastDeliveredId(),
+                    "the new consumer group received the entries that it had to read");
+        }
+    }
+
+    @Test
+    @DisplayName("a message that is written between the check and the trimming is not trimmed")
+    void aMessageThatIsWrittenBetweenTheCheckAndTheTrimming() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // two entries in the stream, and a consumer group that has read both of them
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "first"));
+            StreamEntryID id =
+                    jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "second"));
+            jedis.xgroupCreate(prefix + TOPIC, "test-group", id, true);
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            // the check of the producer
+            Map<String, String> groups = RedisTrim.groups(jedis, prefix + TOPIC);
+
+            // a message is written in the window between the check and the trimming
+            jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "third"));
+
+            // the trimming drops the entries that the group has read, and keeps the ones that
+            // it has not: the message that was just written is one of them
+            RedisTrim.trim(jedis, prefix + TOPIC, groups, 2, 0, System.currentTimeMillis());
+
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(1, entries.size(), "the stream does not hold the entries that it should: " + entries);
+            assertEquals(
+                    "third",
+                    entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY),
+                    "the message that was written between the check and the trimming was trimmed");
         }
     }
 

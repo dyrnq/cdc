@@ -17,7 +17,6 @@ import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.Pipeline;
 import redis.clients.jedis.StreamEntryID;
 import redis.clients.jedis.params.XAddParams;
-import redis.clients.jedis.params.XTrimParams;
 
 /**
  * Redis Streams producer implementation.
@@ -49,7 +48,10 @@ import redis.clients.jedis.params.XTrimParams;
  *         a consumer group has not consumed yet: the trimming of Redis does not know the pending
  *         list of the groups, so the bound of the trimming is the oldest entry that a group has
  *         not read yet (see {@link RedisTrim}). A stream that has no consumer group is not
- *         trimmed at all, because every one of its entries is still to be read.</li>
+ *         trimmed at all, because every one of its entries is still to be read. The check of the
+ *         groups and the trimming are one atomic operation (a Lua script of Redis), so a
+ *         consumer group that appears at the same moment does not lose the entries that it has
+ *         to read.</li>
  * </ul>
  */
 public class RedisMqProducer implements MqProducer {
@@ -376,6 +378,12 @@ public class RedisMqProducer implements MqProducer {
      * <p>A stream that has no consumer group is not trimmed at all: nobody has read its entries,
      * so they are all still to be read, and the trimming waits for a group.
      *
+     * <p>The check of the consumer groups and the trimming itself are one atomic operation (a
+     * Lua script of Redis): the groups are read again inside it, and the trimming is skipped
+     * when the stream changed under the check. A sink that starts at the same moment as the
+     * trimming (a consumer group that reads from the first entry) therefore keeps the messages
+     * that it has to read.
+     *
      * <p>The trimming by age needs Redis 6.2 or newer (the {@code MINID} of {@code XTRIM}); an
      * older server answers with an error, which is logged and ignored. It happens at most once a
      * minute, it is not a job of every batch. The cap of the length is applied as soon as a
@@ -413,6 +421,11 @@ public class RedisMqProducer implements MqProducer {
     /**
      * Trims one stream.
      *
+     * <p>The check of the consumer groups and the trimming are one atomic operation (a Lua script
+     * of Redis, see {@link RedisTrim}): the groups are read again inside it, and the trimming is
+     * skipped when the stream changed under the check. A sink that starts at the same moment
+     * (a consumer group that reads from the first entry) keeps the messages that it has to read.
+     *
      * @param jedis      the connection
      * @param key        the stream
      * @param maxLen     the maximum length of the stream, 0 when it is not trimmed by its length
@@ -421,31 +434,14 @@ public class RedisMqProducer implements MqProducer {
      * @return the number of the entries that are left
      */
     private long trimOne(Jedis jedis, String key, long maxLen, long ageSeconds, long now) {
-        // what the trimming may drop
-        RedisTrim.Bound bound = RedisTrim.bound(jedis, key);
-        if (bound.keepsEverything()) {
+        // the consumer groups of the stream: what the trimming may drop depends on them
+        Map<String, String> groups = RedisTrim.groups(jedis, key);
+        if (groups.isEmpty()) {
             // the stream does not exist, or no consumer group has read it: every entry of it is
             // still to be read, so none of them is dropped, neither by length nor by age
             return jedis.xlen(key);
         }
-        StreamEntryID ageBound = ageSeconds > 0 ? new StreamEntryID(now - ageSeconds * 1000L, 0) : null;
-        if (bound.dropsEverything()) {
-            // every group has consumed everything that is in the stream: the entries may be
-            // dropped, by age and by length
-            if (ageBound != null) {
-                jedis.xtrim(
-                        key,
-                        XTrimParams.xTrimParams().minId(RedisTrim.id(ageBound)).exactTrimming());
-            }
-            if (maxLen > 0) {
-                jedis.xtrim(key, XTrimParams.xTrimParams().maxLen(maxLen).exactTrimming());
-            }
-            return jedis.xlen(key);
-        }
-        // the entries that are still to be read are kept: the bound is the oldest of them
-        StreamEntryID minId = RedisTrim.min(bound.id(), ageBound);
-        jedis.xtrim(key, XTrimParams.xTrimParams().minId(RedisTrim.id(minId)).exactTrimming());
-        return jedis.xlen(key);
+        return RedisTrim.trim(jedis, key, groups, maxLen, ageSeconds, now);
     }
 
     /**
