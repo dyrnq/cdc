@@ -3451,10 +3451,29 @@ change). The two landings are checked too: the JDBC landing holds the same docum
 bytes, and the Elasticsearch landing holds the document as an object and the other values with the
 mapping that the types of the source ask for (`object`, `keyword` and `binary`).
 
+The end-to-end verification of the **filtering** (the databases and the tables that the capture
+publishes, and the ones that it lets go) is a script too:
+
+```bash
+./scripts/filter-e2e.sh
+```
+
+The script builds three databases with two tables each and runs the capture once per
+configuration — `include-databases`, `include-tables`, `exclude-databases` and `exclude-tables` —
+and it checks that the objects of the configuration are the only ones that are published: the
+rows of an excluded table produce **no message at all** (the stream of the table does not even
+exist in the queue) and they do not land in the destination. The tables of one database that
+change in the same transaction are all published. The **DDL** goes through the filters as well: a
+DDL of a database (`CREATE DATABASE`) is filtered by the database only, a DDL of a table
+(`CREATE TABLE`, `CREATE INDEX`) by the database and by the table, and the database of a
+statement that does not name one is the database of the session. The last check is the
+**position**: the changes that are filtered do not hold the position back, the change that comes
+after them is published all the same.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
-the big transaction and the type matrix on every push and pull request of `main`.
+the big transaction, the type matrix and the filtering on every push and pull request of `main`.
 
 ### The matrix of the combinations
 
