@@ -1990,6 +1990,16 @@ operator (`cdc.sink.landing-policy=block`, the default), or the change goes to t
 mapping is the truth about what the cluster does with the values, so the values are checked
 against it.
 
+**The versions of the cluster.** The landing speaks the protocol of the 8.19 of the client, and it
+is verified against the **8 and the 9**: the same rows go into the two clusters, and the two give
+the same answers — the **id of a document** is the same (it is the key of the message, and it does
+not depend on the version of the cluster), the **mapping of an index** is the same (the type of
+every field and the scaling factor of the decimals are the ones the landing derives from the
+schema of the source), and the **numbers are not rounded** on either of them (a decimal keeps its
+digits, and a big integer that is not signed keeps every one of the twenty digits it has). The
+differences between the two versions of the cluster are therefore known, and they are not a
+surprise of a deployment.
+
 ### The options of an implementation
 
 The options are read from a free form namespace of the configuration, and the keys are handed over
