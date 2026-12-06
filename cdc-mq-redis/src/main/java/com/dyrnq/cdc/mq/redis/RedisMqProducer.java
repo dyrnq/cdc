@@ -11,6 +11,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.Pipeline;
@@ -38,6 +39,12 @@ import redis.clients.jedis.params.XTrimParams;
  *     <li>the answers of the pipeline are checked one by one: the client does not throw the
  *         error of a command of a pipeline, it puts the exception into the list of the answers,
  *         so a failed XADD is only visible there.</li>
+ *     <li><b>a message that Redis will never accept is told apart</b>: the credentials are
+ *         refused, the key of the stream holds another type, the server is a read only replica.
+ *         A retry cannot fix them, so they are reported as
+ *         {@link UndeliverableMessageException} (with the message, so that the operator knows
+ *         which record it is about) and the capture stops the delivery instead of retrying the
+ *         batch for ever.</li>
  *     <li>the trimming of the streams is done after the write, and it never drops an entry that
  *         a consumer group has not consumed yet: the trimming of Redis does not know the pending
  *         list of the groups, so the bound of the trimming is the oldest entry that a group has
@@ -115,7 +122,7 @@ public class RedisMqProducer implements MqProducer {
         if (message.getKey() != null) {
             fields.put(FIELD_KEY, message.getKey());
         }
-        buffer.add(new Pending(options.streamKey(message.getTopic()), fields));
+        buffer.add(new Pending(message, options.streamKey(message.getTopic()), fields));
     }
 
     @Override
@@ -158,7 +165,24 @@ public class RedisMqProducer implements MqProducer {
                 // be written again.
                 LOG.warning("failed to trim the streams: " + e.getMessage());
             }
+        } catch (RedisWriteException e) {
+            // A message of the pipeline was not written: the client of Redis puts the error of a
+            // command into the list of the answers instead of throwing it, so the failure of the
+            // server is found here.
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (RedisErrors.isPermanent(cause)) {
+                // The server refused the message for good (the key of the stream holds another
+                // type, the server is a replica): a retry cannot succeed, so the message is
+                // named and the capture is told that it has to stop.
+                throw new UndeliverableMessageException(
+                        messageOf(pending, e.index()), RedisErrors.reasonOf(cause), cause);
+            }
+            throw new IllegalStateException("failed to write the messages into Redis: " + e.getMessage(), e);
         } catch (Exception e) {
+            // The connection itself failed: the credentials are refused, the server is not there.
+            if (RedisErrors.isPermanent(e)) {
+                throw new UndeliverableMessageException(firstOf(pending), RedisErrors.reasonOf(e), e);
+            }
             throw new IllegalStateException("failed to write the messages into Redis: " + e.getMessage(), e);
         }
     }
@@ -174,28 +198,62 @@ public class RedisMqProducer implements MqProducer {
      *
      * @param expected  the number of the XADD commands of the pipeline
      * @param responses the answers of the pipeline (the XADD answers come first)
-     * @throws IllegalStateException when a message was not written
+     * @throws RedisWriteException when a message was not written
      */
     static void checkWrites(int expected, List<Object> responses) {
         int answered = responses == null ? 0 : responses.size();
         if (answered < expected) {
-            throw new IllegalStateException("the pipeline answered " + answered + " time(s), but " + expected
-                    + " message(s) were written: a message was not written into Redis");
+            throw new RedisWriteException(
+                    "the pipeline answered " + answered + " time(s), but " + expected
+                            + " message(s) were written: a message was not written into Redis",
+                    -1,
+                    null);
         }
         for (int i = 0; i < expected; i++) {
             Object response = responses.get(i);
             if (response instanceof Exception) {
                 Exception cause = (Exception) response;
-                throw new IllegalStateException(
+                throw new RedisWriteException(
                         "the message " + (i + 1) + " of " + expected + " was not written into Redis: "
                                 + cause.getMessage(),
+                        i,
                         cause);
             }
             if (!(response instanceof StreamEntryID)) {
-                throw new IllegalStateException("the message " + (i + 1) + " of " + expected
-                        + " was not written into Redis: the answer is not the id of an entry: " + response);
+                throw new RedisWriteException(
+                        "the message " + (i + 1) + " of " + expected
+                                + " was not written into Redis: the answer is not the id of an entry: " + response,
+                        i,
+                        null);
             }
         }
+    }
+
+    /**
+     * The message of the batch that was not written.
+     *
+     * @param pending the messages of the batch
+     * @param index   the index of the message that was not written
+     * @return the message, the first one of the batch when the index is not known
+     */
+    private static MqMessage messageOf(List<Pending> pending, int index) {
+        if (index >= 0 && index < pending.size()) {
+            return pending.get(index).message;
+        }
+        return firstOf(pending);
+    }
+
+    /**
+     * The first message of a batch.
+     *
+     * <p>It is the message that is named when the failure is not about one message in particular
+     * (the connection failed, the credentials are refused).
+     *
+     * @param pending the messages of the batch
+     * @return the message, {@code null} when the batch is empty
+     */
+    private static MqMessage firstOf(List<Pending> pending) {
+        return pending.isEmpty() ? null : pending.get(0).message;
     }
 
     @Override
@@ -422,11 +480,18 @@ public class RedisMqProducer implements MqProducer {
      */
     private static final class Pending {
 
+        /**
+         * The message itself: a message that will never be delivered has to be named (the topic,
+         * the key), so that the operator knows what has to be repaired.
+         */
+        private final MqMessage message;
+
         private final String key;
 
         private final Map<String, String> fields;
 
-        Pending(String key, Map<String, String> fields) {
+        Pending(MqMessage message, String key, Map<String, String> fields) {
+            this.message = message;
             this.key = key;
             this.fields = fields;
         }

@@ -2058,6 +2058,22 @@ that reads the committed offsets), so that they all reach the broker the same wa
 implementation are applied **after** the passthrough, so a deployment cannot break the producer by
 naming one of its properties.
 
+**The refusals that a broker does not recover from stop the delivery** instead of being retried
+for ever (see [the delivery semantics](#delivery-semantics-at-least-once)): the record that will
+never be delivered is named in the log, the offset of the capture does not move past the batch
+(nothing is lost — the batch is replayed once the problem is repaired) and the readiness of the
+capture says why. Every implementation knows its own:
+
+| Implementation | The refusals that a retry cannot fix                                                                                                                                        |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kafka`        | the record is bigger than the broker accepts, the client is not allowed to write to the topic, the credentials are refused, the name of the topic is not acceptable         |
+| `redis`        | the credentials are refused (`NOAUTH`, `WRONGPASS`, `NOPERM`), the key of the stream holds another type (`WRONGTYPE`), the server is a read only replica (`READONLY`)       |
+| `rocketmq`     | the message is bigger than the broker accepts (the client checks the size itself, its own limit is 4 MB), the client is not allowed to write to the topic (`NO_PERMISSION`) |
+
+The other failures are the ordinary ones, and they are retried: the broker is unreachable, the
+name server is down (`No route info of this topic` — a name server that is down answers the same),
+the delivery times out, the Redis server is out of memory.
+
 The options of the JDBC implementations (`cdc-ha-jdbc`):
 
 | Option              | Default                  | Meaning                                                                          |
@@ -2491,13 +2507,15 @@ the process is.
   never moves past a message that was not delivered.
 - capture: a record that the broker **refuses for good** is not retried for ever. Some refusals
   cannot be repaired by a retry: the record is bigger than the broker accepts, the client is not
-  allowed to write to the topic, the credentials are refused. The Kafka implementation tells them
-  apart (the record that is too big, the authorization that fails, the name of the topic that the
-  broker does not accept) and reports the record that will never be delivered — the delivery
-  **stops**, the offset does not move past the batch (nothing is lost, the batch is replayed once
-  the problem is repaired), the reason is in the log and in the readiness of the capture. A record
-  that is refused for a moment (the broker is unreachable, the delivery times out) is still
-  retried.
+  allowed to write to the topic, the credentials are refused. **Every implementation tells them
+  apart** — the Kafka one (the record that is too big, the authorization that fails, the name of
+  the topic that the broker does not accept), the Redis Streams one (the credentials that are
+  refused, a key of the stream that holds another type, a read only replica) and the RocketMQ one
+  (the message that is too big, the topic the client is not allowed to write to) — and reports the
+  record that will never be delivered: the delivery **stops**, the offset does not move past the
+  batch (nothing is lost, the batch is replayed once the problem is repaired), the reason is in the
+  log and in the readiness of the capture. A record that is refused for a moment (the broker is
+  unreachable, the delivery times out) is still retried.
 - capture: **a record has to fit into the broker**. The limit that counts is the
   `message.max.bytes` of the broker (1 MB by default), not the `max-request-size` of the producer
   (50 MB by default): a record between the two is accepted by the client and refused by the broker
@@ -3204,6 +3222,15 @@ log of the `log` landing, which the end-to-end test parses.
     the transaction is not lost) and says so. The option is off by default, and
     `SET GLOBAL binlog_transaction_compression=OFF` makes the server write the transactions in
     full.
+26. **A message of RocketMQ has to fit into 4 MB**: the client of RocketMQ checks the size of the
+    message itself (its own `maxMessageSize` is 4 MB) and the broker has a limit of the same
+    default (`maxMessageSize` of `broker.conf`). A message that is bigger is refused for good
+    (`MESSAGE_ILLEGAL`), and it is refused before the broker ever sees it. The delivery therefore
+    **stops** instead of retrying the batch for ever: the offset of the capture does not move past
+    the batch (nothing is lost — the batch is replayed once the problem is repaired) and the log
+    names the topic and the key of the message that was refused. A row of the source that does not
+    fit into the limit therefore stops the capture until it is split or until the limits of the
+    broker are raised.
 
 ---
 

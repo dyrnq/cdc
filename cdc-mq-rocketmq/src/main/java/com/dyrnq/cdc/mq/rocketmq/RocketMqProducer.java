@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mq.rocketmq;
 import java.util.List;
 import java.util.Map;
 import java.util.logging.Logger;
+import org.apache.rocketmq.client.exception.MQBrokerException;
 import org.apache.rocketmq.client.exception.MQClientException;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
 import org.apache.rocketmq.client.producer.MessageQueueSelector;
@@ -12,6 +13,7 @@ import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageQueue;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 
 /**
  * RocketMQ producer implementation.
@@ -28,6 +30,12 @@ import com.dyrnq.cdc.spi.mq.MqProducer;
  *         slave was not available) is a failure, and the batch is sent again;</li>
  *     <li>the headers of the message become the user properties of the RocketMQ message; the
  *         ones with an empty value are left out, because the client rejects a blank property.</li>
+ *     <li><b>a message that the broker will never accept is told apart</b>: the message is bigger
+ *         than the broker accepts (the client checks the size itself, with its own limit of
+ *         4 MB), the client is not allowed to write to the topic. A retry cannot fix them, so
+ *         they are reported as {@link UndeliverableMessageException} (with the message, so that
+ *         the operator knows which record it is about) and the capture stops the delivery
+ *         instead of retrying the batch for ever.</li>
  * </ul>
  */
 public class RocketMqProducer implements MqProducer {
@@ -120,10 +128,62 @@ public class RocketMqProducer implements MqProducer {
         }
 
         if (key != null && !key.isEmpty()) {
-            check(producer.send(msg, QUEUE_SELECTOR, key));
+            check(send(message, msg, key));
         } else {
             // Without a key the order of the messages does not matter, so any queue will do
-            check(producer.send(msg));
+            check(send(message, msg));
+        }
+    }
+
+    /**
+     * Sends a message and tells the permanent failures apart.
+     *
+     * <p>The client and the broker refuse a message for good in a few cases only: the message is
+     * bigger than the broker accepts (the client checks the size itself, with its own limit of
+     * 4 MB), the client is not allowed to write to the topic. A retry cannot succeed, so the
+     * failure is reported as an {@link UndeliverableMessageException} (with the message, so that
+     * the operator knows which record it is about) and the capture stops the delivery instead of
+     * retrying the batch for ever.
+     *
+     * <p>The other failures (the name server is down, the broker is unreachable, the send times
+     * out) are the ordinary ones: the publisher retries them.
+     *
+     * @param message the message that is sent
+     * @param msg     the message of the client
+     * @param key     the key of the message
+     * @return the answer of the broker
+     * @throws Exception when the message was not delivered
+     */
+    private SendResult send(MqMessage message, Message msg, String key) throws Exception {
+        try {
+            return producer.send(msg, QUEUE_SELECTOR, key);
+        } catch (MQClientException | MQBrokerException e) {
+            if (RocketMqErrors.isPermanent(e)) {
+                // The broker refused this message for good (it is too big, the client is not
+                // allowed to write to the topic): a retry cannot succeed, so the message is
+                // named and the capture is told that it has to stop.
+                throw new UndeliverableMessageException(message, RocketMqErrors.reasonOf(e), e);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Sends a message without a key and tells the permanent failures apart.
+     *
+     * @param message the message that is sent
+     * @param msg     the message of the client
+     * @return the answer of the broker
+     * @throws Exception when the message was not delivered
+     */
+    private SendResult send(MqMessage message, Message msg) throws Exception {
+        try {
+            return producer.send(msg);
+        } catch (MQClientException | MQBrokerException e) {
+            if (RocketMqErrors.isPermanent(e)) {
+                throw new UndeliverableMessageException(message, RocketMqErrors.reasonOf(e), e);
+            }
+            throw e;
         }
     }
 

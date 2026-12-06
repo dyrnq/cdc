@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.CdcHeaders;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
@@ -418,7 +419,7 @@ class RedisMqIntegrationTest {
     }
 
     @Test
-    @DisplayName("a stream key of the wrong type fails the batch")
+    @DisplayName("a stream key of the wrong type is a message that will never be delivered")
     void aStreamKeyOfTheWrongTypeFailsTheBatch() {
         Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
 
@@ -433,12 +434,15 @@ class RedisMqIntegrationTest {
         try (RedisMqProducer producer = new RedisMqProducer(options)) {
             MqMessage message = new MqMessage();
             message.setTopic(TOPIC);
+            message.setKey("42");
             message.setValue("{\"op\":0}".getBytes(StandardCharsets.UTF_8));
             producer.send(message);
-            // the message was not written: the batch has to fail, the offset of the capture
-            // must not move past it
-            IllegalStateException e = assertThrows(IllegalStateException.class, producer::flush);
+            // the message was not written, and no retry will write it: the capture has to stop
+            // instead of retrying the batch for ever
+            UndeliverableMessageException e = assertThrows(UndeliverableMessageException.class, producer::flush);
             assertTrue(e.getMessage().contains("WRONGTYPE"), e.getMessage());
+            assertEquals(TOPIC, e.topic(), "the topic of the message is missing");
+            assertEquals("42", e.key(), "the key of the message is missing");
         }
     }
 
