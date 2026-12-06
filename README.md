@@ -1949,9 +1949,14 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
 - the **id of a document** is the key of the message (the primary key of the source), so a replay
   of a batch overwrites the document instead of creating a second one;
 - a **capture that builds no key** (`--cdc.capture.mysql.key-strategy=NONE`) publishes no key: the
-  id of a document is then the **digest of the content of the row**. The timestamp of the
+  id of a document is then the **digest of the content of the row**. The content is encoded in an
+  unambiguous way before it is digested (the name, the type and the length of every column), so
+  two different rows never share a document. The timestamp of the
   materialization (`__cdc_f_ts`) is not part of that content, so the id of a row is the same for every
   message of that row — a replay still overwrites the document instead of creating a second one;
+- the **documents of the previous version** are removed when a row is written: the id of a row
+  that has no key was the digest of an encoding that could not tell two rows apart, and the row
+  moves to its new id — the old document must not stay next to the new one;
 - an **update whose row changed its identity** (its primary key changed) deletes the document of
   the old identity before it writes the new one (the old id comes from the image before the change,
   see [the image before an update](#the-image-before-an-update)); without that delete the index

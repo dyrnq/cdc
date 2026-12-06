@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -116,7 +117,104 @@ class EsDocumentsTest {
         String first = EsDocuments.idOf(record(OpType.INSERT, null, row()));
         String second = EsDocuments.idOf(record(OpType.INSERT, "", row()));
         assertEquals(first, second);
-        assertEquals(40, first.length());
+        assertEquals(64, first.length());
+    }
+
+    @Test
+    @DisplayName("two rows that have the same text do not share the identifier of their document")
+    void twoRowsThatHaveTheSameText() {
+        // The row {a = "1\nb=2"} and the row {a = "1", b = "2"} have the same text when the
+        // columns are joined with a "=" and a newline: the old encoding gave them the same
+        // document, and the second row overwrote the first one.
+        Map<String, Object> first = new LinkedHashMap<>();
+        first.put("a", "1\nb=2");
+        Map<String, Object> second = new LinkedHashMap<>();
+        second.put("a", "1");
+        second.put("b", "2");
+
+        assertNotEquals(
+                EsDocuments.digest(first),
+                EsDocuments.digest(second),
+                "two different rows must never share the identifier of their document");
+        assertNotEquals(
+                EsDocuments.idOf(record(OpType.INSERT, null, first)),
+                EsDocuments.idOf(record(OpType.INSERT, null, second)),
+                "two different rows must never share the identifier of their document");
+    }
+
+    @Test
+    @DisplayName("the digest of a row does not depend on the way its columns are written")
+    void theDigestIsUnambiguous() {
+        // the same row, written in two ways: the order of the columns does not matter
+        Map<String, Object> first = new LinkedHashMap<>();
+        first.put("a", "1");
+        first.put("b", "2");
+        Map<String, Object> second = new LinkedHashMap<>();
+        second.put("b", "2");
+        second.put("a", "1");
+
+        assertEquals(EsDocuments.digest(first), EsDocuments.digest(second));
+    }
+
+    @Test
+    @DisplayName("a NULL and a text that holds 'null' are two different rows")
+    void aNullAndAText() {
+        Map<String, Object> nothing = new LinkedHashMap<>();
+        nothing.put("a", null);
+        Map<String, Object> text = new LinkedHashMap<>();
+        text.put("a", "null");
+
+        assertNotEquals(EsDocuments.digest(nothing), EsDocuments.digest(text));
+    }
+
+    @Test
+    @DisplayName("the values of two different types are two different rows")
+    void theValuesOfDifferentTypes() {
+        Map<String, Object> number = new LinkedHashMap<>();
+        number.put("a", 1L);
+        Map<String, Object> text = new LinkedHashMap<>();
+        text.put("a", "1");
+        Map<String, Object> decimal = new LinkedHashMap<>();
+        decimal.put("a", new java.math.BigDecimal("1"));
+
+        assertNotEquals(EsDocuments.digest(number), EsDocuments.digest(text));
+        assertNotEquals(EsDocuments.digest(number), EsDocuments.digest(decimal));
+        assertNotEquals(EsDocuments.digest(text), EsDocuments.digest(decimal));
+    }
+
+    @Test
+    @DisplayName("the name of a column is part of the identity of a row")
+    void theNameOfAColumn() {
+        Map<String, Object> first = new LinkedHashMap<>();
+        first.put("a", "1");
+        Map<String, Object> second = new LinkedHashMap<>();
+        second.put("b", "1");
+
+        assertNotEquals(EsDocuments.digest(first), EsDocuments.digest(second));
+    }
+
+    @Test
+    @DisplayName("the document of the old encoding of a row is removed when the row is written")
+    void theDocumentOfTheOldEncoding() throws Exception {
+        Map<String, Object> before = beforeRow();
+        String[] lines =
+                bulk(record(OpType.UPDATE_AFTER, null, row(), before, null)).split("\n");
+
+        // the document that the old encoding wrote for this row is removed, so that it does not
+        // stay next to the new one
+        List<String> removed = new ArrayList<>();
+        for (String line : lines) {
+            JsonNode action = MAPPER.readTree(line);
+            if (action.has("delete")) {
+                removed.add(action.path("delete").path("_id").asText());
+            }
+        }
+        assertTrue(
+                removed.contains(EsDocuments.legacyDigest(row())),
+                "the document of the old encoding was not removed: " + removed);
+        assertTrue(
+                removed.contains(EsDocuments.legacyDigest(before)),
+                "the document of the old encoding of the row before the change was not removed: " + removed);
     }
 
     @Test
@@ -358,7 +456,7 @@ class EsDocumentsTest {
                 bulk(record(OpType.UPDATE_AFTER, null, row(), before, null)).split("\n");
 
         // the delete of the document of the old content, then the action and the document of the new one
-        assertEquals(3, lines.length);
+        assertEquals(5, lines.length);
         JsonNode delete = MAPPER.readTree(lines[0]);
         assertEquals("demo.t_order", delete.path("delete").path("_index").asText());
         assertEquals(
@@ -367,6 +465,16 @@ class EsDocumentsTest {
         assertEquals(
                 EsDocuments.idOf(record(OpType.INSERT, null, rowOf(before))),
                 delete.path("delete").path("_id").asText());
+        // the documents of the old encoding of the row are removed as well
+        assertEquals(
+                EsDocuments.legacyDigest(row()),
+                MAPPER.readTree(lines[1]).path("delete").path("_id").asText());
+        assertEquals(
+                EsDocuments.legacyDigest(before),
+                MAPPER.readTree(lines[2]).path("delete").path("_id").asText());
+        JsonNode index = MAPPER.readTree(lines[3]);
+        assertEquals(EsDocuments.digest(row()), index.path("index").path("_id").asText());
+        assertEquals(42, MAPPER.readTree(lines[4]).path("id").asLong());
     }
 
     @Test
@@ -377,11 +485,14 @@ class EsDocumentsTest {
                 .split("\n");
 
         // the content of the row did not change: the document of the row is replaced by the
-        // upsert, nothing is removed
-        assertEquals(2, lines.length);
+        // upsert, only the document of the old encoding is removed
+        assertEquals(3, lines.length);
+        assertEquals(
+                EsDocuments.legacyDigest(before),
+                MAPPER.readTree(lines[0]).path("delete").path("_id").asText());
         assertEquals(
                 EsDocuments.digest(before),
-                MAPPER.readTree(lines[0]).path("index").path("_id").asText());
+                MAPPER.readTree(lines[1]).path("index").path("_id").asText());
     }
 
     @Test
@@ -395,7 +506,12 @@ class EsDocumentsTest {
         assertNull(EsDocuments.oldIdOf(record(OpType.UPDATE_AFTER, null, row(), before, null)));
         String[] lines =
                 bulk(record(OpType.UPDATE_AFTER, null, row(), before, null)).split("\n");
-        assertEquals(2, lines.length);
+        // the document of the row before the change is not known: only the document of the old
+        // encoding is removed
+        assertEquals(3, lines.length);
+        assertEquals(
+                EsDocuments.legacyDigest(row()),
+                MAPPER.readTree(lines[0]).path("delete").path("_id").asText());
     }
 
     @Test
@@ -419,10 +535,15 @@ class EsDocumentsTest {
     void aDeleteWithoutKeys() throws Exception {
         String[] lines = bulk(record(OpType.DELETE, null, row())).split("\n");
 
-        assertEquals(1, lines.length);
+        // the document of the row and the document of the old encoding of the row are removed
+        assertEquals(2, lines.length);
         JsonNode action = MAPPER.readTree(lines[0]);
         assertEquals("demo.t_order", action.path("delete").path("_index").asText());
         assertEquals(
-                EsDocuments.digest(row()), action.path("delete").path("_id").asText());
+                EsDocuments.legacyDigest(row()),
+                action.path("delete").path("_id").asText());
+        JsonNode current = MAPPER.readTree(lines[1]);
+        assertEquals(
+                EsDocuments.digest(row()), current.path("delete").path("_id").asText());
     }
 }

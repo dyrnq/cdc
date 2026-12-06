@@ -61,6 +61,15 @@ class EsSinkIntegrationTest {
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id"));
 
+    /**
+     * The schema of a table without a primary key: the identity of a row is then its content.
+     */
+    private static final TableSchemaInfo NO_KEY_SCHEMA = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("a", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("b", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false)),
+            List.of());
+
     private static String index;
 
     private static boolean available;
@@ -93,9 +102,13 @@ class EsSinkIntegrationTest {
     }
 
     private static SinkWriter writer() throws Exception {
+        return writer(index);
+    }
+
+    private static SinkWriter writer(String indexName) throws Exception {
         Map<String, String> options = new LinkedHashMap<>();
         options.put("hosts", HOST);
-        options.put("index-pattern", index);
+        options.put("index-pattern", indexName);
         return new EsSinkWriter(new SinkContext("es", "cdc-test", List.of(), "flink.*", SpiOptions.of(options)));
     }
 
@@ -111,6 +124,18 @@ class EsSinkIntegrationTest {
                 1700000000000L,
                 row,
                 SCHEMA);
+    }
+
+    /**
+     * A change of a table without a primary key: the message carries no key, so the identity of
+     * the row is its content.
+     *
+     * @param row the row
+     * @return the change
+     */
+    private static SinkRecord noKeyRecord(Map<String, Object> row) {
+        return new SinkRecord(
+                "flink.demo.t_row", "", OpType.INSERT, "demo", "t_row", "", 1700000000000L, row, NO_KEY_SCHEMA);
     }
 
     private static Map<String, Object> row(Object id, Object amount) {
@@ -231,6 +256,67 @@ class EsSinkIntegrationTest {
             assertTrue(
                     failure.getMessage().contains("created_at"),
                     "the failure does not say which field is broken: " + failure.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("two rows whose content has the same text are two documents")
+    void twoRowsThatHaveTheSameText() throws Exception {
+        Assumptions.assumeTrue(available, "no Elasticsearch on 127.0.0.1:9200");
+        // The two rows have the same text when the name and the value of a column are joined
+        // with a "=" and a newline: the row {a = "1\nb=2"} and the row {a = "1", b = "2"} give
+        // the same text, so the identifier that was the digest of that text was the same one
+        // and the second row overwrote the first one.
+        String other = "cdc-nokey-" + UUID.randomUUID().toString().substring(0, 8);
+        try {
+            try (SinkWriter writer = writer(other)) {
+                writer.write(List.of(noKeyRecord(Map.of("a", "1\nb=2")), noKeyRecord(Map.of("a", "1", "b", "2"))));
+            }
+
+            request("POST", "/" + other + "/_refresh", null);
+            String body = request("POST", "/" + other + "/_search", "{\"query\":{\"match_all\":{}},\"size\":100}");
+            JsonNode hits = MAPPER.readTree(body).path("hits").path("hits");
+            assertEquals(2, hits.size(), "the two rows share one document: " + body);
+        } finally {
+            try {
+                request("DELETE", "/" + other, null);
+            } catch (Exception e) {
+                // the index is dropped when it is there, nothing else matters here
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("the document of the previous version of the identifier is removed")
+    void theDocumentOfThePreviousVersion() throws Exception {
+        Assumptions.assumeTrue(available, "no Elasticsearch on 127.0.0.1:9200");
+        // The document that the previous (ambiguous) version of the identifier wrote has to go
+        // away when the row is written again: the old document and the new one of a row must
+        // not stay next to each other.
+        String other = "cdc-nokey-" + UUID.randomUUID().toString().substring(0, 8);
+        Map<String, Object> row = Map.of("a", "1", "b", "2");
+        try {
+            String legacyId = EsDocuments.legacyDigest(row);
+            request("PUT", "/" + other + "/_doc/" + legacyId, "{\"a\":\"1\",\"b\":\"2\"}");
+
+            try (SinkWriter writer = writer(other)) {
+                writer.write(List.of(noKeyRecord(row)));
+            }
+
+            request("POST", "/" + other + "/_refresh", null);
+            String body = request("POST", "/" + other + "/_search", "{\"query\":{\"match_all\":{}},\"size\":100}");
+            JsonNode hits = MAPPER.readTree(body).path("hits").path("hits");
+            assertEquals(1, hits.size(), "the document of the previous version is still there: " + body);
+            assertEquals(
+                    EsDocuments.digest(row),
+                    hits.get(0).path("_id").asText(),
+                    "the row did not move to its new identifier: " + body);
+        } finally {
+            try {
+                request("DELETE", "/" + other, null);
+            } catch (Exception e) {
+                // the index is dropped when it is there, nothing else matters here
+            }
         }
     }
 }

@@ -5,9 +5,12 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.KeyEncoder;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.RowConstants;
 import com.dyrnq.cdc.model.TableSchemaInfo;
@@ -31,9 +34,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * document (the landing is idempotent, as the at-least-once semantics of the sink require).
  *
  * <p>A capture that builds no keys ({@code key-strategy=NONE}) publishes no key: the identifier
- * of the document is then the digest of the content of the row. The identity of a row is its
- * content, so a row that changes its content changes its identifier, and the document of the
- * old content is removed before the new one is written (see {@link #oldIdOf(SinkRecord)}).
+ * of the document is then the digest of the content of the row. The content is encoded in an
+ * unambiguous way before it is digested (the name, the type and the length of every column), so
+ * two different rows never share a document. The identity of a row is its content, so a row
+ * that changes its content changes its identifier, and the document of the old content is
+ * removed before the new one is written (see {@link #oldIdOf(SinkRecord)}).
+ *
+ * <p>The documents that the previous (ambiguous) encoding of the content wrote are removed as
+ * well: the row moves to its new identifier, and the document of the old identifier must not
+ * stay next to the new one.
  *
  * <p><b>The numbers are not rounded</b>: a big integer and a decimal are written as they are,
  * with every digit of them (the tree of the JSON is built with the exact decimals, see
@@ -73,6 +82,12 @@ public final class EsDocuments {
     /**
      * The digest of the content of a row.
      *
+     * <p>The content is encoded before it is digested, and the encoding is <b>unambiguous</b>:
+     * every column is written with its name, its type and its length, so that the reader knows
+     * where the next column starts. A plain join of the names and the values cannot do that:
+     * the row {@code {a = "1\nb=2"}} and the row {@code {a = "1", b = "2"}} give the same text,
+     * and their documents would be the same one: the second row would overwrite the first one.
+     *
      * <p>The timestamp of the materialization ({@code __cdc_f_ts}) is <b>not</b> part of the
      * content: it is the moment the message was published, and it is different on every message.
      * The identity of a row has to be the same for every message of that row, otherwise every
@@ -83,6 +98,41 @@ public final class EsDocuments {
      * @return the digest, as a hexadecimal text
      */
     public static String digest(Map<String, Object> row) {
+        return sha256(KeyEncoder.encode(parts(row)));
+    }
+
+    /**
+     * The parts of the encoding of the content of a row: the name and the value of every
+     * column, in the order of the names.
+     *
+     * @param row the row
+     * @return the parts of the encoding
+     */
+    private static List<Object> parts(Map<String, Object> row) {
+        List<Object> parts = new ArrayList<>();
+        row.entrySet().stream()
+                .filter(entry -> !RowConstants.SYNC_TS.equals(entry.getKey()))
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(entry -> {
+                    parts.add(entry.getKey());
+                    parts.add(entry.getValue());
+                });
+        return parts;
+    }
+
+    /**
+     * The digest of the content of a row, with the encoding of the version before.
+     *
+     * <p>That encoding was ambiguous: the name and the value of a column were joined with a
+     * {@code =} and a newline, without any escape, so two different rows could have the same
+     * digest and the same document. The documents that were indexed with it are removed when
+     * the row is written again, so that the old and the new document of a row do not stay next
+     * to each other (see {@link #removals(SinkRecord, String)}).
+     *
+     * @param row the row
+     * @return the digest of the version before, as a hexadecimal text
+     */
+    static String legacyDigest(Map<String, Object> row) {
         StringBuilder sb = new StringBuilder();
         row.entrySet().stream()
                 .filter(entry -> !RowConstants.SYNC_TS.equals(entry.getKey()))
@@ -102,6 +152,27 @@ public final class EsDocuments {
             return out.toString();
         } catch (NoSuchAlgorithmException e) {
             // SHA-1 is part of every runtime
+            throw new IllegalStateException("The digest of the row cannot be computed", e);
+        }
+    }
+
+    /**
+     * The digest of a text, with SHA-256.
+     *
+     * @param text the text
+     * @return the digest, as a hexadecimal text
+     */
+    private static String sha256(String text) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                out.append(Character.forDigit((b >> 4) & 0xF, 16));
+                out.append(Character.forDigit(b & 0xF, 16));
+            }
+            return out.toString();
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-256 is part of every runtime
             throw new IllegalStateException("The digest of the row cannot be computed", e);
         }
     }
@@ -465,16 +536,14 @@ public final class EsDocuments {
             boolean includeFts,
             Map<String, EsField> fields) {
         String id = idOf(record);
+        int actions = 0;
+        for (String removal : removals(record, id)) {
+            appendDelete(sb, index, removal);
+            actions++;
+        }
         if (record.op() == OpType.DELETE) {
             appendDelete(sb, index, id);
-            return 1;
-        }
-        int actions = 0;
-        String oldId = oldIdOf(record);
-        if (oldId != null && !oldId.equals(id)) {
-            // the row changed its identity: the document of the old identity is removed
-            appendDelete(sb, index, oldId);
-            actions++;
+            return actions + 1;
         }
         ObjectNode action = NODES.objectNode();
         ObjectNode indexAction = action.putObject("index");
@@ -483,6 +552,66 @@ public final class EsDocuments {
         sb.append(action.toString()).append('\n');
         sb.append(document(record, includeMeta, includeFts, fields).toString()).append('\n');
         return actions + 1;
+    }
+
+    /**
+     * The identifiers of the documents that the change removes before it writes its own.
+     *
+     * <p>An update whose row changed its identity (its primary key changed) removes the
+     * document of the old identity: without that delete the index would keep the document of
+     * the old id next to the new one.
+     *
+     * <p><b>A capture that builds no keys</b> publishes no key at all: the identity of a row is
+     * its content, and the content is encoded in an unambiguous way now. The documents that the
+     * previous (ambiguous) encoding wrote are removed as well: the row moves to its new
+     * identifier, and the document of the old identifier must not stay next to the new one.
+     * The document of the content of the row and the document of the content of the row before
+     * the change are the two documents that the old encoding could have written for that row.
+     *
+     * @param record the change
+     * @param id     the identifier of the document of the change
+     * @return the identifiers of the documents to remove
+     */
+    private static List<String> removals(SinkRecord record, String id) {
+        List<String> removals = new ArrayList<>();
+        String oldId = record.op() == OpType.DELETE ? null : oldIdOf(record);
+        if (oldId != null && !oldId.equals(id)) {
+            // the row changed its identity: the document of the old identity is removed
+            removals.add(oldId);
+        }
+        if (hasKey(record)) {
+            return removals;
+        }
+        // the document of the content of the row, under the previous encoding
+        addRemoval(removals, legacyDigest(record.row()), id);
+        if (oldId != null) {
+            // the image before the change is complete: the document it had under the previous
+            // encoding is removed as well
+            addRemoval(removals, legacyDigest(record.before()), id);
+        }
+        return removals;
+    }
+
+    /**
+     * Adds the identifier of a document to the documents to remove.
+     *
+     * @param removals the identifiers of the documents to remove
+     * @param id       the identifier of the document to remove
+     * @param current  the identifier of the document of the change
+     */
+    private static void addRemoval(List<String> removals, String id, String current) {
+        if (id == null || id.equals(current) || removals.contains(id)) {
+            return;
+        }
+        removals.add(id);
+    }
+
+    /**
+     * @param record the change
+     * @return whether the message of the change carries a key
+     */
+    private static boolean hasKey(SinkRecord record) {
+        return record.key() != null && !record.key().isEmpty();
     }
 
     /**
