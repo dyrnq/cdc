@@ -1,4 +1,4 @@
-package com.dyrnq.cdc.mysql;
+package com.dyrnq.cdc.model.json;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -24,8 +24,9 @@ import java.util.TreeMap;
  * {@code "arr"}). A document that is read and written again is therefore byte for byte the
  * document that was read.
  *
- * <p>The format itself is described in {@link MySqlJsonCodec}, the changes that MySQL writes
- * instead of a document are described in {@link MySqlJsonDiff}.
+ * <p>The format itself is described in {@link MySqlJsonCodec}. The changes that MySQL writes
+ * instead of a document (the partial update of a JSON column) are decoded by the capture, which
+ * applies them to the document of the image before the change.
  */
 public abstract class MySqlJson {
 
@@ -362,7 +363,13 @@ public abstract class MySqlJson {
 
         private final byte[] content;
 
-        Scalar(int type, byte[] content) {
+        /**
+         * Creates a scalar.
+         *
+         * @param type    the type marker of the value
+         * @param content the bytes of the value (without the type marker)
+         */
+        public Scalar(int type, byte[] content) {
             this.type = type;
             this.content = content;
         }
@@ -479,7 +486,7 @@ public abstract class MySqlJson {
      * @param pos  the position of the length (it is moved behind it)
      * @return the length
      */
-    static int readLength(byte[] data, int[] pos) {
+    public static int readLength(byte[] data, int[] pos) {
         int first = data[pos[0]++] & 0xFF;
         if (first < 251) {
             return first;

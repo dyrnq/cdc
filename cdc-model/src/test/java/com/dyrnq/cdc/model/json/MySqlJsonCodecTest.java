@@ -1,4 +1,4 @@
-package com.dyrnq.cdc.mysql;
+package com.dyrnq.cdc.model.json;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;

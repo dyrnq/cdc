@@ -13,6 +13,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.json.JsonDocuments;
 
 /**
  * The binding of the values of a row to the parameters of a statement.
@@ -130,7 +131,9 @@ public class ValueBinder {
                 statement.setBytes(index, toBytes(source, value));
                 break;
             case ColumnSchema.JSON:
-                dialect.bindJson(statement, index, new String(toBytes(source, value), StandardCharsets.UTF_8));
+                // the capture publishes the binary JSON of MySQL: the text of the document is
+                // what the column of the destination takes
+                dialect.bindJson(statement, index, JsonDocuments.text(toBytes(source, value)));
                 break;
             default:
                 statement.setString(index, toText(value));

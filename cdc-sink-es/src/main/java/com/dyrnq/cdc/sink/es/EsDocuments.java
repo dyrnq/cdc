@@ -11,6 +11,7 @@ import com.dyrnq.cdc.model.ColumnSchema;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.RowConstants;
 import com.dyrnq.cdc.model.TableSchemaInfo;
+import com.dyrnq.cdc.model.json.JsonDocuments;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -342,19 +343,21 @@ public final class EsDocuments {
     }
 
     /**
-     * A JSON document: the capture renders it as a base64 string.
+     * A JSON document: the capture renders it as the base64 of the binary JSON of MySQL.
      *
      * @param value the value
      * @return the document of the value
      */
     private static JsonNode json(Object value) {
         String text = String.valueOf(value);
-        String decoded = text;
+        byte[] bytes;
         try {
-            decoded = new String(Base64.getDecoder().decode(text), StandardCharsets.UTF_8);
+            bytes = Base64.getDecoder().decode(text);
         } catch (IllegalArgumentException e) {
             // the value is not a base64 string: it is the JSON text itself
+            bytes = text.getBytes(StandardCharsets.UTF_8);
         }
+        String decoded = JsonDocuments.text(bytes);
         try {
             return MAPPER.readTree(decoded);
         } catch (Exception e) {

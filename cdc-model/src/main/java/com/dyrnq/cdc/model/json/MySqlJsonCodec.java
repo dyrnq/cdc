@@ -1,4 +1,4 @@
-package com.dyrnq.cdc.mysql;
+package com.dyrnq.cdc.model.json;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

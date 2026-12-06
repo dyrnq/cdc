@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.json.MySqlJson;
+import com.dyrnq.cdc.model.json.MySqlJsonCodec;
 
 /**
  * Unit tests of the reader and of the applier of the <b>JSON difference</b> of MySQL.

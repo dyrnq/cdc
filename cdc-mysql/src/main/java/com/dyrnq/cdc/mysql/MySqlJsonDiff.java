@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import com.dyrnq.cdc.model.json.MySqlJson;
+import com.dyrnq.cdc.model.json.MySqlJsonCodec;
 
 /**
  * The difference of a JSON document, the way MySQL writes it instead of the document itself.

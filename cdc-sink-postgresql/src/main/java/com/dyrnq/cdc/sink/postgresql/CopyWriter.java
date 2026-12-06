@@ -2,13 +2,13 @@ package com.dyrnq.cdc.sink.postgresql;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import org.postgresql.PGConnection;
 import org.postgresql.copy.CopyManager;
 import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.json.JsonDocuments;
 import com.dyrnq.cdc.sink.jdbc.ValueBinder;
 import com.dyrnq.cdc.sink.jdbc.ValueConversionException;
 import com.dyrnq.cdc.sink.jdbc.WriteColumn;
@@ -100,7 +100,9 @@ public final class CopyWriter {
                     sb.append("\\x").append(hex(ValueBinder.toBytes(source, value)));
                     return;
                 case ColumnSchema.JSON:
-                    sb.append(escape(new String(ValueBinder.toBytes(source, value), StandardCharsets.UTF_8)));
+                    // the capture publishes the binary JSON of MySQL: the text of the document
+                    // is what the column of the destination takes
+                    sb.append(escape(JsonDocuments.text(ValueBinder.toBytes(source, value))));
                     return;
                 case ColumnSchema.DATETIME:
                 case ColumnSchema.TIME:

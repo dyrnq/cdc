@@ -34,6 +34,14 @@ class ValueBinderTest {
         return new ColumnSchema("c", type, 0, 0, 0, 0, true, false, false);
     }
 
+    private static byte[] hex(String text) {
+        byte[] out = new byte[text.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(text.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
     @Test
     @DisplayName("a date is bound as a date")
     void aDate() throws Exception {
@@ -104,6 +112,16 @@ class ValueBinderTest {
         String base64 = Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8));
         new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.JSON), null, base64);
         assertEquals(json, recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a JSON document of the binary JSON of MySQL is bound as its text")
+    void aJsonDocumentOfMySql() throws Exception {
+        // the capture publishes the base64 of the binary JSON of MySQL: the document of the
+        // source is {"k1":5}
+        String base64 = Base64.getEncoder().encodeToString(hex("0001000d000b0002000505006b31"));
+        new ValueBinder(new MysqlDialect()).bind(statement, 1, column(ColumnSchema.JSON), null, base64);
+        assertEquals("{\"k1\":5}", recorder.value(1));
     }
 
     @Test

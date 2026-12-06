@@ -39,6 +39,14 @@ class EsDocumentsTest {
                     new ColumnSchema("created_time", ColumnSchema.TIME, 0, 0, 0, 3, true, false, false)),
             List.of("id"));
 
+    private static byte[] hex(String text) {
+        byte[] out = new byte[text.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(text.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
     private static Map<String, Object> row() {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", 42L);
@@ -150,6 +158,17 @@ class EsDocumentsTest {
         assertEquals("AQL/", document.path("data").asText());
         assertEquals("2024-01-15T10:20:30.123Z", document.path("created_at").asText());
         assertEquals(37230123, document.path("created_time").asLong());
+    }
+
+    @Test
+    @DisplayName("a JSON document of the binary JSON of MySQL is the document of the source")
+    void aJsonDocumentOfMySql() throws Exception {
+        Map<String, Object> values = new LinkedHashMap<>(row());
+        // the capture publishes the base64 of the binary JSON of MySQL: the document of the
+        // source is {"k1":5}
+        values.put("payload", Base64.getEncoder().encodeToString(hex("0001000d000b0002000505006b31")));
+        JsonNode document = EsDocuments.document(record(OpType.INSERT, "42", values), false, false);
+        assertEquals(5, document.path("payload").path("k1").asInt());
     }
 
     @Test

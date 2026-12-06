@@ -47,7 +47,7 @@ of them (see [The matrix of the combinations](#the-matrix-of-the-combinations)).
 
 | Module             | Dependencies                               | Responsibility                                                                                                      |
 | ------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `cdc-model`        | none                                       | contract constants and DTOs: `OpType` / `CdcHeaders` / `TopicNaming` / `MessageBody` / `BinlogOffset` / `CdcRecord` |
+| `cdc-model`        | none                                       | contract constants and DTOs: `OpType` / `CdcHeaders` / `TopicNaming` / `MessageBody` / `BinlogOffset` / `CdcRecord`, and the reader of the JSON of MySQL |
 | `cdc-spi`          | model                                      | **Java SPI** of the extension points: offset storage + leader election + message queue + the landing of the sink (`ServiceLoader`, **no Solon**) |
 | `cdc-tls`          | none                                       | the TLS material of the connections to the brokers (the socket factory and the parameters), **no dependency at all** |
 | `cdc-mq`           | model, jackson                             | the part of the message queue that every implementation shares: the `JsonCodec` of the body                          |
@@ -528,6 +528,12 @@ values (see [the landings of the sink](#the-landings-of-the-sink)).
 | BINARY/VARBINARY/BLOB/JSON/GEOMETRY/BIT | **base64 string**                                                                             |
 | VECTOR (MySQL 9)                     | **base64 string** (the bytes of the floats of the vector)                                       |
 | NULL                                 | `null` (the key is kept)                                                                        |
+
+**A JSON column.** The capture publishes a JSON column as the base64 of the **binary JSON** of
+MySQL (the format that MySQL stores a JSON column in: the bytes that MySQL itself would write). A
+landing that needs a document reads those bytes and decodes them: a `JSONB` of PostgreSQL and an
+object of Elasticsearch hold the document of the source. The text of the document is the one that
+`CAST(column AS CHAR)` gives in MySQL.
 
 **A date that is not a date of the calendar.** MySQL accepts a date that the calendar does not know
 (the 30th of February for instance) when the `sql_mode` of the session holds `ALLOW_INVALID_DATES`,
@@ -3427,10 +3433,28 @@ lands in PostgreSQL with the COPY and with the COPY turned off, the two destinat
 rows, the sink does not die with a heap of 64 MiB, and the fast path does not build the whole batch
 in memory (the peak memory of the two paths is compared, and the reader of the COPY is checked too).
 
+The end-to-end verification of the **type matrix** (a JSON document, an ENUM, a SET, a BLOB and a
+BIT) is a script too:
+
+```bash
+./scripts/types-e2e.sh     # an Elasticsearch of its own is started with docker when there is none
+```
+
+The script writes a row whose JSON column holds a document, whose ENUM and SET hold labels with
+spaces around them, whose BLOB holds **all the 256 byte values** and whose BIT holds a byte, and it
+checks that the capture publishes them without a loss: the JSON document and the binary values are
+carried as base64, the ENUM as its label and the SET as the comma separated labels, the spaces
+included. The **partial update** of a JSON column is covered as well: the source runs with
+`binlog_row_value_options=PARTIAL_JSON`, so the binlog carries the difference of the document and
+the capture has to publish the whole document (the difference applied to the image before the
+change). The two landings are checked too: the JDBC landing holds the same document and the same
+bytes, and the Elasticsearch landing holds the document as an object and the other values with the
+mapping that the types of the source ask for (`object`, `keyword` and `binary`).
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
-implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset
-and the big transaction on every push and pull request of `main`.
+implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
+the big transaction and the type matrix on every push and pull request of `main`.
 
 ### The matrix of the combinations
 
@@ -3577,7 +3601,7 @@ cdc/
 ├── .mvn/
 │   ├── jvm.config          the add-exports flags needed by palantir-java-format
 │   └── wrapper/            maven-wrapper.properties (Maven version + distribution URL)
-├── cdc-model/              contract constants and DTOs
+├── cdc-model/              contract constants and DTOs (and the reader of the JSON of MySQL)
 ├── cdc-spi/                the Java SPI of the extension points (offset storage + leader election + message queue + the landing of the sink)
 ├── cdc-tls/                the TLS material of the connections to the brokers (no dependency)
 ├── cdc-mq/                 the JsonCodec of the body (shared by every implementation of the MQ)

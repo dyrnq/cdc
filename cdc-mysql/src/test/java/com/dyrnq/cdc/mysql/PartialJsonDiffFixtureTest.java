@@ -14,6 +14,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.CdcRecord;
 import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.model.json.MySqlJsonCodec;
 import com.github.shyiko.mysql.binlog.event.Event;
 
 /**
