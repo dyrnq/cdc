@@ -3410,10 +3410,27 @@ policy does not apply to the shared storages (they hold the offset of the whole 
 always fail fast, whatever the policy says) and that the file storage honours the three policies
 (`fail`, `earliest`, `latest`), the default being `fail`.
 
+The end-to-end verification of the **big transaction and the big rows** (a transaction that is
+bigger than the limit of the capture, and a batch of rows that is bigger than the heap of the sink)
+is a script too:
+
+```bash
+./scripts/large-transaction-e2e.sh    # a MySQL of its own is started with docker
+```
+
+The script writes a transaction that is bigger than `cdc.capture.mysql.max-transaction-bytes` and
+checks that the capture refuses it (it says so in its log, it publishes nothing, it does not die
+with an `OutOfMemoryError`), that the stored offset stays **before** that transaction, and that the
+capture reads the transaction again by itself once the limit is raised — the rows are published and
+the offset moves past the transaction. It checks the landing as well: a batch of 200 rows of 64 KiB
+lands in PostgreSQL with the COPY and with the COPY turned off, the two destinations hold the same
+rows, the sink does not die with a heap of 64 MiB, and the fast path does not build the whole batch
+in memory (the peak memory of the two paths is compared, and the reader of the COPY is checked too).
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
-implementation of the message queue, the refusal of Kafka, the purged binlog and the corrupted
-offset on every push and pull request of `main`.
+implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset
+and the big transaction on every push and pull request of `main`.
 
 ### The matrix of the combinations
 
