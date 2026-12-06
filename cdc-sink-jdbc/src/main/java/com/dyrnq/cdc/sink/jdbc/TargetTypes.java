@@ -82,8 +82,9 @@ public final class TargetTypes {
                 return ColumnSchema.JSON;
             case "boolean":
             case "bool":
-                // a boolean is a 0 / 1 in the terms of MySQL
-                return ColumnSchema.TINYINT;
+                // a boolean is its own family: the value of the column is a boolean and not a
+                // number, and the sink has to bind it as such
+                return ColumnSchema.BOOLEAN;
             default:
                 return familyByJdbcType(jdbcType);
         }
@@ -155,8 +156,9 @@ public final class TargetTypes {
             case Types.TIME:
                 return ColumnSchema.TIME;
             case Types.BIT:
-            case Types.BOOLEAN:
                 return ColumnSchema.TINYINT;
+            case Types.BOOLEAN:
+                return ColumnSchema.BOOLEAN;
             default:
                 return ColumnSchema.UNKNOWN;
         }

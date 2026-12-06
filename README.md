@@ -1873,6 +1873,10 @@ PostgreSQL needs.
 - **the types of PostgreSQL**: an unsigned integer becomes a `NUMERIC` of the size of its range
   (`BIGINT UNSIGNED` → `NUMERIC(20,0)`), a binary value becomes a `BYTEA`, a JSON document becomes
   a `JSONB`, a `TINYINT(1)` becomes a `BOOLEAN`, a `DATETIME` becomes a `TIMESTAMP`;
+- **a boolean column of the destination is written as a boolean**: the 0 / 1 of a `TINYINT(1)` (or
+  the bit of a `BIT(1)`) of the source becomes `false` / `true`. A value that is neither 0 nor 1
+  does not fit into a boolean: the change is refused (a permanent failure, it is not retried for
+  ever);
 - **the DDL of MySQL translated**: with `apply-ddl=true` the statement of the source is translated
   into the statement of PostgreSQL (`CREATE TABLE`, `ALTER TABLE ADD|DROP|MODIFY|CHANGE COLUMN`,
   `DROP TABLE`, `TRUNCATE`, `RENAME TABLE`, `CREATE INDEX`): the backquotes become double quotes,

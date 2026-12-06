@@ -127,6 +127,15 @@ public record ColumnSchema(
     public static final String GEOMETRY = "GEOMETRY";
 
     /**
+     * A boolean.
+     *
+     * <p>MySQL has no boolean: a {@code TINYINT(1)} holds 0 or 1. The family belongs to the
+     * <b>destination</b> (a PostgreSQL boolean, for instance): it tells the sink that the column
+     * takes a boolean and not a number.
+     */
+    public static final String BOOLEAN = "BOOLEAN";
+
+    /**
      * A type the source does not know; the sinks treat it as text.
      */
     public static final String UNKNOWN = "UNKNOWN";

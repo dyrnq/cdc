@@ -82,6 +82,9 @@ public class ValueBinder {
             PreparedStatement statement, int index, ColumnSchema source, ColumnSchema column, Object value)
             throws SQLException {
         switch (column.type()) {
+            case ColumnSchema.BOOLEAN:
+                statement.setObject(index, toBoolean(source, value));
+                break;
             case ColumnSchema.TINYINT:
             case ColumnSchema.SMALLINT:
             case ColumnSchema.YEAR:
@@ -139,6 +142,8 @@ public class ValueBinder {
      */
     public static int jdbcType(ColumnSchema column) {
         switch (column.type()) {
+            case ColumnSchema.BOOLEAN:
+                return Types.BOOLEAN;
             case ColumnSchema.TINYINT:
                 return Types.TINYINT;
             case ColumnSchema.SMALLINT:
@@ -203,6 +208,67 @@ public class ValueBinder {
             return new String(bytes, StandardCharsets.UTF_8);
         }
         return String.valueOf(value);
+    }
+
+    /**
+     * The value as a boolean.
+     *
+     * <p>The value of a {@code TINYINT(1)} of the source is a number (0 or 1), the value of a
+     * {@code BIT(1)} is the byte that holds the bit. A value that is neither 0 nor 1 does not fit
+     * into a boolean: it is refused, because it will never land.
+     *
+     * @param source the schema of the column of the source
+     * @param value  the value
+     * @return the value as a boolean
+     */
+    public static Boolean toBoolean(ColumnSchema source, Object value) {
+        if (value instanceof Boolean flag) {
+            return flag;
+        }
+        if (source != null && (ColumnSchema.BIT.equals(source.type()) || ColumnSchema.BLOB.equals(source.type()))) {
+            // the value of a bit column is binary: the bit is the first byte
+            byte[] bytes = toBytes(source, value);
+            if (bytes.length != 1 || (bytes[0] & 0xFF) > 1) {
+                throw new IllegalArgumentException("illegal boolean: '" + toText(value) + "'");
+            }
+            return bytes[0] != 0;
+        }
+        if (value instanceof Number number) {
+            return toBit(number);
+        }
+        String text = toText(value).trim().toLowerCase(java.util.Locale.ROOT);
+        switch (text) {
+            case "0":
+            case "f":
+            case "false":
+            case "n":
+            case "no":
+            case "off":
+                return Boolean.FALSE;
+            case "1":
+            case "t":
+            case "true":
+            case "y":
+            case "yes":
+            case "on":
+                return Boolean.TRUE;
+            default:
+                throw new IllegalArgumentException("illegal boolean: '" + text + "'");
+        }
+    }
+
+    /**
+     * A number as a boolean.
+     *
+     * @param number the number
+     * @return the number as a boolean
+     */
+    private static Boolean toBit(Number number) {
+        long value = number.longValue();
+        if (value != 0 && value != 1) {
+            throw new IllegalArgumentException("illegal boolean: '" + number + "'");
+        }
+        return value == 1;
     }
 
     /**

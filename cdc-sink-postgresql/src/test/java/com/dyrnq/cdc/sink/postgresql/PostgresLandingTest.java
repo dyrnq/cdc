@@ -60,6 +60,16 @@ class PostgresLandingTest {
                     new ColumnSchema("body", ColumnSchema.TEXT, 0, 0, 0, 0, true, false, false)),
             List.of("id"));
 
+    /**
+     * A table with a flag: the DDL of the source creates a boolean column (a {@code TINYINT(1)}
+     * becomes a {@code BOOLEAN}), the value of the source is a number.
+     */
+    private static final TableSchemaInfo FLAG = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("flag", ColumnSchema.TINYINT, 0, 0, 0, 0, true, false, false)),
+            List.of("id"));
+
     private static void assumeAvailable() {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD)) {
             assertTrue(c.isValid(2));
@@ -134,6 +144,27 @@ class PostgresLandingTest {
                 DOCUMENT);
     }
 
+    /**
+     * A row with a flag: the value of the source is a number, the column of the destination is a
+     * boolean.
+     */
+    private static SinkRecord flag(long id, int value) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("flag", value);
+        row.put("__cdc_f_ts", 1700000000000L);
+        return new SinkRecord(
+                "flink.demo.t_flag",
+                String.valueOf(id),
+                OpType.INSERT,
+                "demo",
+                "t_flag",
+                "",
+                1700000000000L,
+                row,
+                FLAG);
+    }
+
     private static Object query(String sql) throws SQLException {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
                 Statement statement = c.createStatement();
@@ -178,6 +209,32 @@ class PostgresLandingTest {
         }
         assertEquals(5, count("t_order"));
         assertEquals("name 3", query("SELECT name FROM \"" + SCHEMA + "\".\"t_order\" WHERE id = 3"));
+    }
+
+    @Test
+    @DisplayName("a boolean column of the destination takes the row")
+    void aBooleanColumn() throws Exception {
+        assumeAvailable();
+        // The table of the destination is the one the DDL of the source creates: a TINYINT(1)
+        // becomes a BOOLEAN, and the value of the source is a number.
+        try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
+                Statement statement = c.createStatement()) {
+            statement.execute("CREATE SCHEMA \"" + SCHEMA + "\"");
+            statement.execute("CREATE TABLE \"" + SCHEMA + "\".\"t_flag\" (\"id\" BIGINT NOT NULL,"
+                    + " \"flag\" BOOLEAN, PRIMARY KEY (\"id\"))");
+        }
+        // one row: the ordinary path
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(List.of(flag(1, 1)));
+        }
+        // three rows: the fast path
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(List.of(flag(2, 0), flag(3, 1), flag(4, 0)));
+        }
+        assertEquals(4, count("t_flag"));
+        assertEquals(Boolean.TRUE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 1"));
+        assertEquals(Boolean.FALSE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 2"));
+        assertEquals(Boolean.TRUE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 3"));
     }
 
     @Test

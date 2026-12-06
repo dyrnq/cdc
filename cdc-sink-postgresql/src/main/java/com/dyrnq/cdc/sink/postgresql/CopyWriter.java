@@ -88,6 +88,11 @@ public final class CopyWriter {
         String column = target != null ? target.name() : (source != null ? source.name() : null);
         try {
             switch (family) {
+                case ColumnSchema.BOOLEAN:
+                    // a boolean is written as a boolean: the value of the source is a number
+                    // (a TINYINT(1)) or a bit (a BIT(1))
+                    sb.append(ValueBinder.toBoolean(source, value) ? "true" : "false");
+                    return;
                 case ColumnSchema.BLOB:
                 case ColumnSchema.BIT:
                 case ColumnSchema.GEOMETRY:

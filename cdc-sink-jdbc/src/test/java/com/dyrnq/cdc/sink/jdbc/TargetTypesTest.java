@@ -43,4 +43,13 @@ class TargetTypesTest {
         assertEquals(ColumnSchema.UNKNOWN, TargetTypes.family("A TYPE THAT NOBODY KNOWS", Types.OTHER));
         assertEquals(ColumnSchema.UNKNOWN, TargetTypes.family(null, Types.OTHER));
     }
+
+    @Test
+    @DisplayName("a boolean has its own family")
+    void aBooleanHasItsOwnFamily() {
+        // a boolean is not a number: the sink has to bind the value as a boolean, otherwise the
+        // database refuses it
+        assertEquals(ColumnSchema.BOOLEAN, TargetTypes.family("bool", Types.BIT));
+        assertEquals(ColumnSchema.BOOLEAN, TargetTypes.family("boolean", Types.BOOLEAN));
+    }
 }

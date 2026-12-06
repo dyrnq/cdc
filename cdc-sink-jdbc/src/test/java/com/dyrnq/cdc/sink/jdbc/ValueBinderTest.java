@@ -179,4 +179,36 @@ class ValueBinderTest {
         assertEquals("10:20:30.00000", ValueBinder.cleanTime("10:20:30.00000Z"));
         assertEquals("10:20:30", ValueBinder.cleanTime(" 10:20:30 "));
     }
+
+    @Test
+    @DisplayName("a boolean of the destination takes the 0 / 1 of the source")
+    void aBooleanOfTheDestination() throws Exception {
+        // a TINYINT(1) of the source lands in a boolean of the destination
+        new ValueBinder(new PostgresDialect())
+                .bind(statement, 1, column(ColumnSchema.TINYINT), column(ColumnSchema.BOOLEAN), 1);
+        assertEquals(Boolean.TRUE, recorder.value(1));
+        new ValueBinder(new PostgresDialect())
+                .bind(statement, 2, column(ColumnSchema.TINYINT), column(ColumnSchema.BOOLEAN), 0);
+        assertEquals(Boolean.FALSE, recorder.value(2));
+    }
+
+    @Test
+    @DisplayName("a bit of the source is a boolean")
+    void aBitOfTheSource() throws Exception {
+        // the value of a BIT(1) is the byte that holds the bit
+        String base64 = Base64.getEncoder().encodeToString(new byte[] {1});
+        new ValueBinder(new PostgresDialect())
+                .bind(statement, 1, column(ColumnSchema.BIT), column(ColumnSchema.BOOLEAN), base64);
+        assertEquals(Boolean.TRUE, recorder.value(1));
+    }
+
+    @Test
+    @DisplayName("a number that is not a boolean is refused")
+    void aNumberThatIsNotABoolean() {
+        ValueBinder binder = new ValueBinder(new PostgresDialect());
+        // a boolean holds 0 or 1: the value will never land
+        assertThrows(
+                ValueConversionException.class,
+                () -> binder.bind(statement, 1, column(ColumnSchema.TINYINT), column(ColumnSchema.BOOLEAN), 2));
+    }
 }

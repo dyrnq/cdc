@@ -218,7 +218,19 @@ public class SchemaEvolution {
         if (ColumnSchema.BLOB.equals(targetFamily) && ColumnSchema.BLOB.equals(sourceFamily)) {
             return true;
         }
+        if (ColumnSchema.BOOLEAN.equals(targetFamily) && isBoolean(sourceFamily)) {
+            // a boolean of the destination holds the 0 / 1 of a TINYINT(1) or of a BIT(1)
+            return true;
+        }
         return false;
+    }
+
+    /**
+     * @param family a type family
+     * @return whether the family holds a 0 / 1
+     */
+    private static boolean isBoolean(String family) {
+        return ColumnSchema.TINYINT.equals(family) || ColumnSchema.BIT.equals(family);
     }
 
     /**
