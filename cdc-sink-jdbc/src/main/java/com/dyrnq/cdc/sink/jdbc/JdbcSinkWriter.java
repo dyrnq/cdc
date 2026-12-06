@@ -290,7 +290,21 @@ public class JdbcSinkWriter implements SinkWriter {
                 continue;
             }
             TableSchemaInfo source = schemaOf(record);
-            DestTable dest = ensureTable(conn, group.schema, group.table, source);
+            DestTable dest;
+            try {
+                dest = ensureTable(conn, group.schema, group.table, source);
+            } catch (SQLException e) {
+                if (SqlErrors.isPermanent(e)) {
+                    // The table of the destination cannot be made to fit the schema of the
+                    // source: it will not fit on the next attempt either. The failure is
+                    // permanent, so that the policy of the landing decides what happens to the
+                    // change (it waits for an operator, or it goes to the dead letter).
+                    throw new NonRetryableException(
+                            record, "the schema of the destination cannot be evolved: " + e.getMessage(), e);
+                }
+                // the destination is busy or gone: the batch is written again
+                throw e;
+            }
             actions.add(new Action(record, plan(record, source, dest)));
         }
         land(conn, group.schema, group.table, actions);

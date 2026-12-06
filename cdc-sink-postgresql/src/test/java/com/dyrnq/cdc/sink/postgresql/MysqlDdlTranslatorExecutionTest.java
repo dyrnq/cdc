@@ -49,6 +49,7 @@ class MysqlDdlTranslatorExecutionTest {
             "ALTER TABLE `demo`.`t_order` ADD COLUMN `format_column` INT COLUMN_FORMAT FIXED",
             "ALTER TABLE `demo`.`t_order` ADD COLUMN `storage_column` INT STORAGE DISK",
             "ALTER TABLE `demo`.`t_order` ADD COLUMN `quoted_column` VARCHAR(64) DEFAULT \"x\"",
+            "ALTER TABLE `demo`.`t_order` ADD COLUMN `required_column` INT NOT NULL",
             "CREATE TABLE `demo`.`t_customer` (`id` BIGINT NOT NULL, `name` VARCHAR(64) KEY)");
 
     @BeforeEach
@@ -69,6 +70,9 @@ class MysqlDdlTranslatorExecutionTest {
             try (Statement statement = c.createStatement()) {
                 statement.execute("CREATE TABLE \"" + SCHEMA + "\".\"t_order\" (\"id\" BIGINT NOT NULL,"
                         + " \"name\" VARCHAR(64))");
+                // the table has a row: a column that cannot be null cannot be added to it
+                statement.execute(
+                        "INSERT INTO \"" + SCHEMA + "\".\"t_order\" (\"id\", \"name\")" + " VALUES (1, 'first')");
             }
             for (String ddl : DDL) {
                 String table = ddl.contains("t_customer") ? "t_customer" : "t_order";

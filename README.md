@@ -1816,6 +1816,17 @@ is too narrow is **widened** when that can be done without losing anything:
 | a narrower column         | the column is wider         | nothing: the value fits                                                                                        |
 | a column that was dropped | the column is still there   | with `apply-ddl=true` the DDL of the source is executed, otherwise the column is kept and is no longer written |
 
+A column that cannot be null is added **nullable and without a default**, the way the table above
+says it is added: a column that cannot be null cannot be added to a table that already has rows
+(PostgreSQL refuses it), and the rows that are already there have no value for it anyway. MySQL
+accepts such a column and invents a value for those rows (the implicit default of the type); a null
+says the same thing without inventing anything.
+
+A **schema of the destination that cannot be evolved** (a constraint that the rows of the destination
+break, a column that the destination refuses) is a permanent failure: the policy of the landing
+decides what happens to the change (it waits for an operator, or it goes to the dead letter and the
+rest of the batch is landed).
+
 **An unsigned integer keeps every digit.** The values of the family of the `INT` are bound as 64 bit
 numbers: the biggest unsigned `INT` is 4294967295, it does not fit into a signed 32 bit integer,
 and a value that is truncated on the way becomes a negative number. The database then either writes

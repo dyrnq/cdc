@@ -81,15 +81,41 @@ public class SchemaEvolution {
     /**
      * Adds a column that is missing in the destination.
      *
+     * <p>The column is added <b>nullable and without a default</b>, the way the rules of the
+     * evolution say it is added: a column that cannot be null cannot be added to a table that
+     * already has rows (PostgreSQL refuses it), and the rows that are already there have no value
+     * for it anyway. MySQL accepts such a column and invents a value for the rows that are
+     * already there (the implicit default of the type); a null says the same thing without
+     * inventing anything.
+     *
      * @param connection the connection to the destination
      * @param table      the table of the destination
      * @param column     the column of the source
      * @throws SQLException when the statement fails
      */
     private void addColumn(Connection connection, DestTable table, ColumnSchema column) throws SQLException {
-        String sql = dialect.addColumnSql(table.qualifiedName(), column);
+        String sql = dialect.addColumnSql(table.qualifiedName(), nullable(column));
         LOG.info("The column " + column.name() + " is missing in " + table.qualifiedName() + ", it is added: " + sql);
         execute(connection, sql);
+    }
+
+    /**
+     * The definition of a column that is added to the table of the destination.
+     *
+     * @param column the column of the source
+     * @return the column, nullable
+     */
+    private static ColumnSchema nullable(ColumnSchema column) {
+        return new ColumnSchema(
+                column.name(),
+                column.type(),
+                column.length(),
+                column.precision(),
+                column.scale(),
+                column.fsp(),
+                true,
+                column.primaryKey(),
+                column.unsigned());
     }
 
     /**

@@ -81,6 +81,30 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("f_ts", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
             List.of("id"));
 
+    /**
+     * The schema of a table whose column cannot be null.
+     */
+    private static final TableSchemaInfo ORDER_WITH_STATUS = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false),
+                    new ColumnSchema("status", ColumnSchema.INT, 0, 0, 0, 0, false, false, false)),
+            List.of("id"));
+
+    /**
+     * The schema of a table whose primary key is not known yet: the rows are written with the
+     * technical key column.
+     */
+    private static final TableSchemaInfo ORDER_WITHOUT_KEY = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, false, false),
+                    new ColumnSchema("name", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, false, false),
+                    new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
+                    new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
+            List.of());
+
     static Stream<TestDatabases.Database> databases() {
         return TestDatabases.all().stream();
     }
@@ -238,6 +262,70 @@ class JdbcSinkLandingTest {
                 1700000000123L,
                 ((Number) value).longValue(),
                 "the value of the column of the source was replaced by the timestamp of the capture");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a column that cannot be null is added to a table that has rows")
+    void aColumnThatCannotBeNullIsAdded(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The source adds a column that cannot be null. PostgreSQL refuses to add such a column
+        // to a table that already has rows, while MySQL fills the rows with the implicit default
+        // of the type. The column is added the way the schema evolution says it is added:
+        // nullable and without a default.
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(
+                    OpType.INSERT, "t_order", row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"), ORDER, "1")));
+        }
+        Map<String, Object> row = row(2L, "second", "10.50", "2024-01-15T10:20:30.123Z");
+        row.put("status", 1);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(OpType.INSERT, "t_order", row, ORDER_WITH_STATUS, "2")));
+        }
+        assertEquals(2, TestDatabases.count(database, SCHEMA, "t_order"));
+        assertEquals(1, query(database, "SELECT status FROM " + table(database, "t_order") + " WHERE id = 2"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a schema of the destination that cannot be evolved is a permanent failure")
+    void aSchemaThatCannotBeEvolved(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The source's table gains a primary key, and the rows of the destination have the same
+        // identifier: the constraint cannot be added, and it will not be added on the next
+        // attempt either. The failure is permanent, so the policy of the landing decides what
+        // happens to the change (it waits for an operator, or it goes to the dead letter).
+        try (JdbcSinkWriter writer = writer(database)) {
+            // two rows with the same identifier: the source has no primary key yet
+            writer.write(List.of(
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(1L, "first", "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER_WITHOUT_KEY,
+                            "a"),
+                    change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(1L, "second", "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER_WITHOUT_KEY,
+                            "b")));
+        }
+        try (JdbcSinkWriter writer = writer(database)) {
+            // the source's table has a primary key now: it cannot be added to the rows that are
+            // already there
+            NonRetryableException failure = assertThrows(
+                    NonRetryableException.class,
+                    () -> writer.write(List.of(change(
+                            OpType.INSERT,
+                            "t_order",
+                            row(2L, "third", "10.50", "2024-01-15T10:20:30.123Z"),
+                            ORDER,
+                            "2"))));
+            assertTrue(
+                    failure.getMessage().contains("evolved"),
+                    "the failure does not say what is wrong: " + failure.getMessage());
+        }
     }
 
     @ParameterizedTest(name = "{0}")
