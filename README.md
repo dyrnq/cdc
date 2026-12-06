@@ -2404,7 +2404,7 @@ capture (default 8090):
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `GET /health`            | liveness probe                                                                                                             |
 | `GET /ready`             | readiness probe: **200** when the capture can do its work, **503** when it cannot (the reason is in `reason`)              |
-| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, the last delivered offset (`lastOffset`) and the moment of the last delivery (`lastDeliveryAt`), the offset that is stored in the shared storage (`storedOffset`), `ha.role` (leader / standby), `ha.phase` (waiting / taking-over / capturing / fenced), `ha.storedEpoch`, `ha.roleSince`, `ha.lastElectionAt`, `ha.lastElectionError`, `ha.electionAttempts`, `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
+| `GET /status`            | the offset, the cumulative counters, the queue depth, `schema.mismatch`, `schema.blocked`, `publishFailures`, whether the publisher delivers (`publishing`), the last delivered offset (`lastOffset`) and the moment of the last delivery (`lastDeliveryAt`), the offset that is stored in the shared storage (`storedOffset`), `ha.role` (leader / standby), `ha.phase` (waiting / taking-over / capturing / fenced), `ha.storedEpoch`, `ha.roleSince`, `ha.lastElectionAt`, `ha.lastElectionError`, `ha.electionAttempts`, `spi.*` (the implementations on the classpath: `spi.offsetStores`, `spi.leaderElectors`, `spi.messageQueues`) |
 | `POST /pause`            | pause publishing (queue full → the binlog thread blocks → the binlog piles up on the source database, **no data is lost**) |
 | `POST /resume`           | resume publishing                                                                                                          |
 | `POST /reload-schema`    | invalidate the whole table schema cache                                                                                    |
@@ -2439,8 +2439,9 @@ do, and `503` when it cannot. The body says why:
 }
 ```
 
-- **capture**: the capture is ready when the source is connected and the capture runs. A capture
-  that has not started at all is not ready (it captures nothing). A
+- **capture**: the capture is ready when the source is connected, the capture runs and the
+  **publisher delivers** the changes to the queue. A capture that has not started at all is not
+  ready (it captures nothing). A
   **standby** in the HA mode waits for the leader: that is what it is supposed to do, so it is
   **ready** (an orchestrator that restarts a standby would restart it for ever). It is not ready
   when its takeover keeps failing — the source does not answer, the offset storage is broken:
@@ -2451,6 +2452,12 @@ do, and `503` when it cannot. The body says why:
   it waits for an operator (a change that cannot be landed and the policy of the landing
   is `block`) and while a message cannot be decoded (the policy of the poison messages is
   `block`): the sink lands nothing then either.
+
+The **publisher** of the capture is the thread that sends the changes to the queue. When it stops
+for good — the write of the offset was refused (another replica has taken over), the offset
+storage was reset — it never delivers again: the capture reads the binlog and fills the queue,
+but nothing goes out. The capture is **not ready** then, and the reason says what happened. It
+is visible in `/status` as well (`publishing`).
 
 The readiness answers **"can you work now?"** and nothing else: it does not tell how far behind
 the process is.

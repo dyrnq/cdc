@@ -296,6 +296,18 @@ public class CaptureService implements LifecycleBean {
     }
 
     /**
+     * Sets the publisher of the capture.
+     *
+     * <p>The capture creates the publisher itself when it starts; a test sets it, because the
+     * application is not started in a test.
+     *
+     * @param publisher the publisher
+     */
+    void setPublisher(CapturePublisher publisher) {
+        this.publisher = publisher;
+    }
+
+    /**
      * The capture reads nothing when the application starts.
      *
      * <p>The capture starts when {@link #startCapture()} is called, that is when the server of the
@@ -2319,6 +2331,10 @@ public class CaptureService implements LifecycleBean {
         out.put("running", s != null && s.isRunning());
         out.put("connected", s != null && s.isConnected());
         out.put("paused", p != null && p.isPaused());
+        // Whether the publisher delivers the changes to the queue: a publisher that stopped (the
+        // offset write was refused, the offset storage was reset) never delivers again, and the
+        // capture reads the binlog for nothing.
+        out.put("publishing", p != null && p.isRunning());
         out.put("startOffset", startOffsetDesc);
 
         Map<String, Object> binlog = new LinkedHashMap<>();
@@ -2427,7 +2443,10 @@ public class CaptureService implements LifecycleBean {
      * offset storage is broken): it is not waiting for a leader, it is broken.
      *
      * <p>A leader (and a capture that runs without the HA mode) is ready when the source is
-     * connected and the capture runs.
+     * connected, the capture runs and the publisher delivers. The publisher is the thread that
+     * sends the changes to the queue: a publisher that stopped (the offset write was refused,
+     * the offset storage was reset) never delivers again, so the capture cannot do its work any
+     * more, whatever the state of the source is.
      *
      * @return a snapshot with the key {@code ready} and the key {@code reason}
      */
@@ -2440,11 +2459,40 @@ public class CaptureService implements LifecycleBean {
         boolean running = s != null && s.isRunning();
         boolean connected = s != null && s.isConnected();
         int failures = takeoverFailures.get();
-        boolean ready = isReady(ha, leader, started, running, connected, failures);
+        String publisherProblem = publisherProblem(this.publisher);
+        boolean ready = isReady(ha, leader, started, running, connected, publisherProblem.isEmpty(), failures);
         out.put("ready", ready);
-        out.put("reason", readinessReason(ha, leader, started, running, connected, failures, takeoverError));
+        out.put(
+                "reason",
+                readinessReason(ha, leader, started, running, connected, publisherProblem, failures, takeoverError));
         out.put("role", ha ? (leader ? "leader" : "standby") : "standalone");
         return out;
+    }
+
+    /**
+     * Why the publisher of the capture does not deliver, empty when it delivers.
+     *
+     * <p>The publisher stops for good when the write of the offset is refused (another leader has
+     * taken over) or when the offset storage has been reset: the capture does not know where it
+     * is any more, so it delivers nothing. The capture is not ready then: it reads the binlog and
+     * fills the queue, but nothing goes out.
+     *
+     * @param publisher the publisher of the capture, {@code null} when there is none
+     * @return the reason, empty when the publisher delivers
+     */
+    private static String publisherProblem(CapturePublisher publisher) {
+        if (publisher == null) {
+            return "the publisher is not started";
+        }
+        if (publisher.isRunning()) {
+            return "";
+        }
+        if (!publisher.isFenced()) {
+            return "the publisher does not deliver any more";
+        }
+        Throwable error = publisher.lastError();
+        String reason = "the offset write was refused, the publisher does not deliver any more";
+        return error == null || error.getMessage() == null ? reason : reason + ": " + error.getMessage();
     }
 
     /**
@@ -2455,6 +2503,7 @@ public class CaptureService implements LifecycleBean {
      * @param started          whether the capture has started at all
      * @param running          whether the capture runs
      * @param connected        whether the source is connected
+     * @param delivering       whether the publisher delivers the changes to the queue
      * @param takeoverFailures the takeovers that failed in a row
      * @return whether the capture can do the work it has to do
      */
@@ -2464,6 +2513,7 @@ public class CaptureService implements LifecycleBean {
             boolean started,
             boolean running,
             boolean connected,
+            boolean delivering,
             int takeoverFailures) {
         if (!started) {
             // The capture does not even run: it cannot be ready, whatever its role is.
@@ -2471,8 +2521,13 @@ public class CaptureService implements LifecycleBean {
         }
         if (haEnabled && !leader) {
             // A standby waits for the leader: it is ready as long as its takeover does not keep
-            // failing.
+            // failing. It has no publisher: it does not capture, it waits.
             return takeoverFailures < READY_TAKEOVER_FAILURES;
+        }
+        if (!delivering) {
+            // The publisher does not deliver any more: the capture reads the binlog and fills the
+            // queue, but nothing goes out. It cannot do its work.
+            return false;
         }
         return running && connected;
     }
@@ -2485,6 +2540,7 @@ public class CaptureService implements LifecycleBean {
      * @param started          whether the capture has started at all
      * @param running          whether the capture runs
      * @param connected        whether the source is connected
+     * @param publisherProblem why the publisher does not deliver, empty when it delivers
      * @param takeoverFailures the takeovers that failed in a row
      * @param takeoverError    the reason of the last takeover that failed
      * @return the reason
@@ -2495,6 +2551,7 @@ public class CaptureService implements LifecycleBean {
             boolean started,
             boolean running,
             boolean connected,
+            String publisherProblem,
             int takeoverFailures,
             String takeoverError) {
         if (!started) {
@@ -2505,6 +2562,9 @@ public class CaptureService implements LifecycleBean {
                 return "the capture is in standby, it waits for the leader";
             }
             return "the takeover of the capture keeps failing: " + takeoverError;
+        }
+        if (publisherProblem != null && !publisherProblem.isEmpty()) {
+            return publisherProblem;
         }
         if (!running) {
             return "the capture does not run";

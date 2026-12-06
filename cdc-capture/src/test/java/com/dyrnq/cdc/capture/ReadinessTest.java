@@ -4,9 +4,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.BinlogOffset;
+import com.dyrnq.cdc.model.CdcRecord;
+import com.dyrnq.cdc.model.Env;
+import com.dyrnq.cdc.model.OpType;
+import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.offset.OffsetFencedException;
+import com.dyrnq.cdc.spi.offset.OffsetStore;
 
 /**
  * The readiness of the capture: whether this process can do the work it has to do.
@@ -117,34 +128,187 @@ class ReadinessTest {
     @Test
     @DisplayName("a leader whose source is not connected is not ready")
     void aLeaderWithoutTheSource() {
-        assertTrue(CaptureService.isReady(true, true, true, true, true, 0), "a leader that captures is not ready");
-        assertFalse(CaptureService.isReady(true, true, true, true, false, 0), "a leader without a source is ready");
-        assertFalse(CaptureService.isReady(true, true, true, false, false, 0), "a leader that does not run is ready");
+        assertTrue(
+                CaptureService.isReady(true, true, true, true, true, true, 0), "a leader that captures is not ready");
         assertFalse(
-                CaptureService.isReady(false, false, true, false, false, 0), "a capture that does not run is ready");
-        assertTrue(CaptureService.isReady(false, false, true, true, true, 0), "a capture that captures is not ready");
+                CaptureService.isReady(true, true, true, true, false, true, 0), "a leader without a source is ready");
         assertFalse(
-                CaptureService.isReady(true, false, false, false, false, 0), "a capture that does not run is ready");
+                CaptureService.isReady(true, true, true, false, false, true, 0), "a leader that does not run is ready");
+        assertFalse(
+                CaptureService.isReady(false, false, true, false, false, true, 0),
+                "a capture that does not run is ready");
+        assertTrue(
+                CaptureService.isReady(false, false, true, true, true, true, 0),
+                "a capture that captures is not ready");
+        assertFalse(
+                CaptureService.isReady(true, false, false, false, false, true, 0),
+                "a capture that does not run is ready");
+    }
+
+    @Test
+    @DisplayName("a capture whose publisher does not deliver any more is not ready")
+    void aCaptureWhosePublisherDoesNotDeliver() {
+        // The publisher is the thread that sends the changes to the queue. When it stops (the
+        // offset write was refused, the offset storage was reset), it never delivers again: the
+        // capture reads the binlog and fills the queue, but nothing goes out.
+        assertFalse(
+                CaptureService.isReady(false, false, true, true, true, false, 0),
+                "a capture whose publisher does not deliver is ready");
+        assertFalse(
+                CaptureService.isReady(true, true, true, true, true, false, 0),
+                "a leader whose publisher does not deliver is ready");
+        assertTrue(
+                CaptureService.isReady(true, false, true, false, false, false, 0),
+                "a standby is not ready although it waits for the leader");
     }
 
     @Test
     @DisplayName("the reason of the readiness says what is wrong")
     void theReasonSaysWhatIsWrong() {
         assertTrue(
-                CaptureService.readinessReason(false, false, false, false, false, 0, "")
+                CaptureService.readinessReason(false, false, false, false, false, "", 0, "")
                         .contains("does not run"),
                 "the reason does not say that the capture does not run");
         assertTrue(
-                CaptureService.readinessReason(false, false, true, true, false, 0, "")
+                CaptureService.readinessReason(false, false, true, true, false, "", 0, "")
                         .contains("not connected"),
                 "the reason does not say that the source is not connected");
         assertTrue(
-                CaptureService.readinessReason(true, false, true, false, false, 0, "")
+                CaptureService.readinessReason(true, false, true, false, false, "", 0, "")
                         .contains("standby"),
                 "the reason does not say that the capture waits for the leader");
         assertTrue(
-                CaptureService.readinessReason(true, false, true, false, false, 3, "the storage is broken")
+                CaptureService.readinessReason(true, false, true, false, false, "", 3, "the storage is broken")
                         .contains("the storage is broken"),
                 "the reason does not say why the takeover fails");
+        assertTrue(
+                CaptureService.readinessReason(false, false, true, true, true, "the publisher does not deliver", 0, "")
+                        .contains("publisher"),
+                "the reason does not say that the publisher does not deliver");
+    }
+
+    @Test
+    @DisplayName("a capture whose publisher stopped is not ready")
+    void aCaptureWhosePublisherStopped() throws InterruptedException {
+        CaptureService service = new CaptureService();
+        service.setConfig(new CaptureConfig());
+        service.markStarted();
+        // The publisher was fenced: the offset write was refused, so it does not deliver any more
+        ArrayBlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CapturePublisher publisher =
+                new CapturePublisher(queue, new SilentProducer(), Env.PROD, new FencedOffsetStore());
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(publisher::isFenced), "the publisher was not fenced");
+            service.setPublisher(publisher);
+
+            Map<String, Object> state = service.readiness();
+
+            assertFalse((Boolean) state.get("ready"), "the capture is ready although its publisher does not deliver");
+            assertTrue(
+                    String.valueOf(state.get("reason")).contains("publisher"),
+                    "the reason does not say what is wrong: " + state.get("reason"));
+        } finally {
+            publisher.stop(1_000L, false);
+        }
+    }
+
+    @Test
+    @DisplayName("the status tells whether the publisher delivers")
+    void theStatusTellsWhetherThePublisherDelivers() throws InterruptedException {
+        CaptureService service = new CaptureService();
+        service.setConfig(new CaptureConfig());
+        service.markStarted();
+
+        assertEquals(false, service.status().get("publishing"), "a capture without a publisher delivers");
+
+        ArrayBlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CapturePublisher publisher =
+                new CapturePublisher(queue, new SilentProducer(), Env.PROD, new FencedOffsetStore());
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(publisher::isFenced), "the publisher was not fenced");
+            service.setPublisher(publisher);
+
+            assertEquals(false, service.status().get("publishing"), "a publisher that stopped delivers");
+        } finally {
+            publisher.stop(1_000L, false);
+        }
+    }
+
+    /**
+     * A batch that the publisher delivers.
+     *
+     * @return the batch
+     */
+    private static RecordBatch batch() {
+        CdcRecord record = new CdcRecord("demo", "t_order", OpType.INSERT);
+        record.getRow().put("id", 1L);
+        return new RecordBatch(List.of(record), new BinlogOffset("mysql-bin.000001", 200L));
+    }
+
+    /**
+     * Waits for a condition.
+     *
+     * @param condition the condition
+     * @return whether the condition became true
+     */
+    private static boolean await(BooleanSupplier condition) {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return condition.getAsBoolean();
+    }
+
+    /**
+     * A producer that accepts everything.
+     */
+    private static class SilentProducer implements MqProducer {
+
+        @Override
+        public void send(MqMessage message) {}
+
+        @Override
+        public void flush() {}
+
+        @Override
+        public void close() {}
+    }
+
+    /**
+     * An offset storage that refuses the write: the leadership has been taken over.
+     */
+    private static class FencedOffsetStore implements OffsetStore {
+
+        @Override
+        public BinlogOffset load() {
+            return null;
+        }
+
+        @Override
+        public void save(BinlogOffset offset) {
+            throw new OffsetFencedException("the leadership has been taken over");
+        }
+
+        @Override
+        public long beginTerm() {
+            return 1L;
+        }
+
+        @Override
+        public String type() {
+            return "fenced";
+        }
     }
 }
