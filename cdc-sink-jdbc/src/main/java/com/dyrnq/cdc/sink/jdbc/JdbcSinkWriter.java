@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import com.dyrnq.cdc.model.ColumnSchema;
+import com.dyrnq.cdc.model.KeyEncoder;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.model.RowConstants;
 import com.dyrnq.cdc.model.TableSchemaInfo;
@@ -319,7 +320,10 @@ public class JdbcSinkWriter implements SinkWriter {
      *
      * <p>The changes of one row are folded: only the last one of a batch is written. The ones
      * before it are overwritten by it anyway, and PostgreSQL refuses a statement that touches the
-     * same row twice ({@code ON CONFLICT DO UPDATE cannot affect row a second time}).
+     * same row twice ({@code ON CONFLICT DO UPDATE cannot affect row a second time}). The row is
+     * identified by the values of the conflict target, encoded in an unambiguous way (see
+     * {@link #foldKey(Action)}): two different rows are never folded together, and one of them
+     * is never lost.
      *
      * <p>A change that cannot be identified (the conflict target is the technical key column and
      * the change carries no key) is refused: folding it with the other changes that cannot be
@@ -492,7 +496,7 @@ public class JdbcSinkWriter implements SinkWriter {
      * @param action the change
      * @return the values
      */
-    private List<Object> identity(Action action) {
+    private static List<Object> identity(Action action) {
         WritePlan plan = action.plan;
         List<Object> values = new ArrayList<>(plan.keyColumns.size());
         for (String key : plan.keyColumns) {
@@ -582,22 +586,20 @@ public class JdbcSinkWriter implements SinkWriter {
      * The key that identifies the row of a change: the values of the columns of the conflict
      * target.
      *
+     * <p><b>The values are encoded in an unambiguous way</b> (the type and the length of every
+     * value), the same way the key of a message is encoded. A plain join of the values cannot
+     * do that: a value that holds the separator makes the keys of two different rows identical
+     * ({@code ("x|y", "z")} and {@code ("x", "y|z")} both give {@code x|y|z}), and a NULL and an
+     * empty text are the same thing in such a join as well.
+     *
+     * <p>Two different rows that share a key are folded: only the last one of them is written,
+     * and the other one is lost without a trace. The key has to tell them apart.
+     *
      * @param action the change
      * @return the key of the row
      */
-    private static String foldKey(Action action) {
-        WritePlan plan = action.plan;
-        StringBuilder sb = new StringBuilder();
-        for (String key : plan.keyColumns) {
-            if (sb.length() > 0) {
-                sb.append('\0');
-            }
-            Object value = plan.technicalKey
-                    ? action.record.key()
-                    : action.record.row().get(key);
-            sb.append(value == null ? "" : value);
-        }
-        return sb.toString();
+    static String foldKey(Action action) {
+        return KeyEncoder.encode(identity(action));
     }
 
     /**

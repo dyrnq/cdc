@@ -18,6 +18,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import com.dyrnq.cdc.model.ColumnSchema;
@@ -62,6 +63,15 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 10, 2, 0, true, false, false),
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of("id", "name"));
+
+    /**
+     * The schema of a table whose primary key is made of two columns of text.
+     */
+    private static final TableSchemaInfo PAIR = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("a", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, true, false),
+                    new ColumnSchema("b", ColumnSchema.VARCHAR, 64, 0, 0, 0, true, true, false)),
+            List.of("a", "b"));
 
     /**
      * The schema of a table whose counter is an unsigned INT.
@@ -687,6 +697,61 @@ class JdbcSinkLandingTest {
             writer.write(List.of(change(OpType.UPDATE_AFTER, "t_order", row, extended, "1")));
         }
         assertEquals("a note", query(database, "SELECT note FROM " + table(database, "t_order")));
+    }
+
+    /**
+     * A row whose primary key is made of two columns of text.
+     *
+     * @param a the value of the first column of the key
+     * @param b the value of the second column of the key
+     * @return the row
+     */
+    private static Map<String, Object> pair(String a, String b) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("a", a);
+        row.put("b", b);
+        row.put("__cdc_f_ts", 1700000000000L);
+        return row;
+    }
+
+    /**
+     * @return the MySQL of the local machine
+     */
+    private static TestDatabases.Database mysql() {
+        for (TestDatabases.Database database : TestDatabases.all()) {
+            if ("mysql".equals(database.name())) {
+                return database;
+            }
+        }
+        throw new IllegalStateException("the MySQL of the tests is not there");
+    }
+
+    @Test
+    @DisplayName("two rows whose key holds a NUL are two rows in the destination")
+    void twoRowsWhoseKeyHoldsANul() throws Exception {
+        TestDatabases.Database database = mysql();
+        assumeAvailable(database);
+        // The values of the key were joined with a NUL: the row ("x\0y", "z") and the row
+        // ("x", "y\0z") had the same key, so they were folded: only the last one of them was
+        // written and the other one was lost without a trace.
+        // Only the MySQL of the test: PostgreSQL does not accept a NUL in a text.
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(
+                    change(OpType.INSERT, "t_pair", pair("x\0y", "z"), PAIR, "1"),
+                    change(OpType.INSERT, "t_pair", pair("x", "y\0z"), PAIR, "2")));
+        }
+        assertEquals(
+                2,
+                TestDatabases.count(database, SCHEMA, "t_pair"),
+                "the two rows share one row of the destination: one of them was lost");
+        assertEquals(
+                "x\0y",
+                query(database, "SELECT a FROM " + table(database, "t_pair") + " WHERE b = 'z'"),
+                "the row of the first change is not in the destination");
+        assertEquals(
+                "y\0z",
+                query(database, "SELECT b FROM " + table(database, "t_pair") + " WHERE a = 'x'"),
+                "the row of the second change is not in the destination");
     }
 
     @ParameterizedTest(name = "{0}")

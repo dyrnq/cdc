@@ -1809,6 +1809,14 @@ target, so the landing writes the key of the message into a **technical column `
 puts a unique constraint on it (the key of a table without a primary key is the encoded values of
 the row, see [the key](#key)).
 
+The **changes of one row** of a batch are folded: only the last one of them is written, the others
+are overwritten by it anyway (PostgreSQL refuses a statement that touches the same row twice). The
+row is identified by the values of the conflict target, and they are encoded in an **unambiguous**
+way (the type and the length of every value, the encoding of [the key](#key)): two different rows
+never share that identity, so a row is never folded with another one. A plain join of the values
+cannot do that: a value that holds the separator makes the identity of two rows identical, and a
+NULL and an empty text are the same thing in such a join.
+
 A change that has **no key** cannot be landed in a table without a primary key: the identity of the
 row is the key of the message, so a capture that builds no key
 (`--cdc.capture.mysql.key-strategy=NONE`) publishes changes that cannot be identified. The landing
