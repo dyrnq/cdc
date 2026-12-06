@@ -1986,7 +1986,11 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
   it): its value comes from the technical name of the protocol (`__cdc_f_ts`), so a column of the
   source that is named `f_ts` keeps its value — that column is the one that is written;
 - the **mapping** is derived from the schema of the source and is sent with the creation of the
-  index; an index that exists is not modified;
+  index; a column that the source gains later is **added to the mapping** of the index, with the
+  type that the creation uses — the cluster maps a column that it does not know by itself, and it
+  maps a decimal to a floating point number, so the digits of the value would be lost behind the
+  back of the landing. The columns that the index has are not touched: the type of a field
+  belongs to the index, and the cluster refuses to change it;
 - a batch is one **bulk request** (the NDJSON of the bulk API); a delete is a `delete` action
   without a document. The failures of the items of a bulk are **told apart**: a failure that is
   permanent (the document does not fit the mapping of the index, a date that is not a date) is the
@@ -2012,9 +2016,10 @@ A value that the field of the index cannot carry is **refused**: the cluster wou
 rounded value is a value nobody can trust any more. The refusal is a failure that the sink does
 not retry, so the policy of the landing decides what happens to the change: it waits for an
 operator (`cdc.sink.landing-policy=block`, the default), or the change goes to the dead letter
-(`cdc.sink.landing-policy=skip`). An index that exists already keeps the mapping it has: that
-mapping is the truth about what the cluster does with the values, so the values are checked
-against it.
+(`cdc.sink.landing-policy=skip`). The mapping of the index is the truth about what the cluster
+does with the values, so the values are checked against it: an index that exists already keeps
+the mapping it has, and the columns that the source gains are added to it (with the types that
+the creation of the index uses) before the values are checked.
 
 **The versions of the cluster.** The landing speaks the protocol of the 8.19 of the client, and it
 is verified against the **8 and the 9**: the same rows go into the two clusters, and the two give
@@ -3217,13 +3222,13 @@ log of the `log` landing, which the end-to-end test parses.
     has to exist already, and the types of the columns are the ones of the destination. The header
     is published by the capture of this project, so this only concerns the messages of an older
     capture.
-19. **The mapping of an index of Elasticsearch is not modified**: the mapping is sent with the
-    creation of the index, and an index that exists is left alone (the same rule as the JDBC
-    landing, which only adds the columns that are missing). A column that changes its type in the
-    source therefore does not change its type in the index. The mapping that an index has is the
-    contract of the values: a value that the field cannot carry (a decimal whose scaled value does
-    not fit in the number of the cluster, a number that does not fit in a `long`) is refused
-    instead of being written with a loss.
+19. **The types of the columns of an index of Elasticsearch are not modified**: the mapping is sent
+    with the creation of the index, and the columns that the source gains later are added to it
+    (the same rule as the JDBC landing, which only adds the columns that are missing). A column
+    that changes its type in the source therefore does not change its type in the index. The
+    mapping that an index has is the contract of the values: a value that the field cannot carry
+    (a decimal whose scaled value does not fit in the number of the cluster, a number that does
+    not fit in a `long`) is refused instead of being written with a loss.
 20. **A message that cannot be decoded is skipped by default**: the sink does not block the
     partition on it (it would retry it for ever), it logs it, counts it and writes it to the dead
     letter (`./data/dead-letter` by default). The change of that message is therefore **lost**

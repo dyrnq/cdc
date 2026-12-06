@@ -1,6 +1,8 @@
 package com.dyrnq.cdc.sink.es;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -155,6 +157,50 @@ public final class EsMapping {
             }
         }
         return properties;
+    }
+
+    /**
+     * The columns of the source that the mapping of an index does not have.
+     *
+     * <p>The columns that the index has are not returned: the type of a field belongs to the index,
+     * and the cluster refuses to change it.
+     *
+     * @param schema the schema of the source, {@code null} when the message carries none
+     * @param known  the names of the columns that the index has
+     * @return the columns that are missing
+     */
+    public static List<ColumnSchema> missing(TableSchemaInfo schema, Collection<String> known) {
+        if (schema == null) {
+            return List.of();
+        }
+        List<ColumnSchema> missing = new ArrayList<>();
+        for (ColumnSchema column : schema.columns()) {
+            if (column.name() == null || column.name().isBlank() || known.contains(column.name())) {
+                continue;
+            }
+            missing.add(column);
+        }
+        return missing;
+    }
+
+    /**
+     * The body of a request that adds the columns to the mapping of an index.
+     *
+     * <p>The types are the ones that the creation of the index uses: the cluster maps a column
+     * that it does not know to a floating point number when it is a decimal, and the digits of the
+     * value are lost.
+     *
+     * @param columns  the columns
+     * @param decimals how a decimal of the source is carried
+     * @return the body of the request
+     */
+    public static String update(List<ColumnSchema> columns, EsDecimal decimals) {
+        ObjectNode root = JsonNodeFactory.instance.objectNode();
+        ObjectNode properties = root.putObject("properties");
+        for (ColumnSchema column : columns) {
+            properties.set(column.name(), property(fieldOf(column, decimals)));
+        }
+        return root.toString();
     }
 
     /**

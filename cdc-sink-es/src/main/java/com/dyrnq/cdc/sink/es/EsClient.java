@@ -35,7 +35,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * back. Everything that has to do with the CDC (the names of the indices, the documents, the
  * bulk) lives in the other classes of the package.
  */
-public final class EsClient implements AutoCloseable {
+public final class EsClient implements EsCluster {
 
     private final RestClient client;
 
@@ -121,6 +121,7 @@ public final class EsClient implements AutoCloseable {
      * @return whether the index exists
      * @throws IOException when the cluster cannot be reached
      */
+    @Override
     public boolean exists(String index) throws IOException {
         Request request = new Request("HEAD", "/" + index);
         try {
@@ -146,6 +147,7 @@ public final class EsClient implements AutoCloseable {
      * @return the mapping, as the cluster answers it
      * @throws IOException when the cluster cannot be reached
      */
+    @Override
     public JsonNode mapping(String index) throws IOException {
         Request request = new Request("GET", "/" + index + "/_mapping");
         Response response = client.performRequest(request);
@@ -163,8 +165,26 @@ public final class EsClient implements AutoCloseable {
      * @param body  the body of the request (the mapping)
      * @throws IOException when the index cannot be created
      */
+    @Override
     public void create(String index, String body) throws IOException {
         Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity(body);
+        client.performRequest(request);
+    }
+
+    /**
+     * Adds the columns that the mapping of an index does not have.
+     *
+     * <p>The types of the columns that the index has are not changed: the mapping of an index is
+     * the contract of the values, and the cluster refuses to change the type of a field.
+     *
+     * @param index the name of the index
+     * @param body  the body of the request (the properties of the columns)
+     * @throws IOException when the mapping cannot be updated
+     */
+    @Override
+    public void updateMapping(String index, String body) throws IOException {
+        Request request = new Request("PUT", "/" + index + "/_mapping");
         request.setJsonEntity(body);
         client.performRequest(request);
     }
@@ -181,6 +201,7 @@ public final class EsClient implements AutoCloseable {
      * @return the failures of the items, empty when every item was accepted
      * @throws IOException when the request cannot be sent
      */
+    @Override
     public List<EsBulkFailure> bulk(String body) throws IOException {
         Request request = new Request("POST", "/_bulk");
         request.setJsonEntity(body);

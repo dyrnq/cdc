@@ -39,6 +39,14 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  * <p>The DDL of the source is <b>not</b> applied: an index has no table to alter. It is logged,
  * and the mapping of the index comes from the schema of the source instead.
  *
+ * <p><b>The mapping of an index follows the source</b>: a table that gains a column has a
+ * column that the mapping of the index does not know, and the cluster maps it by itself (a
+ * decimal becomes a floating point number, and the digits of the value are lost). The columns
+ * that the index does not have are added to its mapping, with the types that the creation of
+ * the index uses, and the values are checked against the mapping that the cluster has. The
+ * columns that the index has are not touched: the type of a field belongs to the index, and
+ * the cluster refuses to change it.
+ *
  * <p><b>The values are not rounded</b>: a big integer and a decimal are written with every digit
  * of them, and the type of the field of the index says how many of those digits the cluster
  * keeps. A value that the field cannot carry is <b>refused</b> (a
@@ -51,7 +59,7 @@ public final class EsSinkWriter implements SinkWriter {
 
     private final EsSinkOptions options;
 
-    private final EsClient client;
+    private final EsCluster client;
 
     /**
      * The indices that were created (or that were found) by this writer.
@@ -63,6 +71,17 @@ public final class EsSinkWriter implements SinkWriter {
      * carried by it.
      */
     private final Map<String, Map<String, EsField>> fields = new HashMap<>();
+
+    /**
+     * The schema of the source of every index.
+     *
+     * <p>The fields of an index are the truth about what the cluster does with the values, and
+     * that truth changes when the source changes: a table that gains a column has a column that
+     * the mapping of the index does not know, and the cluster maps it by itself (a decimal
+     * becomes a floating point number, and the digits of the value are lost). The schema is
+     * therefore kept, and the fields are read again when it changes.
+     */
+    private final Map<String, TableSchemaInfo> schemas = new HashMap<>();
 
     /**
      * The last table whose update could not be traced back to the document it replaces.
@@ -79,8 +98,28 @@ public final class EsSinkWriter implements SinkWriter {
      * @throws Exception when the client cannot be opened
      */
     public EsSinkWriter(SinkContext context) throws Exception {
-        this.options = EsSinkOptions.from(context.options());
-        this.client = new EsClient(options);
+        this(EsSinkOptions.from(context.options()));
+    }
+
+    /**
+     * Opens the writer.
+     *
+     * @param options the options of the landing
+     * @throws Exception when the client cannot be opened
+     */
+    EsSinkWriter(EsSinkOptions options) throws Exception {
+        this(options, new EsClient(options));
+    }
+
+    /**
+     * Opens the writer over a cluster.
+     *
+     * @param options the options of the landing
+     * @param client  the cluster
+     */
+    EsSinkWriter(EsSinkOptions options, EsCluster client) {
+        this.options = options;
+        this.client = client;
         LOG.info("The Elasticsearch landing is opened: " + options.describe());
     }
 
@@ -132,7 +171,6 @@ public final class EsSinkWriter implements SinkWriter {
      * @throws Exception when the changes cannot be landed
      */
     private void land(String index, List<SinkRecord> records) throws Exception {
-        Map<String, EsField> fields = fieldsOf(index, records.get(0));
         int size = options.bulkSize();
         for (int i = 0; i < records.size(); i += size) {
             List<SinkRecord> chunk = records.subList(i, Math.min(records.size(), i + size));
@@ -144,6 +182,9 @@ public final class EsSinkWriter implements SinkWriter {
             List<Integer> actions = new ArrayList<>();
             int count = 0;
             for (SinkRecord record : chunk) {
+                // The fields of the index are read for every change: the schema of the source
+                // can change in the middle of a batch (a column that the source gained).
+                Map<String, EsField> fields = fieldsOf(index, record);
                 check(record, fields);
                 actions.add(count);
                 count += EsDocuments.append(body, index, record, options.includeMeta(), options.includeFts(), fields);
@@ -228,40 +269,96 @@ public final class EsSinkWriter implements SinkWriter {
      * about what the cluster does with the values: the values are checked against it. An index
      * that is created by this landing gets the mapping of the schema of the source.
      *
+     * <p>The fields are read again when the schema of the source changes: a table that gained a
+     * column has a column that the mapping of the index does not know, and the cluster maps it
+     * by itself (a decimal becomes a floating point number, and the digits of the value are
+     * lost). The mapping of the index is updated with the columns that it does not have, and the
+     * values are checked against the mapping that the cluster has.
+     *
      * @param index  the name of the index
-     * @param record the first change of the table (it carries the schema)
+     * @param record a change of the table (it carries the schema)
      * @return the fields, by the name of the column
      * @throws Exception when the index cannot be read or created
      */
     private Map<String, EsField> fieldsOf(String index, SinkRecord record) throws Exception {
+        TableSchemaInfo schema = record.schema();
         Map<String, EsField> known = fields.get(index);
-        if (known != null) {
+        if (known != null && (schema == null || schema.equals(schemas.get(index)))) {
+            // the schema of the source did not change: the fields of the index are still the truth
             return known;
         }
-        Map<String, EsField> found;
-        if (client.exists(index)) {
-            found = EsMapping.fieldsOf(client.mapping(index));
-            // The columns that the mapping does not have: the cluster maps them by itself, and it
-            // maps a decimal to a floating point number.
-            TableSchemaInfo schema = record.schema();
-            if (schema != null) {
-                for (ColumnSchema column : schema.columns()) {
-                    found.putIfAbsent(column.name(), EsMapping.dynamicField(column));
-                }
-            }
-            LOG.info("The index " + index + " exists: its mapping is used as it is");
-        } else {
-            if (!options.autoCreate()) {
-                throw new java.io.IOException(
-                        "The index " + index + " does not exist and the option 'auto-create' is off");
-            }
-            String mapping = EsMapping.of(record.schema(), options.includeMeta(), options.decimalHandling());
-            LOG.info("The index " + index + " does not exist, it is created: " + mapping);
-            client.create(index, mapping);
-            found = EsMapping.fields(record.schema(), options.decimalHandling());
-        }
+        Map<String, EsField> found = known == null ? open(index, schema) : refresh(index, schema);
         indices.add(index);
         fields.put(index, found);
+        schemas.put(index, schema);
+        return found;
+    }
+
+    /**
+     * The fields of an index that this landing meets for the first time.
+     *
+     * <p>An index that exists already keeps the mapping it has: that mapping is the truth about
+     * what the cluster does with the values, and the columns that the source gained are added to
+     * it. An index that does not exist is created with the mapping of the schema of the source.
+     *
+     * @param index  the name of the index
+     * @param schema the schema of the source
+     * @return the fields, by the name of the column
+     * @throws Exception when the index cannot be read or created
+     */
+    private Map<String, EsField> open(String index, TableSchemaInfo schema) throws Exception {
+        if (client.exists(index)) {
+            LOG.info("The index " + index + " exists: its mapping is used as it is");
+            return refresh(index, schema);
+        }
+        if (!options.autoCreate()) {
+            throw new java.io.IOException("The index " + index + " does not exist and the option 'auto-create' is off");
+        }
+        String mapping = EsMapping.of(schema, options.includeMeta(), options.decimalHandling());
+        LOG.info("The index " + index + " does not exist, it is created: " + mapping);
+        client.create(index, mapping);
+        return EsMapping.fields(schema, options.decimalHandling());
+    }
+
+    /**
+     * The fields of an index whose source gained columns.
+     *
+     * <p>The mapping of the index is updated with the columns that it does not have, with the
+     * same types as at the creation of the index: the cluster maps a decimal that it does not
+     * know to a floating point number, and the digits of the value are lost. The columns that the
+     * index has are not touched: the type of a field belongs to the index, and the cluster
+     * refuses to change it.
+     *
+     * @param index  the name of the index
+     * @param schema the schema of the source
+     * @return the fields, by the name of the column
+     * @throws Exception when the index cannot be read
+     */
+    private Map<String, EsField> refresh(String index, TableSchemaInfo schema) throws Exception {
+        // The mapping of the index is the truth about what the cluster does with the values.
+        Map<String, EsField> found = EsMapping.fieldsOf(client.mapping(index));
+        List<ColumnSchema> missing = EsMapping.missing(schema, found.keySet());
+        if (!missing.isEmpty()) {
+            String body = EsMapping.update(missing, options.decimalHandling());
+            try {
+                client.updateMapping(index, body);
+                LOG.info("The mapping of the index " + index + " is updated with the columns of the source: " + body);
+                // the mapping of the index is read again: it is the truth
+                found = EsMapping.fieldsOf(client.mapping(index));
+            } catch (Exception e) {
+                // The mapping cannot be updated: the values of the new columns are checked
+                // against the types that the cluster gives them, so that a value that the
+                // cluster would round is refused.
+                LOG.warning("The mapping of the index " + index + " cannot be updated: " + e.getMessage());
+            }
+        }
+        // The columns that the mapping does not have (the update failed): the cluster maps them
+        // by itself, and it maps a decimal to a floating point number.
+        if (schema != null) {
+            for (ColumnSchema column : schema.columns()) {
+                found.putIfAbsent(column.name(), EsMapping.dynamicField(column));
+            }
+        }
         return found;
     }
 

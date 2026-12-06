@@ -113,6 +113,17 @@ class EsSinkIntegrationTest {
     }
 
     private static SinkRecord record(Map<String, Object> row) {
+        return record(row, SCHEMA);
+    }
+
+    /**
+     * A change of a table, with the schema that the change carries.
+     *
+     * @param row    the row of the change
+     * @param schema the schema of the table of the change
+     * @return the change
+     */
+    private static SinkRecord record(Map<String, Object> row, TableSchemaInfo schema) {
         // the identifier of the document is the key of the message: it is the id of the row
         return new SinkRecord(
                 "flink.demo.t_order",
@@ -123,7 +134,7 @@ class EsSinkIntegrationTest {
                 "",
                 1700000000000L,
                 row,
-                SCHEMA);
+                schema);
     }
 
     /**
@@ -256,6 +267,52 @@ class EsSinkIntegrationTest {
             assertTrue(
                     failure.getMessage().contains("created_at"),
                     "the failure does not say which field is broken: " + failure.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a column that the source gained is added to the mapping of the index")
+    void aColumnThatTheSourceGained() throws Exception {
+        Assumptions.assumeTrue(available, "no Elasticsearch on 127.0.0.1:9200");
+        // The table gains a column of a high precision: the mapping of the index has to follow
+        // the source, or the cluster maps the column by itself (a decimal becomes a floating
+        // point number) and the digits of the value are lost without anybody noticing.
+        String other = "cdc-schema-" + UUID.randomUUID().toString().substring(0, 8);
+        TableSchemaInfo onlyId = new TableSchemaInfo(
+                List.of(new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false)), List.of("id"));
+        TableSchemaInfo withAmount = new TableSchemaInfo(
+                List.of(
+                        new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                        new ColumnSchema("amount", ColumnSchema.DECIMAL, 0, 30, 4, 0, true, false, false)),
+                List.of("id"));
+        try {
+            try (SinkWriter writer = writer(other)) {
+                // the index is created with the schema of the source: it has the id only
+                writer.write(List.of(record(Map.of("id", 1L), onlyId)));
+
+                SinkRecord second = record(
+                        Map.of("id", 2L, "amount", new java.math.BigDecimal("12345678901234567890.1234")), withAmount);
+                assertThrows(
+                        NonRetryableException.class,
+                        () -> writer.write(List.of(second)),
+                        "the value that the field cannot carry was written");
+            }
+
+            String body = request("GET", "/" + other + "/_mapping", null);
+            JsonNode properties =
+                    MAPPER.readTree(body).path(other).path("mappings").path("properties");
+            assertEquals(
+                    "scaled_float",
+                    properties.path("amount").path("type").asText(),
+                    "the column that the source gained is not in the mapping of the index: " + body);
+            assertEquals(
+                    10000d, properties.path("amount").path("scaling_factor").asDouble(), 0.0001d);
+        } finally {
+            try {
+                request("DELETE", "/" + other, null);
+            } catch (Exception e) {
+                // the index is dropped when it is there, nothing else matters here
+            }
         }
     }
 
