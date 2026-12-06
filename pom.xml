@@ -38,7 +38,7 @@
         <mysql.binlog.connector.version>0.42.1</mysql.binlog.connector.version>
         <mysql.jdbc.version>8.4.0</mysql.jdbc.version>
         <postgresql.jdbc.version>42.7.15</postgresql.jdbc.version>
-        <elasticsearch.client.version>8.15.5</elasticsearch.client.version>
+        <elasticsearch.client.version>8.19.26</elasticsearch.client.version>
         <kafka.clients.version>4.4.0</kafka.clients.version>
         <rocketmq.client.version>5.5.1</rocketmq.client.version>
         <jedis.version>8.1.0</jedis.version>
@@ -149,7 +149,9 @@
                 <version>${kafka.clients.version}</version>
             </dependency>
             <!-- The client of Elasticsearch: it talks to the REST API of the cluster over HTTP,
-                 it does not need the server side classes. -->
+                 it does not need the server side classes. 8.19.26 is the latest patch of the
+                 8.x line: the REST API it speaks is the one of the 8.x clusters, and the
+                 patches of the line carry the security and the bug fixes. -->
             <dependency>
                 <groupId>org.elasticsearch.client</groupId>
                 <artifactId>elasticsearch-rest-client</artifactId>
