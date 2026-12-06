@@ -39,7 +39,12 @@ STARTED_GTID=0
 # and the capture is killed and started again in the GTID mode. The two of them prove that the
 # capture reads the offset storage back in the GTID mode: the set of the storage is merged into
 # the set of the configuration, and the capture resumes where the previous one stopped.
-GTID_CELLS="redis/jdbc/jdbc/gtid redis/none/jdbc/gtid"
+#
+# The backends of the shared offset are all there: the JDBC one, the ZooKeeper one and the Redis
+# one. A backend that stores the set of the transactions in its own way (the JSON of a znode, the
+# fields of a hash) has to give it back the same way, and the cells of the GTID mode are what
+# proves it.
+GTID_CELLS="redis/jdbc/jdbc/gtid redis/none/jdbc/gtid redis/zookeeper/jdbc/gtid redis/redis/jdbc/gtid"
 
 # ---------------------------------------------------------------------------
 # the server of the cells of the GTID mode

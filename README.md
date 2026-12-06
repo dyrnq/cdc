@@ -3372,6 +3372,11 @@ check that the new leader and the capture that starts again read the offset stor
 of the storage is merged into the set of the configuration), that they resume after the
 transactions of the storage and that no row is lost and none is published twice.
 
+The shared offset is in a backend of its own in every one of those cells: the JDBC one, the
+ZooKeeper one and the Redis one. A backend that keeps the set of the transactions in its own way
+(the JSON of a znode, the fields of a hash) has to give it back the same way, and the cells of
+the GTID mode are what proves it.
+
 ```bash
 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh                  # the key combinations
 MATRIX_TIER=pr MATRIX_PARALLEL=4 ./scripts/matrix-e2e.sh   # the pairwise array of the combinations
