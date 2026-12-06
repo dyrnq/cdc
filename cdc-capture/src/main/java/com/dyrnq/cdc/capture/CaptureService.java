@@ -761,7 +761,15 @@ public class CaptureService implements LifecycleBean {
             // stops instead of trying again and again.
             LOG.log(Level.SEVERE, "The capture stops: " + e.getMessage(), e);
             this.leader = false;
-            election.release();
+            // The loop of the election does not try again: the capture is stopping, and every
+            // attempt would log the same reason again. The shutdown that is on its way takes
+            // the election away, so an attempt that comes after it would fail with a null
+            // pointer instead of the real reason.
+            this.running.set(false);
+            LeaderElector elector = this.election;
+            if (elector != null) {
+                elector.release();
+            }
             noteTheTakeoverFailure(e);
             Solon.stop(1);
         } catch (OffsetStoreResetException e) {

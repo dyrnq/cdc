@@ -3378,10 +3378,26 @@ will never be delivered, and `/ready` answers 503 with that reason. A broker tha
 is a different behaviour — a transient failure, which is retried — and the script checks that the
 two are not confused.
 
+The end-to-end verification of the **purged binlog** (the source purges the binlog file of the
+start position of the capture) is a script too:
+
+```bash
+./scripts/purged-binlog-e2e.sh    # a MySQL of its own is started with docker and stopped at the end
+```
+
+The script purges the binlog of the window of the capture and checks the three policies of
+`cdc.capture.purged-binlog-policy` one by one: `fail` (the default) makes the capture stop with
+the reason that the start position is not on the source any more and publishes nothing at all —
+it never falls back to the current position of the source on its own; `earliest` starts the
+capture at the oldest binlog file of the source and `latest` at its current position, and the
+rows of the lost window are gone in the two cases. The script checks the **takeover** as well:
+the leader is killed, the standby refuses to take over when the policy is `fail`, and it starts
+at the oldest binlog file of the source when the policy is `earliest`.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
-implementation of the message queue and the refusal of Kafka on every push and pull request of
-`main`.
+implementation of the message queue, the refusal of Kafka and the purged binlog on every push and
+pull request of `main`.
 
 ### The matrix of the combinations
 
