@@ -201,7 +201,10 @@ class ReadinessTest {
         publisher.start();
         try {
             queue.put(batch());
-            assertTrue(await(publisher::isFenced), "the publisher was not fenced");
+            // The publisher stops delivering when the offset write is refused: the test waits for
+            // the stop, and not only for the fence (the publisher is fenced a moment before it
+            // stops, and the state of the capture is read after it).
+            assertTrue(await(() -> !publisher.isRunning()), "the publisher did not stop after it was fenced");
             service.setPublisher(publisher);
 
             Map<String, Object> state = service.readiness();
@@ -230,7 +233,10 @@ class ReadinessTest {
         publisher.start();
         try {
             queue.put(batch());
-            assertTrue(await(publisher::isFenced), "the publisher was not fenced");
+            // The publisher stops delivering when the offset write is refused: the test waits for
+            // the stop, and not only for the fence (the publisher is fenced a moment before it
+            // stops, and the state of the capture is read after it).
+            assertTrue(await(() -> !publisher.isRunning()), "the publisher did not stop after it was fenced");
             service.setPublisher(publisher);
 
             assertEquals(false, service.status().get("publishing"), "a publisher that stopped delivers");
