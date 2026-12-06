@@ -2,6 +2,7 @@ package com.dyrnq.cdc.capture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,6 +25,7 @@ import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
@@ -248,6 +250,42 @@ class CapturePublisherTest {
     }
 
     @Test
+    @DisplayName("a message that will never be delivered stops the delivery")
+    void aMessageThatWillNeverBeDeliveredStopsTheDelivery() throws InterruptedException {
+        BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        UndeliverableProducer producer = new UndeliverableProducer();
+        FakeOffsetStore store = new FakeOffsetStore();
+
+        LogRecorder recorder = new LogRecorder();
+        CapturePublisher publisher = new CapturePublisher(queue, producer, Env.PROD, store);
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(() -> !publisher.isRunning()), "the publisher did not stop");
+
+            // The broker refused the record for good: a retry cannot succeed, so the batch is
+            // not sent again and the offset does not move past it (nothing is lost, the batch
+            // is replayed once the problem is repaired).
+            assertEquals(1, producer.sends.get(), "the batch was delivered again");
+            assertEquals(0, store.saveAttempts.get(), "the offset moved past a batch that was not delivered");
+            assertNull(store.saved, "the offset of a batch that was not delivered was stored");
+            assertTrue(
+                    publisher.stopReason().contains("never be delivered"),
+                    "the reason does not say what is wrong: " + publisher.stopReason());
+            assertNotNull(publisher.lastError(), "the failure is not remembered");
+            assertTrue(
+                    String.valueOf(publisher.lastError().getMessage()).contains("too big"),
+                    "the failure does not say what is wrong: "
+                            + publisher.lastError().getMessage());
+            String log = recorder.text();
+            assertTrue(log.contains("will never be delivered"), "the log does not say what is wrong: " + log);
+        } finally {
+            publisher.stop(2_000L, false);
+            recorder.close();
+        }
+    }
+
+    @Test
     @DisplayName("the drain stops at the first failure: the offset of the next batch is not saved")
     void theDrainStopsAtTheFirstFailure() throws InterruptedException {
         BlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
@@ -415,6 +453,31 @@ class CapturePublisherTest {
             if (lastValue.contains(failingOrderNo)) {
                 throw new IllegalStateException("simulated failure of the batch " + failingOrderNo);
             }
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
+     * A producer whose record will never be delivered: the broker refuses it for good (it is
+     * too big, the client is not allowed to write to the topic).
+     */
+    private static class UndeliverableProducer implements MqProducer {
+
+        private final AtomicInteger sends = new AtomicInteger();
+
+        private volatile MqMessage last;
+
+        @Override
+        public void send(MqMessage message) {
+            sends.incrementAndGet();
+            last = message;
+        }
+
+        @Override
+        public void flush() {
+            throw new UndeliverableMessageException(last, "the record is too big for the broker", null);
         }
 
         @Override

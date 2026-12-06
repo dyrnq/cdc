@@ -29,6 +29,7 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 
 /**
  * Kafka producer implementation.
@@ -53,6 +54,12 @@ import com.dyrnq.cdc.spi.mq.MqProducer;
  * out). The flush of the client waits for the records but does not look at their futures, so
  * the flush of this implementation checks them: a batch that holds a record that was not
  * delivered fails as a whole, and the offset of the capture does not move past it.
+ *
+ * <p><b>A record that the broker refuses for good is told apart</b>: a record that is bigger
+ * than the broker accepts, a topic the client is not allowed to write to. A retry cannot fix
+ * them, so they are reported as {@link UndeliverableMessageException} (with the message, so
+ * that the operator knows which record it is about) and the capture stops the delivery
+ * instead of retrying the batch for ever.
  */
 public class KafkaMqProducer implements MqProducer {
 
@@ -80,9 +87,11 @@ public class KafkaMqProducer implements MqProducer {
      * The deliveries of the records that were sent but not checked yet.
      *
      * <p>They are the futures of {@code send()}: the only place where the failure of a
-     * delivery shows up.
+     * delivery shows up. The message is kept next to the future: a record that the broker
+     * refuses for good has to be named (the topic, the key), so that the operator knows what
+     * has to be repaired.
      */
-    private final List<Future<RecordMetadata>> deliveries = new ArrayList<>();
+    private final List<Pending> deliveries = new ArrayList<>();
 
     /**
      * The topics already known to exist, to avoid asking the broker once per message.
@@ -168,7 +177,7 @@ public class KafkaMqProducer implements MqProducer {
             // the record shows up (the client does not report it anywhere else)
             Future<RecordMetadata> delivery = producer.send(record);
             synchronized (deliveries) {
-                deliveries.add(delivery);
+                deliveries.add(new Pending(message, delivery));
             }
         } catch (RuntimeException e) {
             // The batch is abandoned (the caller sends it again): the deliveries of its
@@ -176,6 +185,11 @@ public class KafkaMqProducer implements MqProducer {
             // to do with the records of the next attempt
             synchronized (deliveries) {
                 deliveries.clear();
+            }
+            if (KafkaErrors.isPermanent(e)) {
+                // The client refused the record itself (it is bigger than the broker would
+                // ever accept): a retry cannot succeed.
+                throw new UndeliverableMessageException(message, KafkaErrors.reasonOf(e), e);
             }
             throw e;
         }
@@ -295,7 +309,7 @@ public class KafkaMqProducer implements MqProducer {
         // after this method returns, so a batch that holds a record that was not delivered has
         // to fail here - otherwise the offset moves past a message that was never delivered.
         producer.flush();
-        List<Future<RecordMetadata>> batch;
+        List<Pending> batch;
         synchronized (deliveries) {
             batch = new ArrayList<>(deliveries);
             deliveries.clear();
@@ -309,14 +323,22 @@ public class KafkaMqProducer implements MqProducer {
      * @param batch the deliveries of the records of the batch
      * @throws Exception when a record of the batch was not delivered
      */
-    private void checkDeliveries(List<Future<RecordMetadata>> batch) throws Exception {
+    private void checkDeliveries(List<Pending> batch) throws Exception {
         for (int i = 0; i < batch.size(); i++) {
+            Pending pending = batch.get(i);
             try {
-                batch.get(i).get(DELIVERY_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS);
+                pending.delivery.get(DELIVERY_CHECK_TIMEOUT_SEC, TimeUnit.SECONDS);
             } catch (ExecutionException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
+                if (KafkaErrors.isPermanent(cause)) {
+                    // The broker refused this record for good (it is too big, the client is
+                    // not allowed to write to the topic): a retry cannot succeed, so the
+                    // record is named and the capture is told that it has to stop.
+                    throw new UndeliverableMessageException(pending.message, KafkaErrors.reasonOf(cause), cause);
+                }
                 throw new IllegalStateException(
-                        "the record " + (i + 1) + " of " + batch.size() + " was not delivered: " + cause.getMessage(),
+                        "the record " + (i + 1) + " of " + batch.size() + " was not delivered: " + cause.getMessage()
+                                + " (topic " + pending.message.getTopic() + ", key " + pending.message.getKey() + ")",
                         cause);
             } catch (TimeoutException e) {
                 throw new IllegalStateException(
@@ -324,6 +346,27 @@ public class KafkaMqProducer implements MqProducer {
                                 + DELIVERY_CHECK_TIMEOUT_SEC + "s",
                         e);
             }
+        }
+    }
+
+    /**
+     * A record that was sent and whose delivery is not checked yet.
+     */
+    private static class Pending {
+
+        /**
+         * The message that was sent.
+         */
+        private final MqMessage message;
+
+        /**
+         * The future of the delivery: the only place where the failure of the record shows up.
+         */
+        private final Future<RecordMetadata> delivery;
+
+        Pending(MqMessage message, Future<RecordMetadata> delivery) {
+            this.message = message;
+            this.delivery = delivery;
         }
     }
 

@@ -16,6 +16,7 @@ import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 
@@ -238,6 +239,34 @@ class ReadinessTest {
         }
     }
 
+    @Test
+    @DisplayName("a capture whose publisher stopped because a message will never be delivered is not ready")
+    void aCaptureWhosePublisherStoppedForGood() throws InterruptedException {
+        CaptureService service = new CaptureService();
+        service.setConfig(new CaptureConfig());
+        service.markStarted();
+        // The broker refused a record for good: the publisher stops instead of retrying it for
+        // ever, and the capture is not ready then.
+        ArrayBlockingQueue<RecordBatch> queue = new ArrayBlockingQueue<>(8);
+        CapturePublisher publisher =
+                new CapturePublisher(queue, new RefusingProducer(), Env.PROD, new SilentOffsetStore());
+        publisher.start();
+        try {
+            queue.put(batch());
+            assertTrue(await(() -> !publisher.isRunning()), "the publisher did not stop");
+            service.setPublisher(publisher);
+
+            Map<String, Object> state = service.readiness();
+
+            assertFalse((Boolean) state.get("ready"), "the capture is ready although its publisher does not deliver");
+            assertTrue(
+                    String.valueOf(state.get("reason")).contains("never be delivered"),
+                    "the reason does not say what is wrong: " + state.get("reason"));
+        } finally {
+            publisher.stop(1_000L, false);
+        }
+    }
+
     /**
      * A batch that the publisher delivers.
      *
@@ -287,6 +316,27 @@ class ReadinessTest {
     }
 
     /**
+     * A producer whose record will never be delivered: the broker refuses it for good.
+     */
+    private static class RefusingProducer implements MqProducer {
+
+        private volatile MqMessage last;
+
+        @Override
+        public void send(MqMessage message) {
+            last = message;
+        }
+
+        @Override
+        public void flush() {
+            throw new UndeliverableMessageException(last, "the record is too big for the broker", null);
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /**
      * An offset storage that refuses the write: the leadership has been taken over.
      */
     private static class FencedOffsetStore implements OffsetStore {
@@ -309,6 +359,30 @@ class ReadinessTest {
         @Override
         public String type() {
             return "fenced";
+        }
+    }
+
+    /**
+     * An offset storage that writes everything it is given.
+     */
+    private static class SilentOffsetStore implements OffsetStore {
+
+        @Override
+        public BinlogOffset load() {
+            return null;
+        }
+
+        @Override
+        public void save(BinlogOffset offset) {}
+
+        @Override
+        public long beginTerm() {
+            return 1L;
+        }
+
+        @Override
+        public String type() {
+            return "silent";
         }
     }
 }

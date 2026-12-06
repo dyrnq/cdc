@@ -1669,6 +1669,12 @@ message queue by `MqProvider`, which creates **both** ends of a queue — the pr
 capture) and the consumer (used by the sink) — and the landing by `SinkProvider`. The provider is
 stateless, the objects it creates are not.
 
+The producer of a message queue tells the capture when a message will **never** be delivered
+(`UndeliverableMessageException`, with the message it is about): the capture stops the delivery
+instead of retrying the batch for ever — the offset does not move past the batch, so nothing is
+lost, and the operator is told which record it is about. A producer that cannot tell the two apart
+retries everything, like it always did.
+
 The context of an implementation carries what is not implementation specific: the identity of the
 stream (`sourceId`, the name of `cdc.capture.stream-id`), the connection to the source MySQL and the
 **options** of the implementation.
@@ -1997,6 +2003,7 @@ The options of the message queue implementations:
 | `kafka`        | `auto-offset-reset`     | `earliest`         | where the consumer starts when there is no committed offset                  |
 | `kafka`        | `max-poll-records`      | `500`              | the records of a single poll                                                 |
 | `kafka`        | `ensure-topic-retry-ms` | `30000`            | how long a topic whose creation failed is not created again; creating a topic waits for the broker (30 seconds), and the wait is not paid by every record of a batch |
+| `kafka`        | `max-request-size`      | `52428800`         | the maximum size of a record (50 MB); **it must not be bigger than the `message.max.bytes` of the broker** (1 MB by default): a record between the two is accepted by the client and refused by the broker for ever, and the delivery stops instead of retrying it |
 | `redis`        | `host` / `port`         | `127.0.0.1` / `6379` | the Redis that holds the streams                                           |
 | `redis`        | `auth` / `username`     | —                  | the password and the ACL user of the `AUTH` command                           |
 | `redis`        | `database`              | `0`                | the index of the database                                                    |
@@ -2455,9 +2462,10 @@ do, and `503` when it cannot. The body says why:
 
 The **publisher** of the capture is the thread that sends the changes to the queue. When it stops
 for good — the write of the offset was refused (another replica has taken over), the offset
-storage was reset — it never delivers again: the capture reads the binlog and fills the queue,
-but nothing goes out. The capture is **not ready** then, and the reason says what happened. It
-is visible in `/status` as well (`publishing`).
+storage was reset, a message will never be delivered (the broker refused the record for good) —
+it never delivers again: the capture reads the binlog and fills the queue, but nothing goes out.
+The capture is **not ready** then, and the reason says what happened. It is visible in `/status`
+as well (`publishing`).
 
 The readiness answers **"can you work now?"** and nothing else: it does not tell how far behind
 the process is.
@@ -2481,6 +2489,20 @@ the process is.
   Streams answer with an error object in the list of the pipeline. Both are checked one by one, so
   a batch that holds a record that was not delivered fails as a whole and is retried — the offset
   never moves past a message that was not delivered.
+- capture: a record that the broker **refuses for good** is not retried for ever. Some refusals
+  cannot be repaired by a retry: the record is bigger than the broker accepts, the client is not
+  allowed to write to the topic, the credentials are refused. The Kafka implementation tells them
+  apart (the record that is too big, the authorization that fails, the name of the topic that the
+  broker does not accept) and reports the record that will never be delivered — the delivery
+  **stops**, the offset does not move past the batch (nothing is lost, the batch is replayed once
+  the problem is repaired), the reason is in the log and in the readiness of the capture. A record
+  that is refused for a moment (the broker is unreachable, the delivery times out) is still
+  retried.
+- capture: **a record has to fit into the broker**. The limit that counts is the
+  `message.max.bytes` of the broker (1 MB by default), not the `max-request-size` of the producer
+  (50 MB by default): a record between the two is accepted by the client and refused by the broker
+  for ever. The `max-request-size` must therefore not be bigger than the `message.max.bytes` of the
+  broker.
 - capture: a failure of the **offset write** is not a failure of the **delivery**: the messages are
   already in the MQ, so the batch is **not sent again** — only the write is retried (with the same
   backoff). The two failures are told apart in the log, so a storage that cannot be reached is not
@@ -2949,6 +2971,7 @@ operator needs:
 | `publisher progress: published=… failures=… queued=…/… lastOffset=…`        | the progress of the capture; **the size of the queue is the distance between the binlog thread and the broker** — a queue that grows means that the broker is slower than the source |
 | `Landing failed (retry #N) topic=… messages=… elapsed=…ms: …`                | a landing that fails: the topic, the size of the batch and how long it has been failing; the **first** failure carries the stack trace, the retries only the message |
 | `Failed to deliver to the MQ (attempt #N), retrying in …ms: records=… topics=…` | a delivery that fails: the attempt, the backoff, the number of the records and their topics; the first failure carries the stack trace |
+| `The delivery stops: a message will never be delivered: …`     | a record that the broker refuses for good (it is too big, the client is not allowed to write to the topic): the delivery stops instead of retrying the batch for ever, the offset does not move past the batch (nothing is lost) and the reason names the topic and the key of the record |
 | `Failed to save the offset (attempt #N), retrying in …ms: the batch is delivered, it is not delivered again: …` | a **failure of the offset write** — the batch is already in the MQ, so it is not sent again, only the write is retried; the problem is the storage, not the broker |
 | `binlog communication failed at <file>:<pos>: …`                              | a broken binlog connection and **the position it was at** — where the capture stopped                                                |
 | `starting in file/pos mode: <file>:<pos>` (or `starting in GTID mode: <set>`)  | the position a connection starts from — after a reconnection it is **the position the capture stopped at**, not the position of the configuration |

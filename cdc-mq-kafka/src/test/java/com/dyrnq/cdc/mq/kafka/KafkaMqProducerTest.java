@@ -2,6 +2,7 @@ package com.dyrnq.cdc.mq.kafka;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,6 +11,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.spi.SpiOptions;
 import com.dyrnq.cdc.spi.mq.MqMessage;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 
 /**
  * The deliveries of the Kafka producer.
@@ -75,6 +78,45 @@ class KafkaMqProducerTest {
         producer.send(message("2"));
 
         assertDoesNotThrow(producer::flush);
+    }
+
+    /**
+     * A record that the broker refuses for good must be told apart from a record whose delivery
+     * failed for a moment: the first one is never delivered, the second one comes back.
+     */
+    @Test
+    @DisplayName("a record that the broker refuses for good is named")
+    void aRecordThatTheBrokerRefusesForGoodIsNamed() {
+        MockProducer<String, byte[]> client = client();
+        KafkaMqProducer producer = producer(client);
+
+        producer.send(message("1"));
+        assertTrue(
+                client.errorNext(new RecordTooLargeException("the record is too big for the broker")),
+                "the record was not pending: the failure cannot be simulated");
+
+        UndeliverableMessageException e = assertThrows(UndeliverableMessageException.class, producer::flush);
+        assertEquals("flink.demo.t_order", e.topic(), "the topic of the record is not named");
+        assertEquals("1", e.key(), "the key of the record is not named");
+        assertTrue(e.getMessage().contains("too big"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("a delivery that times out is a failure that a retry can fix")
+    void aDeliveryThatTimesOutIsAFailureThatARetryCanFix() {
+        MockProducer<String, byte[]> client = client();
+        KafkaMqProducer producer = producer(client);
+
+        producer.send(message("1"));
+        assertTrue(
+                client.errorNext(new TimeoutException("the broker does not answer")),
+                "the record was not pending: the failure cannot be simulated");
+
+        Exception e = assertThrows(Exception.class, producer::flush);
+        assertFalse(
+                e instanceof UndeliverableMessageException,
+                "a timeout is a failure that a retry can fix, it must not stop the capture: " + e.getMessage());
+        assertTrue(e.getMessage().contains("was not delivered"), e.getMessage());
     }
 
     @Test

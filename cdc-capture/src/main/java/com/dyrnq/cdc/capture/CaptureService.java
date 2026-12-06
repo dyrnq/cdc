@@ -2473,8 +2473,9 @@ public class CaptureService implements LifecycleBean {
      * Why the publisher of the capture does not deliver, empty when it delivers.
      *
      * <p>The publisher stops for good when the write of the offset is refused (another leader has
-     * taken over) or when the offset storage has been reset: the capture does not know where it
-     * is any more, so it delivers nothing. The capture is not ready then: it reads the binlog and
+     * taken over), when the offset storage has been reset (the capture does not know where it is
+     * any more, so it delivers nothing) or when a message will never be delivered (the broker
+     * refused the record for good). The capture is not ready then: it reads the binlog and
      * fills the queue, but nothing goes out.
      *
      * @param publisher the publisher of the capture, {@code null} when there is none
@@ -2487,12 +2488,12 @@ public class CaptureService implements LifecycleBean {
         if (publisher.isRunning()) {
             return "";
         }
-        if (!publisher.isFenced()) {
-            return "the publisher does not deliver any more";
+        String reason = publisher.stopReason();
+        if (reason != null && !reason.isEmpty()) {
+            return reason;
         }
-        Throwable error = publisher.lastError();
-        String reason = "the offset write was refused, the publisher does not deliver any more";
-        return error == null || error.getMessage() == null ? reason : reason + ": " + error.getMessage();
+        // The publisher stopped without saying why (the shutdown of the process)
+        return "the publisher does not deliver any more";
     }
 
     /**

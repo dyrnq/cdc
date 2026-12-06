@@ -12,6 +12,7 @@ import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.mq.JsonCodec;
 import com.dyrnq.cdc.spi.mq.MqMessage;
 import com.dyrnq.cdc.spi.mq.MqProducer;
+import com.dyrnq.cdc.spi.mq.UndeliverableMessageException;
 import com.dyrnq.cdc.spi.offset.OffsetFencedException;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
@@ -47,6 +48,12 @@ import com.dyrnq.cdc.spi.offset.OffsetStoreResetException;
  * token is still there), the capture does not know where it is any more: it writes no offset and
  * stops the delivery. The batch that was not delivered is replayed by the next leader, once the
  * operator has repaired the storage.
+ *
+ * <p><b>A message that will never be delivered stops the delivery too</b>: when the broker refuses
+ * a record for good ({@link UndeliverableMessageException} — the record is bigger than the broker
+ * accepts, the client is not allowed to write to the topic), a retry cannot succeed. The publisher
+ * stops instead of retrying the batch for ever: the offset does not move past the batch, so
+ * nothing is lost, and the operator is told which record it is about.
  */
 public class CapturePublisher implements Runnable {
 
@@ -93,6 +100,15 @@ public class CapturePublisher implements Runnable {
      * Whether the leadership has been lost (the offset write was fenced).
      */
     private volatile boolean fenced;
+
+    /**
+     * Why the delivery stopped for good, empty while it delivers.
+     *
+     * <p>The reason is what the readiness of the capture answers: a capture whose publisher does
+     * not deliver any more is not ready, and the reason says what happened (the offset write was
+     * refused, the storage was reset, a message will never be delivered).
+     */
+    private volatile String stopReason = "";
 
     /**
      * Whether a batch was given up without being delivered, or without its offset being stored.
@@ -268,6 +284,20 @@ public class CapturePublisher implements Runnable {
                 // The batch was not delivered: the offset must not move past it
                 this.undelivered = true;
                 return;
+            } catch (UndeliverableMessageException e) {
+                // The broker refused this record for good (it is too big, the client is not
+                // allowed to write to the topic): a retry cannot succeed, so the batch would
+                // be sent for ever. The delivery stops here instead: the offset does not move
+                // past the batch, so nothing is lost - the batch is replayed once the problem
+                // has been repaired.
+                failures.incrementAndGet();
+                lastError = e;
+                this.undelivered = true;
+                this.stopReason =
+                        "a message will never be delivered, the publisher does not deliver any more: " + e.getMessage();
+                running.set(false);
+                LOG.log(Level.SEVERE, "The delivery stops: a message will never be delivered: " + e.getMessage(), e);
+                return;
             } catch (Exception e) {
                 failures.incrementAndGet();
                 lastError = e;
@@ -342,6 +372,8 @@ public class CapturePublisher implements Runnable {
                 // anymore, the new leader owns the stream from now on.
                 this.fenced = true;
                 this.lastError = e;
+                this.stopReason =
+                        "the offset write was refused, the publisher does not deliver any more: " + e.getMessage();
                 failures.incrementAndGet();
                 LOG.log(Level.SEVERE, "The leadership was lost, the delivery stops: " + e.getMessage(), e);
                 running.set(false);
@@ -352,6 +384,8 @@ public class CapturePublisher implements Runnable {
                 // is not delivered is replayed by the next leader, once the storage is repaired.
                 this.fenced = true;
                 this.lastError = e;
+                this.stopReason =
+                        "the offset storage was reset, the publisher does not deliver any more: " + e.getMessage();
                 failures.incrementAndGet();
                 LOG.log(Level.SEVERE, "The offset storage was reset, the delivery stops: " + e.getMessage(), e);
                 running.set(false);
@@ -432,10 +466,14 @@ public class CapturePublisher implements Runnable {
                     offsetStore.save(batch.resumeOffset());
                 } catch (OffsetFencedException e) {
                     this.fenced = true;
+                    this.stopReason =
+                            "the offset write was refused, the publisher does not deliver any more: " + e.getMessage();
                     LOG.log(Level.SEVERE, "The leadership was lost while draining the queue: " + e.getMessage(), e);
                     return;
                 } catch (OffsetStoreResetException e) {
                     this.fenced = true;
+                    this.stopReason =
+                            "the offset storage was reset, the publisher does not deliver any more: " + e.getMessage();
                     LOG.log(
                             Level.SEVERE,
                             "The offset storage was reset while draining the queue: " + e.getMessage(),
@@ -548,6 +586,18 @@ public class CapturePublisher implements Runnable {
      */
     public boolean isFenced() {
         return fenced;
+    }
+
+    /**
+     * Why the delivery stopped for good, empty while the publisher delivers.
+     *
+     * <p>It is what the readiness of the capture answers: the capture is not ready when its
+     * publisher does not deliver any more, and the reason says what happened.
+     *
+     * @return the reason, an empty string while the publisher delivers
+     */
+    public String stopReason() {
+        return stopReason;
     }
 
     /**
