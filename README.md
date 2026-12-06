@@ -260,7 +260,9 @@ read yet are never dropped** — neither the ones that were delivered but not ac
 ones that were never delivered. The bound is the oldest entry that a group has not consumed, and
 it never goes backwards. A sink that is behind therefore holds the stream above its cap: the
 producer warns about it instead of dropping the messages it had not consumed yet (see
-[the known limitations](#known-limitations)). An entry whose content was trimmed before it could be
+[the known limitations](#known-limitations)). A stream that has **no consumer group at all** is not
+trimmed either: nobody has read its entries, so all of them are still to be read, and the
+trimming waits for a group. An entry whose content was trimmed before it could be
 read is acknowledged by the consumer and reported as a loss: it goes to the dead letter of the
 sink, and the partition moves on.
 
@@ -2043,8 +2045,8 @@ The options of the message queue implementations:
 | `redis`        | `auto-offset-reset`     | `earliest`         | where the consumer group starts (`earliest` / `latest`)                      |
 | `redis`        | `max-poll-records`      | `500`              | the entries of a single read                                                 |
 | `redis`        | `claim-min-idle-ms`     | `30000`            | how long an unacknowledged entry waits before it is claimed from a dead consumer; it must be larger than the time the landing of a batch takes, or the same change is landed twice |
-| `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XTRIM ... MAXLEN`); `0` does not trim the stream at all; the entries that a consumer group has not read yet are kept, so the cap cannot be honored while a sink is behind |
-| `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only the ones that every group has read (Redis 6.2 or newer) |
+| `redis`        | `maxlen`                | `0`                | the maximum length of a stream (`XTRIM ... MAXLEN`); `0` does not trim the stream at all; the entries that a consumer group has not read yet are kept, so the cap cannot be honored while a sink is behind; a stream that has no consumer group is not trimmed at all |
+| `redis`        | `maxlen-age-seconds`   | `0`                | how long an entry is kept in a stream (`XTRIM ... MINID`); `0` keeps the entries forever; the entries that are older are dropped, and only the ones that every group has read (Redis 6.2 or newer); a stream that has no consumer group is not trimmed at all |
 | `redis`        | `registry-ttl-seconds`  | `604800`           | how long a topic stays in the registry of the topics after its last message (seven days); 0 keeps it forever |
 | `redis`        | `tls`                   | `false`            | whether the connection to the Redis is encrypted                             |
 | `redis`        | `tls-ca-file`           | the truststore of the JVM | the PEM file of the certificate of the authority that signed the certificate of the server |
@@ -3092,7 +3094,10 @@ log of the `log` landing, which the end-to-end test parses.
    (the pending list of the group), nor the ones that were never delivered. The bound of the
    trimming is the oldest entry that a group has not consumed, so a sink that is catching up
    **holds the stream above its cap** — the producer warns about it (the cap cannot be honored
-   until the sink catches up) instead of dropping the messages it had not consumed yet. The
+   until the sink catches up) instead of dropping the messages it had not consumed yet. A stream
+   that has **no consumer group** — a new topic that the sink has not discovered yet, a sink
+   that is stopped, or a group that was deleted — is **not trimmed at all**: nobody has read its
+   entries, so all of them are still to be read, and the trimming waits for a group. The
    producer watches the length of the streams (`XLEN`) and warns when they reach 80 % of the cap,
    and it shouts when they are over it. The other bound is `maxlen-age-seconds` (the retention by
    age, `XTRIM ... MINID`, Redis 6.2 or newer): it drops the entries of a window that is old

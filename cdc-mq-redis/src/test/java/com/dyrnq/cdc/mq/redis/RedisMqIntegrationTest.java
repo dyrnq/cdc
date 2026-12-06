@@ -33,6 +33,7 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
 import redis.clients.jedis.StreamEntryID;
+import redis.clients.jedis.params.XAddParams;
 import redis.clients.jedis.params.XPendingParams;
 import redis.clients.jedis.resps.StreamConsumerInfo;
 import redis.clients.jedis.resps.StreamEntry;
@@ -470,12 +471,12 @@ class RedisMqIntegrationTest {
     }
 
     @Test
-    @DisplayName("a stream that is over its cap is trimmed, and the producer says so")
-    void aStreamThatIsOverItsCapIsTrimmed() {
+    @DisplayName("a stream that no consumer group has read is not trimmed")
+    void aStreamThatNoConsumerGroupHasReadIsNotTrimmed() {
         Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
 
-        // a small cap: the trimming of Redis works in whole macro nodes, so the stream stays far
-        // above the cap, and the operator has to hear about it
+        // a small cap, and no consumer group at all: the entries of the stream have not been read
+        // by anybody, so none of them may be dropped
         RedisOptions options = options(Map.of("maxlen", "3"));
         LogRecorder recorder = new LogRecorder();
         Logger logger = Logger.getLogger(RedisMqProducer.class.getName());
@@ -495,13 +496,147 @@ class RedisMqIntegrationTest {
 
         try (JedisPool pool = pool();
                 Jedis jedis = pool.getResource()) {
-            long length = jedis.xlen(prefix + TOPIC);
-            assertTrue(length < 300, "the stream was not trimmed: it holds " + length + " entries");
-            assertTrue(length > 0, "the whole stream was dropped");
+            assertEquals(300L, jedis.xlen(prefix + TOPIC), "the entries that no consumer group has read were trimmed");
         }
         assertTrue(
                 recorder.warnsAbout(prefix + TOPIC),
                 "the producer did not warn about the length of the stream: " + recorder.records());
+
+        // a consumer group that starts at the first entry reads every one of them
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            List<MqMessage> batch = consumer.poll(Duration.ofMillis(2000));
+            assertEquals(300, batch.size(), "the messages that were trimmed are not readable any more");
+        }
+    }
+
+    @Test
+    @DisplayName("a stream that no consumer group has read is not trimmed by age")
+    void aStreamThatNoConsumerGroupHasReadIsNotTrimmedByAge() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // an entry of two hours ago, written by hand: the producer never writes an old entry
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xadd(
+                    prefix + TOPIC,
+                    new StreamEntryID(System.currentTimeMillis() - 7_200_000L, 0),
+                    Map.of(RedisMqProducer.FIELD_BODY, "old"));
+        }
+
+        // the entries are kept for an hour, and no consumer group has read them
+        RedisOptions options = options(Map.of("maxlen-age-seconds", "3600"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("new", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(2, entries.size(), "the entry that no consumer group has read was trimmed: " + entries);
+            assertEquals("old", entries.get(0).getFields().get(RedisMqProducer.FIELD_BODY));
+        }
+    }
+
+    @Test
+    @DisplayName("a stream whose consumer group was deleted is not trimmed")
+    void aStreamWhoseConsumerGroupWasDeletedIsNotTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // a consumer group on the stream
+        RedisOptions options = options(Map.of("maxlen", "3"));
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+        }
+
+        // the group is deleted: the stream has no consumer group any more
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            jedis.xgroupDestroy(prefix + TOPIC, "test-group");
+        }
+
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            for (int i = 0; i < 10; i++) {
+                producer.send(message("k" + i, "{\"op\":0}"));
+            }
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            assertEquals(
+                    10L, jedis.xlen(prefix + TOPIC), "the entries of a stream that has no consumer group were trimmed");
+        }
+    }
+
+    @Test
+    @DisplayName("a stream that does not exist is not trimmed")
+    void aStreamThatDoesNotExistIsNotTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            RedisTrim.Bound bound = RedisTrim.bound(jedis, prefix + "no-such-stream");
+            assertTrue(
+                    bound.keepsEverything(),
+                    "the bound of a stream that does not exist is not 'nothing may be dropped'");
+        }
+    }
+
+    @Test
+    @DisplayName("the entries that a consumer group has read are trimmed")
+    void theEntriesThatAConsumerGroupHasReadAreTrimmed() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        // a cap of one entry: the stream is over its cap as soon as the second entry is written
+        RedisOptions options = options(Map.of("maxlen", "1"));
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("first", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        // the consumer reads the entry and acknowledges it
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertEquals(1, consumer.poll(Duration.ofMillis(2000)).size(), "the message was not delivered");
+            consumer.commit();
+        }
+
+        // the producer writes again: the entry that was consumed is dropped
+        try (RedisMqProducer producer = new RedisMqProducer(options)) {
+            producer.send(message("second", "{\"op\":0}"));
+            producer.flush();
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            List<StreamEntry> entries = jedis.xrange(prefix + TOPIC, "-", "+");
+            assertEquals(1, entries.size(), "the entry that was consumed was not trimmed: " + entries);
+            assertEquals("second", entries.get(0).getFields().get(RedisMqProducer.FIELD_KEY));
+        }
+    }
+
+    @Test
+    @DisplayName("the bound of a stream that every consumer group has read is everything")
+    void theBoundOfAStreamThatEveryConsumerGroupHasReadIsEverything() {
+        Assumptions.assumeTrue(available, "the local Redis is unavailable, skipping");
+
+        StreamEntryID id;
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            id = jedis.xadd(prefix + TOPIC, XAddParams.xAddParams(), Map.of(RedisMqProducer.FIELD_BODY, "one"));
+            // a consumer group that starts at the entry of the stream: it has read everything
+            jedis.xgroupCreate(prefix + TOPIC, "test-group", id, true);
+        }
+
+        try (JedisPool pool = pool();
+                Jedis jedis = pool.getResource()) {
+            RedisTrim.Bound bound = RedisTrim.bound(jedis, prefix + TOPIC);
+            assertTrue(
+                    bound.dropsEverything(),
+                    "the bound of a stream that every group has read is not 'everything may be dropped'");
+        }
     }
 
     @Test
@@ -520,6 +655,14 @@ class RedisMqIntegrationTest {
 
         // the entries are kept for an hour
         RedisOptions options = options(Map.of("maxlen-age-seconds", "3600"));
+
+        // a consumer group reads the old entry and acknowledges it: it has been consumed
+        try (RedisMqConsumer consumer = new RedisMqConsumer(options, "test-group")) {
+            consumer.subscribe(List.of(TOPIC));
+            assertEquals(1, consumer.poll(Duration.ofMillis(2000)).size(), "the entry was not delivered");
+            consumer.commit();
+        }
+
         try (RedisMqProducer producer = new RedisMqProducer(options)) {
             MqMessage message = new MqMessage();
             message.setTopic(TOPIC);

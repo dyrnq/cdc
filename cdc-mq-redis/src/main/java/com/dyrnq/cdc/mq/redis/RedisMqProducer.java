@@ -48,7 +48,8 @@ import redis.clients.jedis.params.XTrimParams;
  *     <li>the trimming of the streams is done after the write, and it never drops an entry that
  *         a consumer group has not consumed yet: the trimming of Redis does not know the pending
  *         list of the groups, so the bound of the trimming is the oldest entry that a group has
- *         not read yet (see {@link RedisTrim}).</li>
+ *         not read yet (see {@link RedisTrim}). A stream that has no consumer group is not
+ *         trimmed at all, because every one of its entries is still to be read.</li>
  * </ul>
  */
 public class RedisMqProducer implements MqProducer {
@@ -372,6 +373,9 @@ public class RedisMqProducer implements MqProducer {
      * entries that cannot be dropped without losing messages. The producer says so instead of
      * dropping them.
      *
+     * <p>A stream that has no consumer group is not trimmed at all: nobody has read its entries,
+     * so they are all still to be read, and the trimming waits for a group.
+     *
      * <p>The trimming by age needs Redis 6.2 or newer (the {@code MINID} of {@code XTRIM}); an
      * older server answers with an error, which is logged and ignored. It happens at most once a
      * minute, it is not a job of every batch. The cap of the length is applied as soon as a
@@ -417,10 +421,15 @@ public class RedisMqProducer implements MqProducer {
      * @return the number of the entries that are left
      */
     private long trimOne(Jedis jedis, String key, long maxLen, long ageSeconds, long now) {
-        // the oldest entry that a consumer group has not consumed yet
-        StreamEntryID bound = RedisTrim.bound(jedis, key);
+        // what the trimming may drop
+        RedisTrim.Bound bound = RedisTrim.bound(jedis, key);
+        if (bound.keepsEverything()) {
+            // the stream does not exist, or no consumer group has read it: every entry of it is
+            // still to be read, so none of them is dropped, neither by length nor by age
+            return jedis.xlen(key);
+        }
         StreamEntryID ageBound = ageSeconds > 0 ? new StreamEntryID(now - ageSeconds * 1000L, 0) : null;
-        if (bound == null) {
+        if (bound.dropsEverything()) {
             // every group has consumed everything that is in the stream: the entries may be
             // dropped, by age and by length
             if (ageBound != null) {
@@ -434,7 +443,7 @@ public class RedisMqProducer implements MqProducer {
             return jedis.xlen(key);
         }
         // the entries that are still to be read are kept: the bound is the oldest of them
-        StreamEntryID minId = RedisTrim.min(bound, ageBound);
+        StreamEntryID minId = RedisTrim.min(bound.id(), ageBound);
         jedis.xtrim(key, XTrimParams.xTrimParams().minId(RedisTrim.id(minId)).exactTrimming());
         return jedis.xlen(key);
     }
