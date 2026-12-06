@@ -3437,9 +3437,9 @@ MATRIX_MYSQL_IMAGE=mysql:5.7.44 MATRIX_TIER=smoke ./scripts/matrix-e2e.sh   # th
 | 8.4 | the statement was renamed (`SHOW BINARY LOG STATUS`): the capture asks for both names, so that it reads the position of the source whatever its version is |
 | 9.x | the GTID mode of MySQL is on by default: every transaction carries a GTID, even when the capture reads the binlog in the file/pos mode. The mode of the capture follows its configuration and not the set of transactions that the offset storage holds |
 
-The continuous integration runs the matrix against the 8.0 and the 8.4 (the pairwise array on every
-pull request, the whole matrix every night) and the key combinations against the 9.7 and the 5.7:
-the two last versions are there to catch the gaps of a version, not to cover the matrix again.
+The continuous integration runs the matrix against the 8.0, the 8.4 and the 9.7 (the pairwise array
+on every pull request, the whole matrix every night) and the key combinations against the 5.7:
+the last version is there to catch the gaps of a version, not to cover the matrix again.
 
 ### The authentication of the capture
 

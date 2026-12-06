@@ -503,9 +503,9 @@ jobs:
         include:
           # The 8.0 is the baseline (the version of the local runs), the 8.4 is the LTS that
           # replaces it, the 9.7 is the LTS that comes next and the 5.7 is the version that is
-          # still in the field. The two first ones run the whole matrix, the two last ones run
-          # the key combinations: they are there to catch the gaps of a version, not to cover the
-          # matrix again.
+          # still in the field. The three first ones run the whole matrix, the last one runs the
+          # key combinations: it is there to catch the gaps of a version, not to cover the matrix
+          # again.
           - mysql: "8.0.46"
             label: "8.0"
             tier: "pr"
@@ -516,8 +516,8 @@ jobs:
             nightly: "full"
           - mysql: "9.7.4"
             label: "9.7"
-            tier: "smoke"
-            nightly: "smoke"
+            tier: "pr"
+            nightly: "full"
           - mysql: "5.7.44"
             label: "5.7"
             tier: "smoke"
