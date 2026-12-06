@@ -40,7 +40,7 @@ public final class ColumnTypes {
         if (column == null) {
             return ColumnSchema.UNKNOWN;
         }
-        switch (normalize(column.getTypeName())) {
+        switch (base(column.getTypeName())) {
             case "tinyint":
                 return ColumnSchema.TINYINT;
             case "smallint":
@@ -95,6 +95,12 @@ public final class ColumnTypes {
                 return ColumnSchema.SET;
             case "bit":
                 return ColumnSchema.BIT;
+            case "vector":
+                // The VECTOR type of MySQL 9 holds the bytes of the floats of the vector, and
+                // the capture carries them as they are: the binary family is the one that keeps
+                // them byte for byte. A vector is not a text, and a landing that reads it as a
+                // text would mangle it.
+                return ColumnSchema.BLOB;
             case "geometry":
             case "point":
             case "linestring":
@@ -233,6 +239,23 @@ public final class ColumnTypes {
         } catch (NumberFormatException e) {
             return 0;
         }
+    }
+
+    /**
+     * The name of a type without its parameters: {@code vector(3)} is a {@code vector}.
+     *
+     * <p>The JDBC reports the name of a type without its parameters, but the declaration of a
+     * column ({@code information_schema.columns.COLUMN_TYPE}) holds them, and a type that the
+     * JDBC does not know (the {@code VECTOR} type of MySQL 9) is reported by some drivers with
+     * the parameters of its declaration.
+     *
+     * @param typeName the type name
+     * @return the name of the type, without its parameters
+     */
+    private static String base(String typeName) {
+        String normalized = normalize(typeName);
+        int index = normalized.indexOf('(');
+        return index > 0 ? normalized.substring(0, index).trim() : normalized;
     }
 
     /**

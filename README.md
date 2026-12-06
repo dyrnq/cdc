@@ -526,6 +526,7 @@ values (see [the landings of the sink](#the-landings-of-the-sink)).
 | YEAR                                 | number                                                                                          |
 | CHAR/VARCHAR/TEXT/ENUM/SET           | string                                                                                          |
 | BINARY/VARBINARY/BLOB/JSON/GEOMETRY/BIT | **base64 string**                                                                             |
+| VECTOR (MySQL 9)                     | **base64 string** (the bytes of the floats of the vector)                                       |
 | NULL                                 | `null` (the key is kept)                                                                        |
 
 **A date that is not a date of the calendar.** MySQL accepts a date that the calendar does not know
@@ -558,6 +559,19 @@ the capture translates it back into the text of the candidate value, read from t
 is the one of the source, spaces included: MySQL keeps the leading space of a candidate value
 (`ENUM(' new ')` holds the value `" new"`), so the published value is `" new"` and not `"new"`. A
 destination that holds another text holds another value than the source.
+
+**The VECTOR type of MySQL 9.** A column of that type holds a vector of floats, and the server
+keeps it as the bytes of those floats (a float32 in the little endian order, one after the other):
+a `VECTOR(3)` whose value is `[1,2,3]` holds the six bytes `0000803F 00000040 00004040`. The
+connector does not know that type — it reports it as a binary of an unknown name — and a capture
+that does not know it either would publish a value nobody can read back: the type of the column
+would fall back to `UNKNOWN`, and a landing would write it in a text column and mangle it. The
+capture therefore carries a vector like a binary value: the **base64 of the bytes of the source**,
+byte for byte, and the schema of the column says the family is `BLOB`. A landing that keeps the
+binary family writes the bytes as they are — a `blob` in the generic JDBC landing, a `binary`
+field in Elasticsearch. The vector is not decoded into a list of numbers: the contract of the
+messages is the bytes of the source, and the destination that wants the floats decodes them
+itself.
 
 ---
 

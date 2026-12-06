@@ -287,6 +287,10 @@ public final class BinlogColumnTypes {
             case GEOMETRY:
             case BIT:
                 return true;
+            case VECTOR:
+                // The VECTOR type of MySQL 9 holds the bytes of the floats of the vector: the
+                // values are binary, and the contract renders them as base64.
+                return true;
             default:
                 break;
         }

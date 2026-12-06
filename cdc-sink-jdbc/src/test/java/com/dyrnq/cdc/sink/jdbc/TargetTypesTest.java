@@ -52,4 +52,12 @@ class TargetTypesTest {
         assertEquals(ColumnSchema.BOOLEAN, TargetTypes.family("bool", Types.BIT));
         assertEquals(ColumnSchema.BOOLEAN, TargetTypes.family("boolean", Types.BOOLEAN));
     }
+
+    @Test
+    @DisplayName("a column of the VECTOR type of MySQL 9 is a binary column")
+    void aVectorColumnIsABinaryColumn() {
+        // the connector does not know the type: the name decides it
+        assertEquals(ColumnSchema.BLOB, TargetTypes.family("VECTOR", Types.LONGVARBINARY));
+        assertEquals(ColumnSchema.BLOB, TargetTypes.family("vector", Types.OTHER));
+    }
 }

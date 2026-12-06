@@ -23,7 +23,7 @@ public final class TargetTypes {
      * @return the family, {@link ColumnSchema#UNKNOWN} when it cannot be determined
      */
     public static String family(String typeName, int jdbcType) {
-        String name = normalize(typeName);
+        String name = base(typeName);
         switch (name) {
             case "tinyint":
                 return ColumnSchema.TINYINT;
@@ -68,6 +68,10 @@ public final class TargetTypes {
             case "longblob":
             case "bytea":
                 return ColumnSchema.BLOB;
+            case "vector":
+                // The VECTOR type of MySQL 9 holds the bytes of the floats of the vector: it is
+                // a binary column, and the bytes are what the sink carries into it.
+                return ColumnSchema.BLOB;
             case "date":
                 return ColumnSchema.DATE;
             case "datetime":
@@ -88,6 +92,22 @@ public final class TargetTypes {
             default:
                 return familyByJdbcType(jdbcType);
         }
+    }
+
+    /**
+     * The name of a type without its parameters: {@code vector(3)} is a {@code vector}.
+     *
+     * <p>A driver that does not know a type (the {@code VECTOR} type of MySQL 9) may report it
+     * with the parameters of its declaration, and the family is the one of the type, not of its
+     * declaration.
+     *
+     * @param typeName the name of the type, as the database reports it
+     * @return the name of the type, without its parameters
+     */
+    private static String base(String typeName) {
+        String normalized = normalize(typeName);
+        int index = normalized.indexOf('(');
+        return index > 0 ? normalized.substring(0, index).trim() : normalized;
     }
 
     /**
