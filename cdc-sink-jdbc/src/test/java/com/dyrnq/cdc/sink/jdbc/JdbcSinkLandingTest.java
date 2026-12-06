@@ -621,6 +621,22 @@ class JdbcSinkLandingTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
+    @DisplayName("the DDL is applied when the schema of the destination does not exist yet")
+    void theDdlIsAppliedWhenTheSchemaIsMissing(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The schema of the destination (the database in MySQL, the schema in PostgreSQL) does
+        // not exist: the test removes it before it starts. The DDL of the source names it, and
+        // the database refuses the statement when the schema is not there.
+        SinkRecord ddl = ddl("CREATE TABLE t_ddl (id bigint NOT NULL, PRIMARY KEY (id))", "t_ddl");
+        try (JdbcSinkWriter writer = writer(database, "apply-ddl", "true")) {
+            writer.write(List.of(ddl));
+        }
+        // the schema was created, and the table with it
+        assertEquals(0, TestDatabases.count(database, SCHEMA, "t_ddl"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
     @DisplayName("a row that does not fit fails the batch")
     void aRowThatDoesNotFit(TestDatabases.Database database) throws Exception {
         assumeAvailable(database);

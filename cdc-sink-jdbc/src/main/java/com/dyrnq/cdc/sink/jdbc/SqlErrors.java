@@ -28,6 +28,7 @@ import java.util.Set;
  *     <li>{@code 40} — the transaction (a deadlock, a serialization failure): transient;</li>
  *     <li>{@code 42} — the syntax and the access rights (a table that does not exist, a statement
  *         that is wrong): permanent;</li>
+ *     <li>{@code 3F} — the schema (the schema of the destination does not exist): permanent;</li>
  *     <li>{@code 53}, {@code 57}, {@code 58} — the resources, the operator and the system:
  *         transient.</li>
  * </ul>
@@ -135,6 +136,17 @@ public final class SqlErrors {
             1826);
 
     /**
+     * The SQLStates that are permanent, whatever the class they belong to.
+     *
+     * <p>The class of a SQLState tells a lot, but not everything: the class {@code 3F} of
+     * PostgreSQL ({@code 3F000}, the schema does not exist) is not a failure that a retry can
+     * fix, and it is not a failure of the syntax either.
+     */
+    private static final Set<String> PERMANENT_STATES = Set.of(
+            // the schema of the destination does not exist
+            "3F000");
+
+    /**
      * The SQLStates of PostgreSQL that mean that the object of the statement is already there.
      */
     private static final Set<String> ALREADY_APPLIED_STATES = Set.of(
@@ -189,6 +201,9 @@ public final class SqlErrors {
     private static Boolean bySqlState(String state) {
         if (state == null || state.length() < 2) {
             return null;
+        }
+        if (PERMANENT_STATES.contains(state)) {
+            return Boolean.TRUE;
         }
         switch (state.substring(0, 2)) {
             case "08":

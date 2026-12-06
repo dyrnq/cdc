@@ -1165,6 +1165,35 @@ public class JdbcSinkWriter implements SinkWriter {
     }
 
     /**
+     * Makes sure the schema of the destination exists.
+     *
+     * <p>The schema is the namespace the tables of the destination live in (a database in MySQL, a
+     * schema in PostgreSQL). The sink creates it when it is missing, the same way it creates the
+     * tables: the DDL of the source names the schema of the destination, and the database
+     * refuses the statement when the schema is not there.
+     *
+     * <p>The schema is <b>not</b> created when it is there already: a database that asks for the
+     * right to create a schema before it looks whether the schema is there (PostgreSQL) refuses a
+     * schema that exists already when the user has no such right, and the destination would break
+     * for a sink that works.
+     *
+     * @param conn   the connection to the destination
+     * @param schema the schema of the destination
+     * @throws SQLException when the schema cannot be created
+     */
+    protected void ensureSchema(Connection conn, String schema) throws SQLException {
+        if (schema == null || schema.isEmpty()) {
+            // there is no schema: the tables are in the default schema of the connection
+            return;
+        }
+        if (dialect.schemaExists(conn, schema)) {
+            return;
+        }
+        LOG.info("The schema " + schema + " does not exist in the destination, it is created");
+        execute(conn, dialect.createSchemaSql(schema));
+    }
+
+    /**
      * Creates the table of the destination.
      *
      * @param conn   the connection to the destination
@@ -1175,9 +1204,7 @@ public class JdbcSinkWriter implements SinkWriter {
      */
     protected void createTable(Connection conn, String schema, String table, TableSchemaInfo source)
             throws SQLException {
-        if (schema != null && !schema.isEmpty()) {
-            execute(conn, dialect.createSchemaSql(schema));
-        }
+        ensureSchema(conn, schema);
         List<ColumnSchema> columns = new ArrayList<>();
         for (ColumnSchema column : source.columns()) {
             columns.add(column);
@@ -1317,6 +1344,10 @@ public class JdbcSinkWriter implements SinkWriter {
                 continue;
             }
             try {
+                // The schema of the destination has to be there before the DDL is applied: the
+                // statement names the schema of the destination, and the database refuses it
+                // when the schema is not there.
+                ensureSchema(conn, group.schema);
                 LOG.info("The DDL is applied: " + sql);
                 execute(conn, sql);
             } catch (SQLException e) {

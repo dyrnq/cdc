@@ -1767,6 +1767,14 @@ destination. A table that is already there with **another primary key** gets the
 (a `DROP` and an `ADD`), whether the DDL of the source is applied or not: the conflict target of the
 upsert has to be the one of the source, or the rows cannot be written.
 
+The **schema of the destination** (the database in MySQL, the schema in PostgreSQL) is created
+when it does not exist: the sink creates the table of the destination, and it creates the schema
+of the table with it. The DDL of the source names the schema of the destination, so the schema is
+created before the DDL is applied as well — otherwise the first `CREATE TABLE` of the source would
+be refused by the destination (the schema is not there), and the sink would wait for ever for a
+schema that cannot come on its own. A schema that is already there is **not** created again: a
+database that asks for the right to create a schema would refuse it.
+
 The **conflict target** is the primary key of the source, or the columns of the option
 `key-columns` when it is set. **A table of the source without a primary key** has no conflict
 target, so the landing writes the key of the message into a **technical column `__cdc_key`** and

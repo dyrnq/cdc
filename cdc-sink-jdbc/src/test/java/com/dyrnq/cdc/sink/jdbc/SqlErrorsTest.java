@@ -50,6 +50,16 @@ class SqlErrorsTest {
     }
 
     @Test
+    @DisplayName("a schema that does not exist is a permanent failure")
+    void aSchemaThatDoesNotExist() {
+        // PostgreSQL: the schema of the destination is not there. Waiting for it does not help:
+        // the sink creates it, or it fails for good.
+        assertTrue(SqlErrors.isPermanent(new SQLException("schema \"landing\" does not exist", "3F000", 0)));
+        // MySQL: the database of the destination is not there
+        assertTrue(SqlErrors.isPermanent(new SQLException("Unknown database 'landing'", "S1000", 1049)));
+    }
+
+    @Test
     @DisplayName("a destination that is busy is a transient failure")
     void aBusyDestination() {
         // a deadlock

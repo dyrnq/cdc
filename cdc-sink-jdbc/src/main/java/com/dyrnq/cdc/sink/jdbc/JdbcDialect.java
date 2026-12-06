@@ -1,6 +1,8 @@
 package com.dyrnq.cdc.sink.jdbc;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import com.dyrnq.cdc.model.ColumnSchema;
@@ -74,6 +76,36 @@ public interface JdbcDialect {
      * @return the statement
      */
     String createSchemaSql(String schema);
+
+    /**
+     * Tells whether the schema of the destination exists.
+     *
+     * <p>The sink creates the schema when it is missing, and it does <b>not</b> create it when it
+     * is there already: a database that asks for the right to create a schema before it looks
+     * whether the schema is there (PostgreSQL asks for the right to create a schema in the
+     * database) refuses a schema that exists already when the user has no such right, and the
+     * destination would break for a sink that works.
+     *
+     * @param connection the connection to the destination
+     * @param schema     the schema of the destination
+     * @return whether the schema exists
+     * @throws SQLException when the database cannot be asked
+     */
+    default boolean schemaExists(Connection connection, String schema) throws SQLException {
+        if (schema == null || schema.isBlank()) {
+            // there is no schema: the tables are in the default schema of the connection
+            return true;
+        }
+        // the schemas are in the information schema of every database: a database in MySQL, a
+        // schema in PostgreSQL
+        try (PreparedStatement statement =
+                connection.prepareStatement("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")) {
+            statement.setString(1, schema);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
 
     /**
      * The mapper of the types of the columns.
