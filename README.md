@@ -3363,9 +3363,25 @@ state of the three processes. When the CI runs it, the summary is appended to th
 job, so that the result of the run is visible without digging into the logs. The rendering itself
 is `scripts/sink-e2e-report.py`.
 
+The end-to-end verification of the **refusal of Kafka** (the broker refuses a message for good,
+the capture stops the delivery and answers "not ready", the position does not pass the batch that
+was not delivered, and the sink stops as well) is a script too:
+
+```bash
+./scripts/kafka-refusal-e2e.sh     # a Kafka of its own is started with docker and stopped at the end
+```
+
+The broker of the test accepts the messages that are small enough and refuses the ones that are
+too big (`message.max.bytes` is smaller than the row of the test), so the refusal is a **permanent
+one**: the capture stops the publisher instead of retrying for ever, the log says that the message
+will never be delivered, and `/ready` answers 503 with that reason. A broker that is **not there**
+is a different behaviour — a transient failure, which is retried — and the script checks that the
+two are not confused.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
-chaos test, the four backends of the HA mode, the landings of the sink and the RocketMQ
-implementation of the message queue on every push and pull request of `main`.
+chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
+implementation of the message queue and the refusal of Kafka on every push and pull request of
+`main`.
 
 ### The matrix of the combinations
 
