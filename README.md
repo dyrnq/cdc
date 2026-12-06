@@ -3470,10 +3470,28 @@ statement that does not name one is the database of the session. The last check 
 **position**: the changes that are filtered do not hold the position back, the change that comes
 after them is published all the same.
 
+The end-to-end verification of the **time types and of the time zones** (a TIMESTAMP, a DATETIME,
+a DATE and a TIME, with the microseconds and with the zero values) is a script too:
+
+```bash
+./scripts/time-types-e2e.sh
+```
+
+The script writes the rows in a session whose time zone is not UTC and it checks that the capture
+publishes the same instant the source stored: a DATETIME is a wall clock and it is not shifted, a
+TIMESTAMP is converted to UTC. The same instant is written under two different time zones and the
+two published values have to be identical — the capture does not depend on the time zone of the
+session that wrote the row. The microseconds are not rounded and the zero values are not rewritten
+(a zero value is neither a null nor the midnight of the next day). The two landings are checked as
+well, and the PostgreSQL landing applies the DDL of the source: the `ON UPDATE CURRENT_TIMESTAMP`
+of MySQL has no counterpart in PostgreSQL, so the translation drops the clause and keeps the
+default.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
-the big transaction, the type matrix and the filtering on every push and pull request of `main`.
+the big transaction, the type matrix, the filtering and the time types on every push and pull
+request of `main`.
 
 ### The matrix of the combinations
 
