@@ -70,6 +70,16 @@ class PostgresLandingTest {
                     new ColumnSchema("flag", ColumnSchema.TINYINT, 0, 0, 0, 0, true, false, false)),
             List.of("id"));
 
+    /**
+     * A table with a time: MySQL allows a time that is negative and a time that is longer than a
+     * day, PostgreSQL holds a time of the day.
+     */
+    private static final TableSchemaInfo SHIFT = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("span", ColumnSchema.TIME, 0, 0, 0, 0, true, false, false)),
+            List.of("id"));
+
     private static void assumeAvailable() {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD)) {
             assertTrue(c.isValid(2));
@@ -165,6 +175,26 @@ class PostgresLandingTest {
                 FLAG);
     }
 
+    /**
+     * A row with a time.
+     */
+    private static SinkRecord shift(long id, String span) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("span", span);
+        row.put("__cdc_f_ts", 1700000000000L);
+        return new SinkRecord(
+                "flink.demo.t_shift",
+                String.valueOf(id),
+                OpType.INSERT,
+                "demo",
+                "t_shift",
+                "",
+                1700000000000L,
+                row,
+                SHIFT);
+    }
+
     private static Object query(String sql) throws SQLException {
         try (Connection c = DriverManager.getConnection(URL, USER, PASSWORD);
                 Statement statement = c.createStatement();
@@ -235,6 +265,30 @@ class PostgresLandingTest {
         assertEquals(Boolean.TRUE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 1"));
         assertEquals(Boolean.FALSE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 2"));
         assertEquals(Boolean.TRUE, query("SELECT flag FROM \"" + SCHEMA + "\".\"t_flag\" WHERE id = 3"));
+    }
+
+    @Test
+    @DisplayName("a time that is not a time of the day is a permanent failure")
+    void aTimeThatIsNotATimeOfTheDay() throws Exception {
+        assumeAvailable();
+        // MySQL allows a time that is negative and a time that is longer than a day: the value
+        // does not fit into the time of PostgreSQL, and it will never land. The failure is a
+        // permanent one, so that the landing does not retry the batch for ever.
+        try (PostgresSinkWriter writer = writer()) {
+            writer.write(List.of(shift(1, "10:20:30")));
+            // one row: the ordinary path
+            NonRetryableException failure =
+                    assertThrows(NonRetryableException.class, () -> writer.write(List.of(shift(2, "838:59:59"))));
+            assertTrue(
+                    failure.getMessage().contains("838:59:59"),
+                    "the failure does not carry the value: " + failure.getMessage());
+            // three rows: the fast path (the COPY is refused, the rows are written one by one)
+            assertThrows(
+                    NonRetryableException.class,
+                    () -> writer.write(List.of(shift(3, "838:59:59"), shift(4, "10:20:30"), shift(5, "11:20:30"))));
+        }
+        // only the row that fits is in the destination
+        assertEquals(1, count("t_shift"));
     }
 
     @Test

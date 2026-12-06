@@ -1839,6 +1839,10 @@ happens to it (it waits for an operator, or it goes to the dead letter). The mes
 column it is and which kind of failure it is: the value of the source does not fit the type of the
 column of the destination, or it does not even fit its own type.
 
+A **time that is not a time of the day** is such a value: MySQL allows a negative time and a time
+that is longer than a day (`838:59:59` is the longest one), the `TIME` of PostgreSQL is a time of
+the day. The row does not fit the column of the destination, so it is a permanent failure as well.
+
 **A DDL that cannot be applied** is a permanent failure too, and it fails in the same way on every
 attempt: the landing does not apply a statement of the source that the destination does not
 understand (the PostgreSQL landing refuses a DDL it cannot translate, for instance: a view of

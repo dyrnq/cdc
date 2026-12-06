@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -60,9 +61,12 @@ public class ValueBinder {
         }
         try {
             bindValue(statement, index, source, column, value);
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | DateTimeException e) {
             // The value does not fit the type of the column: the change will never land. The
             // failure is permanent, so that the landing does not retry it for ever.
+            // A date or a time that cannot be parsed is such a failure too: the parsing throws
+            // a DateTimeException, which is not an IllegalArgumentException, and it would
+            // escape the landing (which would retry the batch for ever).
             throw new ValueConversionException(
                     column.name(), source == null ? null : source.type(), column.type(), value, e);
         }

@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import com.dyrnq.cdc.model.ColumnSchema;
 
@@ -107,6 +108,14 @@ public class PostgresDialect extends AbstractJdbcDialect {
     @Override
     public void bindTime(PreparedStatement statement, int index, String text) throws SQLException {
         // the time of PostgreSQL is a time of the day: a value that does not fit is refused
-        statement.setObject(index, LocalTime.parse(text, DateTimeFormatter.ISO_LOCAL_TIME));
+        try {
+            statement.setObject(index, LocalTime.parse(text, DateTimeFormatter.ISO_LOCAL_TIME));
+        } catch (DateTimeParseException e) {
+            // MySQL allows a negative time and a time that is longer than a day: the value does
+            // not fit into a time of the day, and it will never land. The failure is the one of
+            // a value that does not fit the column of the destination, so that the landing does
+            // not retry it for ever.
+            throw new IllegalArgumentException("illegal time: '" + text + "'", e);
+        }
     }
 }

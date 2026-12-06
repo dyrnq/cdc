@@ -72,6 +72,23 @@ class ValueBinderTest {
     }
 
     @Test
+    @DisplayName("a time that is not a time of the day is refused")
+    void aTimeThatIsNotATimeOfTheDay() {
+        // PostgreSQL holds a time of the day: a negative time and a time that is longer than a
+        // day (MySQL allows both) do not fit into it. The value will never land, so the failure
+        // is a permanent one.
+        ValueBinder binder = new ValueBinder(new PostgresDialect());
+        for (String value : new String[] {"838:59:59", "-100:00:00", "25:00:00"}) {
+            ValueConversionException failure = assertThrows(
+                    ValueConversionException.class,
+                    () -> binder.bind(statement, 1, column(ColumnSchema.TIME), null, value));
+            assertTrue(
+                    failure.getMessage().contains(value),
+                    "the failure does not carry the value: " + failure.getMessage());
+        }
+    }
+
+    @Test
     @DisplayName("a binary value is decoded")
     void aBinaryValue() throws Exception {
         byte[] bytes = "hello".getBytes(StandardCharsets.UTF_8);
