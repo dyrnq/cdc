@@ -125,13 +125,13 @@ The release page offers two archives: `cdc-capture-<version>-bin.tar.gz` and
 of the service, so a machine runs the pipeline without maven and without copying jars around.
 
 ```bash
-curl -LO https://github.com/dyrnq/cdc/releases/download/v0.1.0/cdc-capture-0.1.0-bin.tar.gz
-tar xzf cdc-capture-0.1.0-bin.tar.gz
-cd cdc-capture-0.1.0
+curl -LO https://github.com/dyrnq/cdc/releases/download/v0.1.1/cdc-capture-0.1.1-bin.tar.gz
+tar xzf cdc-capture-0.1.1-bin.tar.gz
+cd cdc-capture-0.1.1
 ```
 
 ```text
-cdc-capture-0.1.0/
+cdc-capture-0.1.1/
 ├── cdc-capture.jar     the application itself (the fat jar)
 ├── bin/
 │   ├── cdc-capture     the launcher (the foreground: it is what a container runs)
@@ -3817,8 +3817,8 @@ cdc/
 
 ```bash
 ./mvnw clean package -DskipTests
-docker build -t cdc-capture:0.1.0 cdc-capture
-docker build -t cdc-sink:0.1.0 cdc-sink
+docker build -t cdc-capture:0.1.1 cdc-capture
+docker build -t cdc-sink:0.1.1 cdc-sink
 ```
 
 The build produces the archives of the distribution as well: `cdc-capture/target/cdc-capture-<version>-bin.tar.gz`
@@ -3826,7 +3826,7 @@ and `cdc-sink/target/cdc-sink-<version>-bin.tar.gz`. They hold the fat jar, the 
 configuration and the scripts of the service (see
 [The distribution](#the-distribution-the-archives-of-the-release)).
 
-The release is made by a tag: pushing `v0.1.0` builds the project, checks that the version of the
+The release is made by a tag: pushing `v0.1.1` builds the project, checks that the version of the
 tag is the version of the project, checks that the jars of the archives do not conflict, **runs the
 archives** (the capture of the archive reads the binlog of MySQL and publishes the messages in the
 Redis, the sink of the archive reads them back and lands the rows in a MySQL), and puts the two
@@ -3834,8 +3834,8 @@ archives (and the SHA-256 of them) on the release page. The job is idempotent: a
 already there gets its assets uploaded again. Nothing is published when the archives do not run.
 
 ```bash
-./mvnw versions:set -DnewVersion=0.1.0   # the version of the project
-git tag v0.1.0 && git push origin main --tags
+./mvnw versions:set -DnewVersion=0.1.1   # the version of the project
+git tag v0.1.1 && git push origin main --tags
 ```
 
 The base image is `eclipse-temurin:21-jre-noble` (Ubuntu 24.04 LTS, glibc 2.39, Temurin JRE 21).
@@ -3864,7 +3864,7 @@ docker run -d --name cdc-capture \
   -v /data/cdc-capture:/app/data \
   -v /opt/cdc/cdc-ha-jdbc.jar:/app/lib/cdc-ha-jdbc.jar:ro \
   -e CDC_ARGS="--cdc.capture.ha.elector=jdbc --cdc.capture.offset-store=jdbc" \
-  -p 8090:8090 cdc-capture:0.1.0
+  -p 8090:8090 cdc-capture:0.1.1
 ```
 
 The image has no ZooKeeper client either: `cdc-ha-zookeeper.jar` bundles it, so it is mounted the
@@ -3882,7 +3882,7 @@ docker run -d --name cdc-capture \
   -v /data/cdc-capture:/app/data \
   -v /opt/cdc/cdc-mq-rocketmq.jar:/app/lib/cdc-mq-rocketmq.jar:ro \
   -e CDC_ARGS="--cdc.capture.mq.type=rocketmq --cdc.capture.mq.options.namesrv=10.0.0.9:9876" \
-  -p 8090:8090 cdc-capture:0.1.0
+  -p 8090:8090 cdc-capture:0.1.1
 ```
 
 ```bash
@@ -3890,7 +3890,7 @@ docker run -d --name cdc-capture \
 mkdir -p /data/cdc-capture && chown 10001:10001 /data/cdc-capture
 docker run -d --name cdc-capture \
   -v /data/cdc-capture:/app/data \
-  -p 8090:8090 cdc-capture:0.1.0
+  -p 8090:8090 cdc-capture:0.1.1
 ```
 
 **The landings of the sink are not in the image either**: `cdc-sink-jdbc.jar` (or
@@ -3902,7 +3902,7 @@ key:
 docker run -d --name cdc-sink \
   -v /opt/cdc/cdc-sink-jdbc.jar:/app/lib/cdc-sink-jdbc.jar:ro \
   -e CDC_ARGS="--cdc.sink.sink.type=jdbc --cdc.sink.sink.options.url=jdbc:mysql://10.0.0.9:3306/demo" \
-  -p 8091:8091 cdc-sink:0.1.0
+  -p 8091:8091 cdc-sink:0.1.1
 ```
 
 The images are built and verified by the continuous integration on every push and pull request of
