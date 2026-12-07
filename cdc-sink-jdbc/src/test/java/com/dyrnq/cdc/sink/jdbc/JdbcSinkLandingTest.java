@@ -115,6 +115,21 @@ class JdbcSinkLandingTest {
                     new ColumnSchema("created_at", ColumnSchema.DATETIME, 0, 0, 0, 3, true, false, false)),
             List.of());
 
+    /**
+     * The schema of a table of a parent.
+     */
+    private static final TableSchemaInfo PARENT = new TableSchemaInfo(
+            List.of(new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false)), List.of("id"));
+
+    /**
+     * The schema of a table of a child: it refers to a row of a parent.
+     */
+    private static final TableSchemaInfo CHILD = new TableSchemaInfo(
+            List.of(
+                    new ColumnSchema("id", ColumnSchema.BIGINT, 0, 0, 0, 0, false, true, false),
+                    new ColumnSchema("parent_id", ColumnSchema.BIGINT, 0, 0, 0, 0, true, false, false)),
+            List.of("id"));
+
     static Stream<TestDatabases.Database> databases() {
         return TestDatabases.all().stream();
     }
@@ -218,6 +233,57 @@ class JdbcSinkLandingTest {
                 : "\"" + SCHEMA + "\".\"" + table + "\"";
     }
 
+    /**
+     * Creates the tables of a parent and of a child, with a foreign key between them.
+     *
+     * <p>The landing does not create the foreign keys: they are the ones of the destination, and
+     * they are what makes the order of the changes of a transaction matter.
+     *
+     * @param database the database of the test
+     * @throws SQLException when the tables cannot be created
+     */
+    private static void createParentAndChild(TestDatabases.Database database) throws SQLException {
+        String parent = table(database, "t_parent");
+        String child = table(database, "t_child");
+        try (Connection c = TestDatabases.connect(database);
+                Statement statement = c.createStatement()) {
+            if ("mysql".equals(database.name())) {
+                statement.execute("CREATE DATABASE IF NOT EXISTS `" + SCHEMA + "`");
+            } else {
+                statement.execute("CREATE SCHEMA IF NOT EXISTS \"" + SCHEMA + "\"");
+            }
+            statement.execute("CREATE TABLE " + parent + " (id BIGINT NOT NULL PRIMARY KEY)");
+            statement.execute("CREATE TABLE " + child + " (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT, "
+                    + "CONSTRAINT fk_t_child_parent FOREIGN KEY (parent_id) REFERENCES " + parent + " (id))");
+        }
+    }
+
+    /**
+     * The row of a parent.
+     *
+     * @param id the identifier of the row
+     * @return the row
+     */
+    private static Map<String, Object> parentRow(long id) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        return row;
+    }
+
+    /**
+     * The row of a child.
+     *
+     * @param id       the identifier of the row
+     * @param parentId the identifier of the parent of the row
+     * @return the row
+     */
+    private static Map<String, Object> childRow(long id, long parentId) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
+        row.put("parent_id", parentId);
+        return row;
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("databases")
     @DisplayName("the table is created out of the schema and the row is written")
@@ -230,6 +296,30 @@ class JdbcSinkLandingTest {
         assertEquals(1, TestDatabases.count(database, SCHEMA, "t_order"));
         assertEquals("first", query(database, "SELECT name FROM " + table(database, "t_order")));
         assertEquals("10.50", String.valueOf(query(database, "SELECT amount FROM " + table(database, "t_order"))));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a transaction that touches several tables is written in the order of the binlog")
+    void aTransactionThatTouchesSeveralTables(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+        // The transaction of the source deletes a child, inserts the parent that the new child
+        // refers to, and inserts the child. The parent has to be written before the child that
+        // refers to it: the destination refuses a child whose parent is not there.
+        createParentAndChild(database);
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(
+                    change(OpType.INSERT, "t_parent", parentRow(1L), PARENT, "1"),
+                    change(OpType.INSERT, "t_child", childRow(1L, 1L), CHILD, "1")));
+        }
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(
+                    change(OpType.DELETE, "t_child", childRow(1L, 1L), CHILD, "1"),
+                    change(OpType.INSERT, "t_parent", parentRow(2L), PARENT, "2"),
+                    change(OpType.INSERT, "t_child", childRow(2L, 2L), CHILD, "2")));
+        }
+        assertEquals(1, TestDatabases.count(database, SCHEMA, "t_child"));
+        assertEquals(2, TestDatabases.count(database, SCHEMA, "t_parent"));
     }
 
     @ParameterizedTest(name = "{0}")

@@ -1822,6 +1822,15 @@ never share that identity, so a row is never folded with another one. A plain jo
 cannot do that: a value that holds the separator makes the identity of two rows identical, and a
 NULL and an empty text are the same thing in such a join.
 
+The **order of the binlog is kept**: the changes of a table that follow each other are written
+together, and a change of table closes the group that waits. A transaction of the source may touch
+several tables, and the order of its changes is a part of it: a change that inserts a row that
+refers to a row of another table is only legal when the row it refers to is written first. A group
+that held every change of a table would write the tables in the order of their first appearance,
+and a transaction that is legal in the source would fail in the destination with a foreign key
+that is broken. The **DDL of the source is applied where it stands**, between the changes that come
+before it and the ones that come after it.
+
 A change that has **no key** cannot be landed in a table without a primary key: the identity of the
 row is the key of the message, so a capture that builds no key
 (`--cdc.capture.mysql.key-strategy=NONE`) publishes changes that cannot be identified. The landing

@@ -42,8 +42,11 @@ import com.dyrnq.cdc.spi.sink.SkippedRecordHandler;
  * the schema of the record). The sink:
  *
  * <ol>
- *     <li>groups the records of the batch by the table of the destination (the order of the binlog
- *         is kept inside a group);</li>
+ *     <li>groups the records of the batch by the table of the destination, <b>keeping the order of
+ *         the binlog</b>: the records of a table that follow each other are written together, and
+ *         a change of table closes the group that waits. A transaction of the source that touches
+ *         several tables is therefore written in the order of the source, and a change that
+ *         refers to a row of another table is written after the row it refers to;</li>
  *     <li>applies the DDL of the source when {@code apply-ddl} is on;</li>
  *     <li>creates the table of the destination when it does not exist yet (out of the schema of
  *         the source), adds the columns that are missing and widens the ones that are too
@@ -227,7 +230,7 @@ public class JdbcSinkWriter implements SinkWriter {
         boolean autoCommit = conn.getAutoCommit();
         conn.setAutoCommit(false);
         try {
-            for (Group group : group(records)) {
+            for (Group group : group(records, options)) {
                 process(conn, group);
             }
             conn.commit();
@@ -1541,23 +1544,41 @@ public class JdbcSinkWriter implements SinkWriter {
     /**
      * Groups the records of a batch by the table of the destination.
      *
+     * <p><b>The order of the binlog is kept</b>: the records of a table that follow each other
+     * are in the same group, and a group is written before the next one. A batch that goes from
+     * one table to another and back is therefore cut into as many groups as there are changes of
+     * table, and the changes are written in the order of the binlog.
+     *
+     * <p>It has to be that way: a transaction of the source may touch several tables, and the
+     * order of its changes is a part of it. A change that inserts a row that refers to a row of
+     * another table is only legal when the row it refers to is written first, and the order of
+     * the binlog is the only thing that says which one comes first. A group that held every
+     * change of a table would write the changes of the tables in the order of their first
+     * appearance, and a transaction that is legal in the source would fail in the destination
+     * with a constraint that is broken.
+     *
      * @param records the records of the batch
+     * @param options the options of the landing
      * @return the groups, in the order of the batch
      */
-    private List<Group> group(List<SinkRecord> records) {
-        Map<String, Group> groups = new LinkedHashMap<>();
+    static List<Group> group(List<SinkRecord> records, JdbcSinkOptions options) {
+        List<Group> groups = new ArrayList<>();
+        Group current = null;
+        String key = null;
         for (SinkRecord record : records) {
             String schema = options.schemaOr(record.database());
             String table = options.tableName(record.table());
-            String key = schema + "." + table;
-            Group group = groups.get(key);
-            if (group == null) {
-                group = new Group(schema, table);
-                groups.put(key, group);
+            String name = schema + "." + table;
+            if (current == null || !name.equals(key)) {
+                // the table of the destination changed: the records that wait are written
+                // before the ones of the new table, so that the order of the binlog is kept
+                current = new Group(schema, table);
+                groups.add(current);
+                key = name;
             }
-            group.records.add(record);
+            current.records.add(record);
         }
-        return new ArrayList<>(groups.values());
+        return groups;
     }
 
     /**
@@ -1718,7 +1739,10 @@ public class JdbcSinkWriter implements SinkWriter {
     }
 
     /**
-     * The records of one table of the destination.
+     * The records of one table of the destination that follow each other.
+     *
+     * <p>A table can be in several groups of a batch: a group is a run of consecutive records of
+     * the same table, so that the order of the binlog is kept.
      */
     protected static final class Group {
 
