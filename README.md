@@ -3142,6 +3142,23 @@ SEVERE: a compressed transaction cannot be read, the capture is blocked and the 
 > The setting is a global variable of MySQL: `SET GLOBAL binlog_transaction_compression=OFF` is
 > enough, and it needs no restart. The option is off by default.
 
+#### The XA transactions of the source
+
+An **XA transaction** is spread over the binlog: the rows are written by its branch (`XA START` …
+`XA END`) and the transaction itself is committed (or rolled back) by a later statement (`XA COMMIT
+` / `XA ROLLBACK`). The capture reads it as one transaction, with a buffer of its own for every
+identifier (`XID`):
+
+- the rows of a transaction are published when it is **committed** — the commit publishes them in a
+  batch of their own, never mixed with the rows of another transaction;
+- the rows of a transaction that is **rolled back** are dropped: they never reach the downstream, the
+  target does not end up with rows the source does not have;
+- the `XA PREPARE` publishes nothing: the transaction is not committed yet.
+
+The rows of a transaction that is prepared but not committed yet are still in the binlog of the
+source, so the position does not move past it: after a reconnect the transaction is read again
+and the rows are published when its commit arrives.
+
 ### The logs
 
 Both applications log with `java.util.logging` (the default level is `INFO`). The lines an

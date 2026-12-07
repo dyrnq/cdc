@@ -3,6 +3,7 @@ package com.dyrnq.cdc.mysql;
 import java.io.Serializable;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ import com.github.shyiko.mysql.binlog.event.RotateEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.UpdateRowsEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
+import com.github.shyiko.mysql.binlog.event.XAPrepareEventData;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 
 /**
@@ -34,6 +36,11 @@ import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
  * <ul>
  *     <li>recognize the transaction boundaries (GTID / BEGIN to XID / COMMIT) and flush the
  *         records of a transaction as a whole;</li>
+ *     <li><b>the XA transactions</b>: an XA transaction is spread over the binlog (the rows of
+ *         it are written by its branch, it is committed by a later statement). Its rows wait in
+ *         a buffer of their own until it is committed, and they are thrown away when it is
+ *         rolled back: a rolled back row never reaches the downstream, and the rows of two XA
+ *         transactions (or of an XA transaction and of a plain one) are never mixed;</li>
  *     <li>recognize a DDL, produce an {@code op=4} record and invalidate the schema cache of the
  *         corresponding table;</li>
  *     <li><b>schema guard</b>: when the columns of the TABLE_MAP are not the columns of the table
@@ -135,6 +142,23 @@ public class BinlogEventRouter {
 
     private volatile long txStartPosition;
 
+    /**
+     * The XA transactions that are not committed yet, by their identity.
+     *
+     * <p>An XA transaction is spread over the binlog: the rows of it are written by its branch
+     * and it is committed (or rolled back) by a later statement. The rows wait in the buffer of
+     * the transaction until then, so that a transaction that is rolled back never reaches the
+     * downstream, and so that the rows of two XA transactions are never mixed.
+     */
+    private final Map<String, XaTransaction> xaTransactions = new LinkedHashMap<>();
+
+    /**
+     * The identity of the XA transaction whose branch is being written.
+     *
+     * <p>It is empty when the rows that come belong to a plain transaction.
+     */
+    private volatile String currentXaKey = "";
+
     public BinlogEventRouter(MySqlSourceConfig config, TableMapRegistry tableMaps, TableSchemaCache schemaCache) {
         this.config = config;
         this.tableMaps = tableMaps;
@@ -197,6 +221,9 @@ public class BinlogEventRouter {
                 case XID:
                     out.addAll(commitTransaction());
                     break;
+                case XA_PREPARE:
+                    handleXaPrepare((XAPrepareEventData) data);
+                    break;
                 case WRITE_ROWS:
                 case EXT_WRITE_ROWS:
                     handleWrite((WriteRowsEventData) data, header, ts, out);
@@ -220,20 +247,20 @@ public class BinlogEventRouter {
             // The rows of this event cannot be decoded: the transaction is not complete, so the
             // records that were decoded until now are dropped. The position does not move (the
             // line below is not reached), so the transaction is read again from its beginning.
-            tx.reset();
+            resetBuffers();
             throw e;
         } catch (CompressedTransactionException e) {
             // The transaction is not complete either: the records that were decoded until now are
             // dropped, and the position does not move (the line below is not reached), so the
             // transaction is read again from its beginning.
-            tx.reset();
+            resetBuffers();
             throw e;
         } catch (TransactionTooLargeException e) {
             // The transaction does not fit in the memory of the capture: the records that were
             // decoded until now are dropped, and the position does not move (the line below is
             // not reached), so the transaction is read again from its beginning - as long as it
             // does not fit, it is not consumed.
-            tx.reset();
+            resetBuffers();
             throw e;
         }
 
@@ -248,6 +275,13 @@ public class BinlogEventRouter {
             return;
         }
         String trimmed = sql.trim();
+        // The XA statements come first: they are the boundaries of an XA transaction, and they
+        // are not the boundaries of a plain transaction
+        XaCommand xa = XaCommand.parse(trimmed);
+        if (xa != null) {
+            handleXa(xa, header, out);
+            return;
+        }
         if ("BEGIN".equalsIgnoreCase(trimmed)) {
             // Transaction start point: MySQL writes QUERY("BEGIN") for all row transactions
             markTxStart(header);
@@ -310,6 +344,188 @@ public class BinlogEventRouter {
         // invalidated, otherwise the rows are silently misaligned
         if (!db.isEmpty() && !table.isEmpty()) {
             schemaCache.invalidate(db, table);
+        }
+    }
+
+    /**
+     * Handles an XA statement of the binlog.
+     *
+     * <p>The rows of an XA transaction are not published when they are written: they wait in the
+     * buffer of the transaction until it is committed ({@code XA COMMIT}), and they are thrown
+     * away when it is rolled back ({@code XA ROLLBACK}). Every XA transaction has its own
+     * buffer, so the rows of two XA transactions are never mixed, and the rows of an XA
+     * transaction are never mixed with the rows of a plain transaction.
+     *
+     * @param command the statement
+     * @param header  the header of the event that carries it
+     * @param out     the records the statement produces
+     */
+    private void handleXa(XaCommand command, EventHeaderV4 header, List<CdcRecord> out) {
+        switch (command.verb()) {
+            case START:
+                startXa(command, header);
+                break;
+            case END:
+                endXa(command);
+                break;
+            case PREPARE:
+                prepareXa(command.key());
+                break;
+            case COMMIT:
+                commitXa(command.key(), out);
+                break;
+            case ROLLBACK:
+                rollbackXa(command.key());
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Opens an XA transaction: the rows that follow belong to it.
+     *
+     * @param command the statement
+     * @param header  the header of the event that carries it
+     */
+    private void startXa(XaCommand command, EventHeaderV4 header) {
+        XaTransaction xa = new XaTransaction(command.key(), config.getMaxTransactionBytes());
+        // The transaction starts at the event that carries its GTID: the marker of the plain
+        // transaction points at it. The XA START itself is the fallback when there is none.
+        long position = txStartPosition > 0 ? txStartPosition : header.getPosition();
+        String file = txStartFile != null ? txStartFile : currentFile();
+        xa.start(file, position, currentGtid);
+        xaTransactions.put(command.key(), xa);
+        currentXaKey = command.key();
+        // The rows of the XA transaction are not the rows of the plain transaction: the marker of
+        // the plain transaction is released, the XA transaction has its own.
+        txStartFile = null;
+        txStartPosition = 0;
+        LOG.info("the XA transaction " + command.key() + " starts");
+    }
+
+    /**
+     * Ends the branch of an XA transaction: the rows of it are all written.
+     *
+     * @param command the statement
+     */
+    private void endXa(XaCommand command) {
+        if (command.key().equals(currentXaKey)) {
+            // The branch is over: the rows that come next belong to another transaction (the
+            // events of a transaction are written one after the other, but the transactions
+            // themselves are not).
+            currentXaKey = "";
+        }
+    }
+
+    /**
+     * Marks an XA transaction as prepared.
+     *
+     * <p>The rows of the transaction are not published: the transaction is not committed yet. The
+     * GTID of the transaction that carries the prepare is not executed either: the transaction
+     * has to be read again after a reconnect, otherwise its rows would be lost.
+     *
+     * @param key the identity of the transaction
+     */
+    private void prepareXa(String key) {
+        XaTransaction xa = xaTransactions.get(key);
+        if (xa == null) {
+            LOG.warning("the XA transaction " + key + " is prepared but the capture did not read its rows");
+            return;
+        }
+        xa.prepared(pendingGtid);
+        // The transaction that carries the prepare is over, but its GTID is not executed: the
+        // transaction is not complete until it is committed.
+        pendingGtid = "";
+    }
+
+    /**
+     * Commits an XA transaction: its rows are published.
+     *
+     * @param key the identity of the transaction
+     * @param out the records the transaction produces
+     */
+    private void commitXa(String key, List<CdcRecord> out) {
+        XaTransaction xa = xaTransactions.remove(key);
+        if (xa == null) {
+            LOG.warning("the XA transaction " + key + " is committed but the capture did not read its rows:"
+                    + " they are lost");
+        } else {
+            int rows = xa.assembler().pendingCount();
+            out.addAll(xa.assembler().commit());
+            // The transaction is complete: the GTID of the transaction that carried the prepare
+            // is executed now, so that the server does not send it again.
+            if (!xa.prepareGtid().isEmpty()) {
+                executedGtids.add(xa.prepareGtid());
+            }
+            LOG.info("the XA transaction " + key + " is committed: " + rows + " rows");
+        }
+        commitXaStatement();
+    }
+
+    /**
+     * Rolls an XA transaction back: its rows are thrown away.
+     *
+     * @param key the identity of the transaction
+     */
+    private void rollbackXa(String key) {
+        XaTransaction xa = xaTransactions.remove(key);
+        if (xa == null) {
+            LOG.warning("the XA transaction " + key + " is rolled back but the capture did not read it");
+        } else {
+            // The rows of a rolled back transaction never reach the downstream
+            int rows = xa.assembler().pendingCount();
+            xa.assembler().rollback();
+            // The transaction is over: the GTID of the transaction that carried the prepare is
+            // executed now, so that the server does not send it again.
+            if (!xa.prepareGtid().isEmpty()) {
+                executedGtids.add(xa.prepareGtid());
+            }
+            LOG.info("the XA transaction " + key + " is rolled back: " + rows + " rows dropped");
+        }
+        commitXaStatement();
+    }
+
+    /**
+     * The transaction that carries an {@code XA COMMIT} or an {@code XA ROLLBACK} is committed by
+     * the statement itself: there is no {@code XID} event after it.
+     *
+     * <p>Its GTID is executed, and the marker of its beginning is forgotten.
+     */
+    private void commitXaStatement() {
+        if (!pendingGtid.isEmpty()) {
+            executedGtids.add(pendingGtid);
+        }
+        closeTransaction();
+    }
+
+    /**
+     * Handles the {@code XA PREPARE} event of the binlog.
+     *
+     * <p>The event marks the transaction as prepared: its rows are not published, they wait for
+     * the commit that comes later (or they are thrown away when the transaction is rolled
+     * back).
+     *
+     * @param data the data of the event
+     */
+    private void handleXaPrepare(XAPrepareEventData data) {
+        byte[] raw = data.getData() == null ? new byte[0] : data.getData();
+        int gtridLength = Math.min(Math.max(data.getGtridLength(), 0), raw.length);
+        int bqualLength = Math.min(Math.max(data.getBqualLength(), 0), raw.length - gtridLength);
+        byte[] gtrid = Arrays.copyOfRange(raw, 0, gtridLength);
+        byte[] bqual = Arrays.copyOfRange(raw, gtridLength, gtridLength + bqualLength);
+        prepareXa(XaCommand.xidKey(data.getFormatID(), gtrid, bqual));
+    }
+
+    /**
+     * Drops the records that were read until now: the transaction is not complete, so it is
+     * read again from its beginning.
+     */
+    private void resetBuffers() {
+        tx.reset();
+        XaTransaction xa = xaTransactions.get(currentXaKey);
+        if (xa != null) {
+            xa.assembler().reset();
         }
     }
 
@@ -493,8 +709,28 @@ public class BinlogEventRouter {
         // key) travels in the header - the sink needs it to create the table of the destination
         // and to address a row by the names of its primary key columns
         record.setSchema(schema.toSchemaInfo());
-        record.setGtid(tx.gtid().isEmpty() ? currentGtid : tx.gtid());
         record.setTs(ts);
+
+        if (!currentXaKey.isEmpty()) {
+            // The row belongs to an XA transaction: it waits in the buffer of that transaction
+            // until the transaction is committed (or it is thrown away when it is rolled back).
+            XaTransaction xa = xaTransactions.get(currentXaKey);
+            if (xa == null) {
+                // The capture does not know the transaction (it started in the middle of it):
+                // the row cannot be published on its own, it belongs to a transaction that is
+                // not complete.
+                LOG.warning("the row of " + db + "." + table + " belongs to the XA transaction " + currentXaKey
+                        + " that the capture did not read: it is not published");
+                return;
+            }
+            record.setGtid(xa.gtid().isEmpty() ? currentGtid : xa.gtid());
+            record.setOffset(new BinlogOffset(binlogFile, header.getPosition(), record.getGtid(), ts));
+            recordCount.incrementAndGet();
+            xa.assembler().add(record);
+            return;
+        }
+
+        record.setGtid(tx.gtid().isEmpty() ? currentGtid : tx.gtid());
         record.setOffset(new BinlogOffset(binlogFile, header.getPosition(), record.getGtid(), ts));
 
         recordCount.incrementAndGet();
@@ -734,6 +970,21 @@ public class BinlogEventRouter {
     }
 
     /**
+     * The file of the binlog that is read.
+     *
+     * <p>The name of the file is only known after the first ROTATE event: the one of the
+     * configuration is the right one until then.
+     *
+     * @return the name of the file
+     */
+    private String currentFile() {
+        if (binlogFile != null && !binlogFile.isBlank()) {
+            return binlogFile;
+        }
+        return config.getBinlogFilename();
+    }
+
+    /**
      * @return the current position (the position of the next event)
      */
     public long lastPosition() {
@@ -791,7 +1042,31 @@ public class BinlogEventRouter {
             file = config.getBinlogFilename();
         }
         long position = txStartPosition > 0 ? txStartPosition : lastPosition;
+        // An XA transaction that is not committed yet must not be skipped: its rows are in the
+        // binlog of a transaction that the server does not send again (its GTID is not
+        // executed), so the capture goes back to the beginning of the XA transaction.
+        for (XaTransaction xa : xaTransactions.values()) {
+            if (xa.file() == null) {
+                continue;
+            }
+            if (isBefore(xa.file(), xa.position(), file, position)) {
+                file = xa.file();
+                position = xa.position();
+            }
+        }
         return new BinlogOffset(file, position, executedGtidSet(), lastEventTs);
+    }
+
+    /**
+     * @return whether a position of a file is before another one
+     */
+    private static boolean isBefore(String file, long position, String otherFile, long otherPosition) {
+        if (file.equals(otherFile)) {
+            return position < otherPosition;
+        }
+        // the names of the files of the binlog are padded, so their order is the order of the
+        // files themselves
+        return file.compareTo(otherFile) < 0;
     }
 
     /**
@@ -805,6 +1080,11 @@ public class BinlogEventRouter {
             tx.reset();
         }
         pendingGtid = "";
+        // The XA transactions are read again from their beginning: the rows of a transaction
+        // that is not committed yet are in the binlog of a transaction that the server sends
+        // again.
+        xaTransactions.clear();
+        currentXaKey = "";
     }
 
     /**
