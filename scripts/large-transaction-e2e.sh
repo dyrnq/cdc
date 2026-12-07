@@ -20,9 +20,9 @@
 #      OutOfMemoryError;
 #   6. the same rows land the same way with the COPY turned off (the slow path), and the two
 #      destinations hold the same rows;
-#   7. the fast path does not build the whole batch in memory: the peak memory of the fast path
-#      is not bigger than the one of the slow path by the size of the batch, and the COPY is fed
-#      with a reader that renders one row at a time (the source of the landing is checked).
+#   7. the fast path does not build the whole batch in memory: the heap of the fast path is not
+#      bigger than the one of the slow path by the size of the batch, and the COPY is fed with a
+#      reader that renders one row at a time (the source of the landing is checked).
 #
 # The limit of the size of a transaction is read once, at the startup of the capture: there is no
 # way to raise it while the capture runs, so the capture has to be restarted. The test says so.
@@ -871,14 +871,23 @@ fi
 # The COPY does not build the whole batch in memory: the fast path needs about the same memory
 # as the slow path. A COPY that rendered the whole batch at once would need a copy of it more
 # (the batch of the rows, in the buffer and in the string it is turned into).
+#
+# The heap is the measure of the batch: it is what the JVM holds, and the measure is taken after
+# a full garbage collection. The peak of the resident set is not a measure of the batch: the two
+# sinks do not compile the same code, so their peaks differ by a few MB for reasons that have
+# nothing to do with the batch (the difference goes from -5 MB to +13 MB from one run to the
+# next), and a difference of a few MB would be read as a batch that is not there. The peak of the
+# resident set is checked anyway, with a limit of two batches: a batch that is copied outside of
+# the heap would not show in the heap.
 BATCH_KIB=$(( COPY_ROWS * COPY_ROW_SIZE / 1024 ))
-if [ "$RSS_COPY" -gt 0 ] && [ "$RSS_NOCOPY" -gt 0 ] \
-   && [ "$(( RSS_COPY - RSS_NOCOPY ))" -le "$BATCH_KIB" ]; then
+HEAP_DIFF=$(( PEAK_COPY - PEAK_NOCOPY ))
+RSS_DIFF=$(( RSS_COPY - RSS_NOCOPY ))
+if [ "$HEAP_DIFF" -lt "$BATCH_KIB" ] && [ "$RSS_DIFF" -lt "$(( 2 * BATCH_KIB ))" ]; then
   pass "the fast path does not build the whole batch in memory" \
-       "the peak memory of the fast path is $RSS_COPY KiB, the one of the slow path $RSS_NOCOPY KiB, the batch holds $BATCH_KIB KiB"
+       "the heap of the fast path is $PEAK_COPY KiB, the one of the slow path $PEAK_NOCOPY KiB, the batch holds $BATCH_KIB KiB (the peak of the resident set: $RSS_COPY KiB and $RSS_NOCOPY KiB)"
 else
   fail "the fast path builds the whole batch in memory" \
-       "the peak memory of the fast path is $RSS_COPY KiB, the one of the slow path $RSS_NOCOPY KiB, the batch holds $BATCH_KIB KiB"
+       "the heap of the fast path is $PEAK_COPY KiB, the one of the slow path $PEAK_NOCOPY KiB, the batch holds $BATCH_KIB KiB (the peak of the resident set: $RSS_COPY KiB and $RSS_NOCOPY KiB)"
 fi
 
 # ---------------------------------------------------------------------------

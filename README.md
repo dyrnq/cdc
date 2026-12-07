@@ -3567,7 +3567,8 @@ capture reads the transaction again by itself once the limit is raised — the r
 the offset moves past the transaction. It checks the landing as well: a batch of 200 rows of 64 KiB
 lands in PostgreSQL with the COPY and with the COPY turned off, the two destinations hold the same
 rows, the sink does not die with a heap of 64 MiB, and the fast path does not build the whole batch
-in memory (the peak memory of the two paths is compared, and the reader of the COPY is checked too).
+in memory (the heap of the two paths is compared, the peak of their resident set too, and the
+reader of the COPY is checked).
 
 The end-to-end verification of the **type matrix** (a JSON document, an ENUM, a SET, a BLOB and a
 BIT) is a script too:
