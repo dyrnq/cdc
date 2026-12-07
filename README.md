@@ -1059,6 +1059,13 @@ fenced out leader stays fenced out. The check and the write are one operation in
 subquery in the `UPDATE` of MySQL, a Lua script in Redis, a transaction in ZooKeeper), so a leader
 that has been replaced cannot slip in between them.
 
+The condition of the write has to be something that **cannot be reused**. In MySQL and in Redis it
+is the epoch of the record of the term, which only grows. In ZooKeeper it is the version of the
+znode of the token, and a version can be reused: the version of the data of a znode that was
+deleted and created again starts over at zero, so a leader that was replaced would pass the check
+again. The term therefore has an identity of its own there (see
+[the ZooKeeper alternative](#the-zookeeper-alternative)).
+
 The token only grows. It is bumped by an atomic increment (a `SELECT ... FOR UPDATE` in a
 transaction, an `INCR` in a Lua script, a compare-and-set in ZooKeeper), so two candidates that try
 to take over at the same time cannot both get the same token. When the record of the term is
@@ -1132,11 +1139,31 @@ cdc:
   restore of the offset does not move it.
 
 ```text
-  /cdc/10.0.0.9:3306/election/c-0000000001     the leader (ephemeral)
-  /cdc/10.0.0.9:3306/election/c-0000000002     a standby (ephemeral)
-  /cdc/10.0.0.9:3306/offset                    {"epoch":7,"file":"mysql-bin.000004","position":25969}
-  /cdc/10.0.0.9:3306/offset-term               7   (the fencing token)
+  /cdc/10.0.0.9:3306/election/c-0000000001       the leader (ephemeral)
+  /cdc/10.0.0.9:3306/election/c-0000000002       a standby (ephemeral)
+  /cdc/10.0.0.9:3306/offset                      {"epoch":7,"file":"mysql-bin.000004","position":25969}
+  /cdc/10.0.0.9:3306/offset-term                 7   (the fencing token)
+  /cdc/10.0.0.9:3306/offset-term/id-3f9c…        7   (the identity of the term)
 ```
+
+**The term has an identity of its own.** The version of the znode of the token is not enough on its
+own: the version of the data of a znode that was deleted and created again starts over at zero, so
+a leader that was replaced would pass the check again and would overwrite the offset of the leader
+that replaced it (the ABA problem). Every term therefore gets an **identity** — a token that is
+never reused, in a znode under the znode of the token. The identity of a term is removed when
+another term is taken, in the very transaction that bumps the token, and the check of the identity
+is part of the transaction that writes the offset: a leader whose identity is gone is fenced out,
+whatever the version of the znode of the token is.
+
+**A deployment that ran the previous version keeps working.** The znode of the token of such a
+deployment holds no identity: the version that comes next takes the term above the epoch of the
+offset (the token does not go back) and writes the identity of the term it takes. Nothing has to be
+migrated by hand.
+
+**The znode of the token holds the identities of the terms.** Deleting it by hand has to delete its
+children as well (`deleteall /cdc/10.0.0.9:3306/offset-term` instead of `delete`), and the
+deletion is what fences the leader that was holding the term out: it loses its identity and its
+writes are refused.
 
 **The nodes are protected** by the ACL of the backend: with a credential (`username` / `auth`), the
 znode of the offset and the znodes of the election belong to the user of that credential — and the

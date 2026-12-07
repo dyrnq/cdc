@@ -6,13 +6,19 @@ package com.dyrnq.cdc.ha.zookeeper;
  * <p>Two trees are used:
  *
  * <pre>{@code
- * /cdc/<sourceId>/offset          the shared offset (a persistent znode)
- * /cdc/<sourceId>/offset-term     the token of the leadership (a persistent znode)
- * /cdc-capture:<host>:<port>/    the candidates of the election (ephemeral sequential znodes)
+ * /cdc/<sourceId>/offset                 the shared offset (a persistent znode)
+ * /cdc/<sourceId>/offset-term            the token of the leadership (a persistent znode)
+ * /cdc/<sourceId>/offset-term/id-<token> the identity of the term (a persistent znode)
+ * /cdc-capture:<host>:<port>/           the candidates of the election (ephemeral sequential znodes)
  * }</pre>
  *
  * <p>The token of the leadership is a znode of its own, so that it does not travel with the backup
  * of the offset.
+ *
+ * <p>The identity of the term is a child of the znode of the token: it is a token that is never
+ * reused, and it is part of the condition of the write of the offset. The version of the data of
+ * the znode of the token is not enough on its own, because the version of a znode that was deleted
+ * and created again starts over at zero.
  *
  * <p>The path of the offset node is an option of the offset storage, the root of the election is
  * the name of the lock (the contract level name of the resource that is competed for: the name of

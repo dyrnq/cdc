@@ -80,8 +80,9 @@ class ZkOffsetStoreTest {
         }
         try {
             // The token of the leadership has to go as well: a token that is left behind would
-            // make the next test look like a storage that has been reset.
-            admin.delete().forPath(termPath());
+            // make the next test look like a storage that has been reset. The identity of the
+            // term lives under it, so the children go with it.
+            admin.delete().deletingChildrenIfNeeded().forPath(termPath());
         } catch (org.apache.zookeeper.KeeperException.NoNodeException e) {
             // there was nothing to remove
         }

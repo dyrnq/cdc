@@ -135,6 +135,29 @@ class ZkAclIntegrationTest {
     }
 
     @Test
+    @DisplayName("the identity of the term belongs to the user of the credential")
+    void theIdentityOfTheTermIsProtected() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");
+
+        try (ZkOffsetStore store = store()) {
+            store.beginTerm();
+
+            try (CuratorFramework owner = owner()) {
+                String term = ZkPaths.termPath(OFFSET_PATH);
+                List<String> children = owner.getChildren().forPath(term);
+                assertEquals(1, children.size(), "the identity of the term is not there: " + children);
+                List<ACL> acl = owner.getACL().forPath(term + "/" + children.get(0));
+                assertEquals(1, acl.size(), "the node holds more than one entry: " + acl);
+                assertEquals("digest", acl.get(0).getId().getScheme());
+                assertTrue(
+                        acl.get(0).getId().getId().startsWith(USER + ":"),
+                        "the identity of the term does not belong to the user of the credential: " + acl.get(0));
+                assertEquals(ZooDefs.Perms.ALL, acl.get(0).getPerms());
+            }
+        }
+    }
+
+    @Test
     @DisplayName("the parents of the node are protected as well")
     void theParentsAreProtected() throws Exception {
         Assumptions.assumeTrue(admin != null, "the local ZooKeeper is unavailable, skipping");

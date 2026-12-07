@@ -1,7 +1,9 @@
 package com.dyrnq.cdc.ha.zookeeper.offset;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.apache.curator.framework.CuratorFramework;
@@ -55,6 +57,25 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * more, so it does not write an offset and says what has to be repaired (see
  * {@link OffsetStoreResetException}).
  *
+ * <p><b>The identity of the term</b>: the version of the data of the znode of the token is the
+ * condition of the write of the offset, but it is a condition that <b>can be reused</b>: the
+ * version of the data of a znode that was deleted and created again starts over at zero, so a
+ * leader that was replaced passes the check again and overwrites the offset of the leader that
+ * replaced it (the ABA problem). The version is therefore not the whole condition: every term
+ * also has an <b>identity of its own</b>, a token that is not reused, and the identity lives in a
+ * znode of its own under the znode of the token:
+ *
+ * <pre>{@code
+ * /cdc/10.0.0.9:3306/offset-term            7              (the token)
+ * /cdc/10.0.0.9:3306/offset-term/id-<token> 7              (the identity of the term)
+ * }</pre>
+ *
+ * <p>The identity of a term is removed when another term is taken, in the same transaction that
+ * bumps the token. A leader that has been replaced therefore loses its identity at the very
+ * moment the leader that replaced it takes the term, and the check of the identity is part of the
+ * transaction that writes the offset: the write of a leader whose identity is gone is refused,
+ * whatever the version of the znode of the token is.
+ *
  * <p><b>The compare-and-set</b>: the version of the data of a znode ({@code dataVersion}) is
  * incremented on every write and it can be used as a condition of a write. It is the counterpart
  * of the {@code UPDATE ... WHERE epoch = ?} of the MySQL storage:
@@ -65,8 +86,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *         meantime the write is rejected by the server and the term is started again with the
  *         fresh state;</li>
  *     <li>{@link #save(BinlogOffset)} writes the offset with the version of the znode of the
- *         offset and checks the version of the znode of the token <b>in the same transaction</b>:
- *         a leader that has been replaced cannot slip in between the check and the write.</li>
+ *         offset and checks the version of the znode of the token <b>and the identity of the
+ *         term</b> <b>in the same transaction</b>: a leader that has been replaced cannot slip in
+ *         between the check and the write.</li>
  * </ul>
  *
  * <p>Because the epoch is only bumped by a successful compare-and-set, it grows monotonically and
@@ -92,6 +114,15 @@ public class ZkOffsetStore implements OffsetStore {
      * How often a compare-and-set is retried before it is given up.
      */
     private static final int MAX_CAS_ATTEMPTS = 5;
+
+    /**
+     * The prefix of the name of the znode that holds the identity of a term.
+     *
+     * <p>The znode is a child of the znode of the token, and its name holds a token that is not
+     * reused. The prefix tells the identities of the terms apart from anything else that may
+     * live under the znode of the token.
+     */
+    private static final String IDENTITY_PREFIX = "id-";
 
     private final CuratorFramework client;
 
@@ -133,6 +164,16 @@ public class ZkOffsetStore implements OffsetStore {
      * cannot write any more.
      */
     private volatile int termVersion = -1;
+
+    /**
+     * The znode that holds the identity of the term of this process.
+     *
+     * <p>It is a child of the znode of the token, and it is removed when another term is taken.
+     * The check of its presence is the condition of the write of the offset: the version of the
+     * znode of the token is not enough, because the version of a znode that was deleted and
+     * created again starts over (the ABA problem).
+     */
+    private volatile String identity;
 
     public ZkOffsetStore(CuratorFramework client, String offsetPath, String sourceId, List<ACL> acl) {
         this(client, offsetPath, sourceId, acl, "");
@@ -234,9 +275,13 @@ public class ZkOffsetStore implements OffsetStore {
                     offset.getGtid() == null ? "" : offset.getGtid(),
                     offset.getEventTs());
             try {
-                // The check of the token and the write of the offset are one transaction: the
-                // leader that has been replaced cannot slip in between them.
+                // The check of the identity of the term, the check of the token and the write of
+                // the offset are one transaction: the leader that has been replaced cannot slip
+                // in between them.
                 client.inTransaction()
+                        .check()
+                        .forPath(identity)
+                        .and()
                         .check()
                         .withVersion(termVersion)
                         .forPath(termPath)
@@ -248,8 +293,15 @@ public class ZkOffsetStore implements OffsetStore {
                         .commit();
                 return;
             } catch (KeeperException.NoNodeException e) {
-                // The znode of the token or the znode of the offset is gone: the storage has been
-                // reset.
+                // A node of the transaction is gone. The identity of the term is the one that
+                // tells a takeover from a reset: when it is gone, another term has taken over
+                // and this process is fenced out.
+                if (!identityExists()) {
+                    throw new OffsetFencedException("The offset write was rejected: the term " + epoch + " of "
+                            + sourceId + " is not the current one any more (the identity of the term is gone), the"
+                            + " leadership has been taken over");
+                }
+                // The znode of the offset is gone: the storage has been reset.
                 throw resetException();
             } catch (KeeperException.BadVersionException e) {
                 // The token has moved on (the writer has been fenced), or the znode of the offset
@@ -376,6 +428,10 @@ public class ZkOffsetStore implements OffsetStore {
                 current = stored.epoch;
             }
             long next = current + 1;
+            // The identity of the term: a token that is not reused. It is the condition that
+            // fences a leader that was replaced when the znode of the token was deleted and
+            // created again: the version of the data of that znode starts over in that case.
+            String identityOfTerm = identityOf(newToken());
             // Whether the token is created by this attempt: the token does not exist yet, so the
             // only node that can be gone is the candidate node of the election.
             boolean creating = false;
@@ -385,69 +441,60 @@ public class ZkOffsetStore implements OffsetStore {
                     createOffsetNode();
                 }
                 Stat written = new Stat();
+                CuratorTransaction ops = client.inTransaction();
+                if (lock != null) {
+                    // The check of the lock and the bump of the token are one transaction: a
+                    // process that has lost the leadership does not bump the token, so it
+                    // cannot push the token above the one of the leader that replaced it.
+                    ops.check().forPath(lock.key()).and();
+                }
+                CuratorTransactionFinal tail;
                 if (termData == null) {
                     creating = true;
-                    if (lock == null) {
-                        client.create()
-                                .creatingParentsIfNeeded()
-                                .storingStatIn(written)
-                                .forPath(termPath, writeTerm(next));
-                    } else {
-                        // The check of the lock and the creation of the token are one transaction:
-                        // a process that has lost the leadership does not create the token.
-                        client.inTransaction()
-                                .check()
-                                .forPath(lock.key())
-                                .and()
-                                .create()
-                                .forPath(termPath, writeTerm(next))
-                                .and()
-                                .commit();
-                        written.setVersion(0);
+                    // The token and the identity of the term are created in one transaction: a
+                    // leader whose identity is not there cannot write an offset.
+                    tail = ops.create().forPath(termPath, writeTerm(next)).and();
+                    written.setVersion(0);
+                } else {
+                    // The bump of the token is a compare-and-set: two candidates that try to take
+                    // over at the same time cannot both win.
+                    tail = ops.setData()
+                            .withVersion(termStat.getVersion())
+                            .forPath(termPath, writeTerm(next))
+                            .and();
+                    written.setVersion(termStat.getVersion() + 1);
+                    // The identities of the terms that came before are removed: a leader that has
+                    // been replaced loses its identity in the very transaction that takes the
+                    // term away from it.
+                    for (String child : identities()) {
+                        tail = tail.delete().forPath(termPath + "/" + child).and();
                     }
+                }
+                tail = tail.create()
+                        .forPath(identityOfTerm, writeIdentity(next))
+                        .and();
+                if (stored != null) {
+                    // The epoch of the payload says which term owns the offset. It fences the
+                    // replicas that run the previous version of the capture.
+                    ZkOffset payload = new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
+                    tail = tail.setData()
+                            .withVersion(offsetStat.getVersion())
+                            .forPath(offsetPath, write(payload))
+                            .and();
+                }
+                tail.commit();
+                if (creating) {
                     // The node was just created: this is the moment where the backend can tell
                     // that the ensemble accepted the identity of the client and applied the ACL.
                     ZkAcls.verify(client, termPath, acl);
                 } else {
-                    if (lock == null) {
-                        written = client.setData()
-                                .withVersion(termStat.getVersion())
-                                .forPath(termPath, writeTerm(next));
-                    } else {
-                        // The check of the lock and the bump of the token are one transaction: a
-                        // process that has lost the leadership does not bump the token, so it
-                        // cannot push the token above the one of the leader that replaced it.
-                        CuratorTransaction ops = client.inTransaction();
-                        ops.check().forPath(lock.key()).and();
-                        CuratorTransactionFinal tail = ops.setData()
-                                .withVersion(termStat.getVersion())
-                                .forPath(termPath, writeTerm(next))
-                                .and();
-                        if (stored != null) {
-                            // The epoch of the payload says which term owns the offset. It fences
-                            // the replicas that run the previous version of the capture.
-                            ZkOffset payload =
-                                    new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
-                            tail = tail.setData()
-                                    .withVersion(offsetStat.getVersion())
-                                    .forPath(offsetPath, write(payload))
-                                    .and();
-                        }
-                        tail.commit();
-                        written.setVersion(termStat.getVersion() + 1);
-                    }
                     // The node was created by a previous run: it keeps the ACL it was created
                     // with, so it can be more permissive than the one of the backend.
                     ZkAcls.checkPermissive(client, termPath, acl);
                 }
                 this.termVersion = written.getVersion();
                 this.epoch = next;
-                if (stored != null && lock == null) {
-                    // The epoch of the payload says which term owns the offset. It fences the
-                    // replicas that run the previous version of the capture.
-                    ZkOffset payload = new ZkOffset(next, stored.file, stored.position, stored.gtid, stored.eventTs);
-                    client.setData().withVersion(offsetStat.getVersion()).forPath(offsetPath, write(payload));
-                }
+                this.identity = identityOfTerm;
                 LOG.info("New leadership term: source=" + sourceId + " epoch=" + next + " node=" + offsetPath + " term="
                         + termPath);
                 ZkAcls.checkParents(client, offsetPath, acl);
@@ -489,6 +536,65 @@ public class ZkOffsetStore implements OffsetStore {
             return client.checkExists().forPath(termPath) != null;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * A token that is not reused.
+     *
+     * <p>It is the name of the znode that holds the identity of a term. It has to be unique for
+     * every term of every source: a token that was used before would give the write right back to
+     * a leader that was fenced out.
+     *
+     * @return the token
+     */
+    private String newToken() {
+        return UUID.randomUUID().toString();
+    }
+
+    /**
+     * The znode that holds the identity of a term.
+     *
+     * @param token the token of the term
+     * @return the path of the znode
+     */
+    private String identityOf(String token) {
+        return termPath + "/" + IDENTITY_PREFIX + token;
+    }
+
+    /**
+     * The identities of the terms that are stored under the znode of the token.
+     *
+     * @return the names of the children that hold an identity
+     */
+    private List<String> identities() {
+        try {
+            List<String> children = client.getChildren().forPath(termPath);
+            List<String> found = new ArrayList<>();
+            for (String child : children) {
+                if (child.startsWith(IDENTITY_PREFIX)) {
+                    found.add(child);
+                }
+            }
+            return found;
+        } catch (KeeperException.NoNodeException e) {
+            // the znode of the token is gone: there is no identity left
+            return List.of();
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "Failed to read the identities of the terms of " + sourceId + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * @return whether the identity of the term of this process is still there
+     */
+    private boolean identityExists() {
+        try {
+            return client.checkExists().forPath(identity) != null;
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "Failed to check the identity of the term of " + sourceId + ": " + e.getMessage(), e);
         }
     }
 
@@ -619,6 +725,14 @@ public class ZkOffsetStore implements OffsetStore {
      * @return the payload of the znode of the token
      */
     private byte[] writeTerm(long epoch) {
+        return String.valueOf(epoch).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * @param epoch the epoch of the term
+     * @return the payload of the znode of the identity: the epoch of the term it belongs to
+     */
+    private byte[] writeIdentity(long epoch) {
         return String.valueOf(epoch).getBytes(StandardCharsets.UTF_8);
     }
 
