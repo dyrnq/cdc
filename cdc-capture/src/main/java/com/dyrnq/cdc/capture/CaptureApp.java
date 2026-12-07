@@ -5,6 +5,8 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.noear.solon.Solon;
 import org.noear.solon.SolonApp;
+import org.noear.solon.SolonProps;
+import org.noear.solon.core.util.MultiMap;
 import com.dyrnq.cdc.spi.log.CdcLog;
 
 /**
@@ -62,7 +64,18 @@ public class CaptureApp {
         app.block();
     }
 
-    private static void loadExternalConfig(SolonApp app) {
+    /**
+     * Loads the external configuration of the application: the file that the operator edits (the
+     * {@code conf/app.yml} of the distribution), whose path is given by the system property
+     * {@code cdc.config} or by the environment variable {@code CDC_CONFIG}.
+     *
+     * <p>The file is loaded on top of the configuration of the jar, so that the operator can
+     * change it without touching the jar. The arguments of the command line have the priority
+     * over the file: the load overwrites them, so they are put back afterwards.
+     *
+     * @param app the application
+     */
+    static void loadExternalConfig(SolonApp app) {
         String external = System.getProperty("cdc.config");
         if (external == null || external.isBlank()) {
             external = System.getenv("CDC_CONFIG");
@@ -71,7 +84,14 @@ public class CaptureApp {
             return;
         }
         try {
-            app.cfg().loadAdd(Paths.get(external).toAbsolutePath().toUri().toURL());
+            SolonProps cfg = app.cfg();
+            cfg.loadAdd(Paths.get(external).toAbsolutePath().toUri().toURL());
+            // The arguments of the command line have the priority over the file (see the
+            // javadoc of the class): the load above has overwritten them, so they are put back.
+            MultiMap<String> args = cfg.argx();
+            for (String key : args.keySet()) {
+                cfg.put(key, args.get(key));
+            }
         } catch (Exception e) {
             throw new IllegalStateException("Failed to load external configuration: " + external, e);
         }
