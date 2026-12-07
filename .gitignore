@@ -13,3 +13,6 @@ __pycache__/
 
 # Runtime data (the offset files)
 data/
+
+# The copies of the poms that the versions plugin leaves behind
+*.versionsBackup
