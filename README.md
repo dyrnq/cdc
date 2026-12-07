@@ -150,8 +150,8 @@ cdc-capture-0.1.0/
 Redis Streams, RocketMQ), the backends of the HA mode (a JDBC database, Redis, ZooKeeper) and the
 landings of the sink (a JDBC database, PostgreSQL, Elasticsearch). The configuration names the one
 that is used (`cdc.capture.mq.type`, `cdc.capture.offset-store`, `cdc.capture.ha.elector`,
-`cdc.sink.sink.type`), the others are simply not opened. The archive is big (about 157 MB for the
-capture and 138 MB for the sink, the RocketMQ client alone is 96 MB of it) — that is the price of
+`cdc.sink.sink.type`), the others are simply not opened. The archive is big (about 158 MB for the
+capture and 139 MB for the sink, the RocketMQ client alone is 100 MB of it) — that is the price of
 a distribution that needs nothing but a JRE.
 
 **The configuration is a file of its own**: `conf/app.yml` is loaded on top of the one in the jar,

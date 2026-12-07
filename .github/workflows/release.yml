@@ -128,10 +128,11 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "the release is already there, the assets are uploaded again"
             gh release upload "$GITHUB_REF_NAME" assets/* --clobber
-            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
           else
+            # The notes of the file are prepended to the notes that github generates from the
+            # commits of the release.
             gh release create "$GITHUB_REF_NAME" assets/* \
-              --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes --verify-tag --latest
+              --title "$GITHUB_REF_NAME" --notes "$(cat notes.md)" --generate-notes --verify-tag --latest
           fi
 
       - name: the release page

@@ -60,7 +60,7 @@ cdc:
 ```
 
 An add-on that is not used costs nothing but the space of its jar. The jars of the add-ons carry
-the libraries they need, so the directory is big: the RocketMQ one alone is about 96 MB.
+the libraries they need, so the directory is big: the RocketMQ one alone is about 100 MB.
 
 ## The requirements
 
