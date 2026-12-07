@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -77,6 +78,12 @@ public class SinkService implements LifecycleBean {
      * left behind are handed over to the other consumers (milliseconds).
      */
     private static final long MAINTAIN_INTERVAL_MS = 10_000L;
+
+    /**
+     * Interval for the warning about the empty subscription (milliseconds): the sink that
+     * receives nothing says it, so that it does not look alive.
+     */
+    private static final long NO_TOPIC_INTERVAL_MS = 60_000L;
 
     /**
      * The namespace of the options of the message queue.
@@ -217,6 +224,11 @@ public class SinkService implements LifecycleBean {
      * The moment the last progress line was written (epoch millis).
      */
     private volatile long lastProgressTs = System.currentTimeMillis();
+
+    /**
+     * The moment the last warning about the empty subscription was written (epoch millis).
+     */
+    private volatile long lastNoTopicTs = System.currentTimeMillis();
 
     /**
      * Solon hands the context over before {@link #start()} is called; the raw configuration is
@@ -446,6 +458,7 @@ public class SinkService implements LifecycleBean {
                 if (pending.isEmpty()) {
                     refreshTopics();
                     maintain();
+                    warnWhenNoTopic(NO_TOPIC_INTERVAL_MS);
                     List<MqMessage> batch = consumer.poll(Duration.ofMillis(config.pollTimeoutMs));
                     if (batch == null || batch.isEmpty()) {
                         continue;
@@ -792,6 +805,49 @@ public class SinkService implements LifecycleBean {
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to refresh the topics: " + e.getMessage());
         }
+    }
+
+    /**
+     * Warns when the sink subscribes to no topic at all.
+     *
+     * <p>The sink that receives nothing looks alive: it polls, it commits nothing and its progress
+     * line is the one of a sink that waits. The usual reason is that the two sides of the
+     * pipeline do not agree: the capture publishes to another queue (another type), to another
+     * broker (another instance) or in another environment (another namespace of the topics). The
+     * warning names the three, so that the operator checks them.
+     *
+     * <p>The warning is not an error: the queue may hold no topic because the capture has not
+     * published anything yet.
+     *
+     * <p>An implementation that resolves the pattern on the broker side (Kafka) does not know the
+     * topics it subscribed to: it never warns.
+     *
+     * @param intervalMs the interval between two warnings
+     */
+    void warnWhenNoTopic(long intervalMs) {
+        long now = System.currentTimeMillis();
+        if (now - lastNoTopicTs < intervalMs) {
+            return;
+        }
+        lastNoTopicTs = now;
+        if (consumer == null || polled.get() > 0) {
+            // something was polled: the subscription is not empty
+            return;
+        }
+        List<String> topics = config.mq.topics;
+        if (topics != null && !topics.isEmpty()) {
+            // the topics are listed: the subscription is explicit
+            return;
+        }
+        Collection<String> subscribed = consumer.subscribedTopics();
+        if (subscribed != null && !subscribed.isEmpty()) {
+            return;
+        }
+        LOG.warning("the sink subscribes to no topic: the queue holds no topic that matches the pattern "
+                + config.mq.topicPattern + ". The capture publishes the changes and this sink reads them"
+                + " back: the two must name the same queue (mq.type=" + config.mq.type + "), reach the same"
+                + " broker and have the same environment (mq.env=" + config.mq.env + "), otherwise nothing"
+                + " arrives here.");
     }
 
     /**

@@ -163,6 +163,11 @@ class SpiDiscoveryTest {
         // the types that the classpath holds
         assertTrue(message.contains("redis"), message);
         assertTrue(message.contains("kafka"), message);
+        // the two sides of the pipeline must agree
+        assertTrue(message.contains("the same queue"), message);
+        assertTrue(message.contains("the same broker"), message);
+        assertTrue(message.contains("cdc.capture.mq.env"), message);
+        assertTrue(message.contains("cdc.sink.mq.env"), message);
         // the add-ons are in the lib/ directory of the distribution: the guidance does not tell the
         // operator to put them there, it tells the operator to name the type
         assertFalse(message.contains("has to be put into the lib/"), message);

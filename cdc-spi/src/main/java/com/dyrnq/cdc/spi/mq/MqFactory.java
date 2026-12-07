@@ -80,6 +80,20 @@ public final class MqFactory {
     }
 
     /**
+     * The rule that the two sides of a pipeline share: the capture publishes the changes and the
+     * sink reads them back. They must name the same queue and reach the same broker, and their
+     * environment must be the same too: it decides the namespace of the topics.
+     *
+     * @return the rule
+     */
+    private static String agreementHint() {
+        return "The capture publishes the changes and the sink reads them back: the two must name the"
+                + " same queue (the same mq.type) and reach the same broker. The environment must be"
+                + " the same too (cdc.capture.mq.env / cdc.sink.mq.env): it decides the namespace of"
+                + " the topics (flink.<db>.<table> in PROD, flink.test.<db>.<table> in TEST).";
+    }
+
+    /**
      * The guidance that tells the operator what to do when the type of the message queue is not
      * set: it names the key that is empty, the two places where it can be set, and the types that
      * the classpath holds.
@@ -93,7 +107,10 @@ public final class MqFactory {
             return "No message queue is configured: the type of the message queue is required."
                     + " Set it in the configuration of the application (cdc.capture.mq.type for the"
                     + " capture, cdc.sink.mq.type for the sink) or on the command line"
-                    + " (--cdc.capture.mq.type=redis).\n" + classpathHint();
+                    + " (--cdc.capture.mq.type=redis).\n"
+                    + agreementHint()
+                    + "\n"
+                    + classpathHint();
         }
         String example = exampleType();
         StringBuilder sb = new StringBuilder();
@@ -115,6 +132,8 @@ public final class MqFactory {
                 .append(configKey)
                 .append("=")
                 .append(example)
+                .append("\n")
+                .append(agreementHint())
                 .append("\n")
                 .append(classpathHint());
         return sb.toString();

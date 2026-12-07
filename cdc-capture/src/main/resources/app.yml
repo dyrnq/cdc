@@ -80,6 +80,10 @@ cdc:
       # other implementation of the Java SPI. Set it to the queue that the capture publishes to
       # (e.g. redis): the capture refuses to start without it, and it says what to set.
       #
+      # The sink reads the changes back: the two must name the same queue (cdc.sink.mq.type is the
+      # same value) and reach the same broker (the same host), and their environment must be the
+      # same too (cdc.sink.mq.env), because it decides the namespace of the topics.
+      #
       # No implementation is built in: they are all add-on jars, dropped into the lib/ directory of
       # the capture (cdc-mq-kafka for Kafka, cdc-mq-redis for the Redis Streams, cdc-mq-rocketmq
       # for RocketMQ). The distribution of the release puts all of them there, so the type is the

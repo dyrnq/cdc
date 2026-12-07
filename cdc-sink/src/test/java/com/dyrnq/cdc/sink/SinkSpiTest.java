@@ -198,5 +198,8 @@ class SinkSpiTest {
         assertTrue(message.contains("--cdc.sink.mq.type="), message);
         // the types that the classpath holds
         assertTrue(message.contains("redis"), message);
+        // the two sides of the pipeline must agree
+        assertTrue(message.contains("the same queue"), message);
+        assertTrue(message.contains("the same broker"), message);
     }
 }

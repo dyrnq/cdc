@@ -167,6 +167,14 @@ application by the name of its jar. `start.sh` refuses to start a second copy, w
 `run/<app>.pid` and the log to `logs/<app>.log`, and `restart.sh` repeats the arguments of the
 last start.
 
+**The two sides of a pipeline must agree**: the capture publishes the changes and the sink reads
+them back, so the same queue (`cdc.capture.mq.type` and `cdc.sink.mq.type` are the same value),
+the same broker (the same host) and the same environment (`cdc.capture.mq.env` and
+`cdc.sink.mq.env`, it decides the namespace of the topics) are needed, or the sink waits for ever.
+The line of the log that says that the producer (or the consumer) is created names the broker
+that the side reaches: the two lines must be the same. A sink that subscribes to no topic says it
+in its log.
+
 The libraries that several add-ons share (netty, gson, guava, the compression libraries, ...) are
 pinned to one version in the pom of the parent: on the classpath of the distribution they are the
 same bytes in every jar, so the order in which the JVM expands the wildcard of the classpath does
@@ -681,7 +689,7 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 | `cdc.capture.mysql.connect-timeout`                     | `30000`                  | how long the connection to the source may take (ms)                                                                                                                       |
 | `cdc.capture.mysql.partial-json`                        | `diff`                   | what the capture does with a JSON column that the source writes as a **difference** (the source runs with `binlog_row_value_options=PARTIAL_JSON`): `diff` (the default, the difference is applied to the document of the image before the change and the row is published with the document of the source) or `reject` (the row is refused, the capture blocks on it and says so) |
 | `cdc.capture.mysql.max-transaction-bytes`               | `0`                      | the limit of the size of a transaction (bytes), `0` means no limit; the capture buffers a whole transaction in memory (the rows of a transaction are either all visible or all invisible on the sink side), so a transaction that is bigger than the heap of the capture cannot be read: with a limit the capture **stops on it** (it does not publish it and it does not move the position past it) and says how big it is, instead of dying with an `OutOfMemoryError`; the size is estimated|
-| `cdc.capture.mq.type`                                   | (required)               | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` (`cdc-mq-kafka.jar`, `cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`) |
+| `cdc.capture.mq.type`                                   | (required)               | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` (`cdc-mq-kafka.jar`, `cdc-mq-redis.jar`, `cdc-mq-rocketmq.jar`); **the sink must name the same queue and reach the same broker** (`cdc.sink.mq.type`) |
 | `cdc.capture.mq.env`                                    | `PROD`                   | `PROD` / `TEST`, decides the topic naming                                                                                                                                |
 | `cdc.capture.mq.options.*`                              | —                        | the options of the implementation, they depend on the implementation (see [Extension points](#extension-points-java-spi))                                                  |
 | `cdc.capture.queue-size`                                | `8192`                   | the bounded queue between the binlog thread and the publishing thread (unit: transaction batches)                                                                        |
@@ -704,7 +712,7 @@ the environment variable `CDC_CONFIG`) → the command line arguments
 
 | Option                          | Default          | Description                                                                                   |
 | ------------------------------- | ---------------- | --------------------------------------------------------------------------------------------- |
-| `cdc.sink.mq.type`              | (required)       | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/` |
+| `cdc.sink.mq.type`              | (required)       | the implementation of the message queue: `kafka` / `redis` (the Redis Streams) or any other implementation of the Java SPI (`rocketmq`, ...); **no implementation is built in**, they are all add-on jars in `lib/`; **the capture must name the same queue and reach the same broker** (`cdc.capture.mq.type`) |
 | `cdc.sink.mq.group-id`          | `cdc-sink`       | the consumer group; **the several replicas of the same group are the horizontal concurrency** |
 | `cdc.sink.mq.env`               | `PROD`           | it must stay consistent with capture, otherwise the topics do not match                       |
 | `cdc.sink.mq.topics`            | empty            | the explicitly subscribed topics; when empty, the matching follows `topic-pattern`            |

@@ -40,6 +40,20 @@ cdc-<application>-<version>/
    The launcher itself is also there: `./bin/cdc-capture --cdc.capture.mysql.host=10.0.0.9`
    runs the application in the foreground, which is what a container or a supervisor wants.
 
+## The two sides of a pipeline
+
+The capture publishes the changes and the sink reads them back, so the two must agree on three
+points, or the sink waits for ever:
+
+| what | the capture | the sink |
+|---|---|---|
+| the queue | `cdc.capture.mq.type` | `cdc.sink.mq.type` — the same value |
+| the broker | the host of the queue | the same host |
+| the environment | `cdc.capture.mq.env` | `cdc.sink.mq.env` — the same value: it decides the namespace of the topics |
+
+The line of the log that says that the producer (or the consumer) is created names the broker
+that the side reaches: the two lines must be the same.
+
 ## The add-ons
 
 Everything the application needs is in `lib/`: the implementations of the message queue (Kafka,

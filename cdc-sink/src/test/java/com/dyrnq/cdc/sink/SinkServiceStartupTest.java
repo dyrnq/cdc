@@ -12,6 +12,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -180,6 +183,58 @@ class SinkServiceStartupTest {
                     "the subscription was not maintained: the messages of a consumer that died would stay pending");
         } finally {
             service.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("the sink that subscribes to no topic says what the two sides must agree on")
+    void theSinkWarnsWhenItSubscribesToNoTopic(@TempDir Path dir) throws Exception {
+        // The topics are not listed: the sink discovers them in the queue. The queue of the tests
+        // holds none, which is what a sink that reaches another broker than the capture sees.
+        SinkConfig config = new SinkConfig();
+        config.mq.type = FakeMqProvider.TYPE;
+        config.mq.groupId = "cdc-sink-startup-test";
+        config.mq.topics = List.of();
+        config.sink.type = FakeSinkProvider.TYPE;
+        config.landingPolicy = "block";
+        config.deadLetterDir = dir.toString();
+        config.retryBackoffMs = 10L;
+        config.progressLogIntervalMs = 0L;
+        SinkService service = new SinkService();
+        service.setConfig(config);
+
+        Logger logger = Logger.getLogger(SinkService.class.getName());
+        List<String> lines = new ArrayList<>();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                lines.add(record.getMessage());
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            service.startConsuming();
+            await(() -> FakeMqProvider.consumer() != null);
+
+            service.warnWhenNoTopic(0L);
+
+            // the warning names the three points on which the two sides of the pipeline must agree
+            String warning = lines.stream()
+                    .filter(l -> l.contains("subscribes to no topic"))
+                    .findFirst()
+                    .orElse("the sink did not warn about the empty subscription: " + lines);
+            assertTrue(warning.contains("mq.type=" + FakeMqProvider.TYPE), warning);
+            assertTrue(warning.contains("mq.env=PROD"), warning);
+            assertTrue(warning.contains("the same broker"), warning);
+        } finally {
+            service.stop();
+            logger.removeHandler(handler);
         }
     }
 
