@@ -12,11 +12,13 @@ cdc:
   sink:
     mq:
       # The implementation of the message queue: kafka, redis (Redis Streams), rocketmq or any
-      # other implementation of the Java SPI.
+      # other implementation of the Java SPI. Set it to the queue that the sink reads from
+      # (e.g. redis): the sink refuses to start without it, and it says what to set.
       #
       # No implementation is built in: they are all add-on jars, dropped into the lib/ directory of
       # the sink (cdc-mq-kafka for Kafka, cdc-mq-redis for the Redis Streams, cdc-mq-rocketmq for
-      # RocketMQ). The type is therefore required.
+      # RocketMQ). The distribution of the release puts all of them there, so the type is the only
+      # thing to name.
       type: ""
       # Multiple replicas of the same consumer group are the sink's horizontal concurrency; the concurrency limit = topic partition count
       group-id: cdc-sink

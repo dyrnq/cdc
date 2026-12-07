@@ -51,7 +51,12 @@ sleep "$START_GRACE"
 if ! kill -0 "$pid" 2>/dev/null; then
   rm -f "$PIDFILE"
   echo "$APP did not start, the last lines of $LOGFILE:" >&2
-  tail -n 20 "$LOGFILE" >&2 || true
+  # The reason of the failure is the last error of the log: it is printed with the lines that
+  # follow it, so that the operator reads it without opening the file. The error is a message that
+  # says what to do, and it is longer than the last lines of the log.
+  if ! awk '/SEVERE/{last=NR} {lines[NR]=$0} END{if (last==0) exit 1; for (i=last; i<=NR; i++) print lines[i]}' "$LOGFILE" >&2; then
+    tail -n 20 "$LOGFILE" >&2 || true
+  fi
   exit 1
 fi
 

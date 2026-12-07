@@ -266,7 +266,8 @@ public class SinkService implements LifecycleBean {
         // and the process has to stop and say what is wrong (a worker that dies would leave a
         // sink that consumes nothing behind).
         SinkFactory.validate(config.sink.type, config.toSinkContext(sinkOptions(), this::reportSkipped));
-        this.consumer = MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()));
+        this.consumer =
+                MqFactory.createConsumer(config.mq.type, config.toMqContext(mqOptions()), SinkConfig.Mq.TYPE_KEY);
         this.deadLetter = new DeadLetter(config.deadLetterDir);
         this.decoder = new MessageDecoder(config, deadLetter);
         this.landingPolicy = normalizeLandingPolicy(config.landingPolicy);

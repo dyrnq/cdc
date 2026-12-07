@@ -191,6 +191,12 @@ public class CaptureConfig {
     public static class Mq {
 
         /**
+         * The key of the type of the message queue in the configuration: the guidance of a
+         * missing type names it, so that the operator knows what to set.
+         */
+        public static final String TYPE_KEY = "cdc.capture.mq.type";
+
+        /**
          * The implementation of the message queue: {@code kafka}, {@code redis} or any other
          * implementation of the Java SPI ({@code rocketmq}, ...).
          *

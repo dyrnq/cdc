@@ -141,18 +141,44 @@ class SpiDiscoveryTest {
         IllegalArgumentException e =
                 assertThrows(IllegalArgumentException.class, () -> MqFactory.createProducer("nope", context));
         assertTrue(e.getMessage().contains("nope"), e.getMessage());
+        assertTrue(e.getMessage().contains("the known ones are"), e.getMessage());
         assertTrue(e.getMessage().contains("redis"), e.getMessage());
-        assertTrue(e.getMessage().contains("add-on"), e.getMessage());
     }
 
     @Test
-    @DisplayName("a message queue that is not configured is rejected with the hint of the add-on jar")
+    @DisplayName("a message queue that is not configured is rejected with the guidance that tells what to set")
     void aMissingMessageQueueIsRejected() {
+        MqContext context = new MqContext("", Env.PROD, "", java.util.List.of(), "", SpiOptions.of(null));
+        IllegalArgumentException e = assertThrows(
+                IllegalArgumentException.class, () -> MqFactory.createProducer("", context, CaptureConfig.Mq.TYPE_KEY));
+        String message = e.getMessage();
+        // the key that is empty
+        assertTrue(message.contains("cdc.capture.mq.type"), message);
+        // the file in which the key is set
+        assertTrue(message.contains("conf/app.yml"), message);
+        // the snippet of the file
+        assertTrue(message.contains("cdc:\n  capture:\n    mq:\n      type: "), message);
+        // the command line
+        assertTrue(message.contains("--cdc.capture.mq.type="), message);
+        // the types that the classpath holds
+        assertTrue(message.contains("redis"), message);
+        assertTrue(message.contains("kafka"), message);
+        // the add-ons are in the lib/ directory of the distribution: the guidance does not tell the
+        // operator to put them there, it tells the operator to name the type
+        assertFalse(message.contains("has to be put into the lib/"), message);
+    }
+
+    @Test
+    @DisplayName(
+            "a message queue that is not configured is rejected with the hint of the add-on jar when the classpath holds none")
+    void aMissingMessageQueueWithoutImplementationIsRejected() {
         MqContext context = new MqContext("", Env.PROD, "", java.util.List.of(), "", SpiOptions.of(null));
         IllegalArgumentException e =
                 assertThrows(IllegalArgumentException.class, () -> MqFactory.createProducer("", context));
-        assertTrue(e.getMessage().contains("required"), e.getMessage());
-        assertTrue(e.getMessage().contains("lib/"), e.getMessage());
-        assertTrue(e.getMessage().contains("cdc-mq-kafka.jar"), e.getMessage());
+        String message = e.getMessage();
+        // the keys of the two applications are named, the caller does not know which one holds it
+        assertTrue(message.contains("cdc.capture.mq.type"), message);
+        assertTrue(message.contains("cdc.sink.mq.type"), message);
+        assertTrue(message.contains("--cdc.capture.mq.type="), message);
     }
 }

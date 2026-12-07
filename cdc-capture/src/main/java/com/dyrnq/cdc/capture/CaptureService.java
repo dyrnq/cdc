@@ -966,7 +966,8 @@ public class CaptureService implements LifecycleBean {
      */
     private void startPipelineSteps(MySqlSourceConfig sourceConfig) {
         try {
-            this.producer = MqFactory.createProducer(config.mq.type, config.toMqContext(mqOptions()));
+            this.producer = MqFactory.createProducer(
+                    config.mq.type, config.toMqContext(mqOptions()), CaptureConfig.Mq.TYPE_KEY);
         } catch (RuntimeException e) {
             LOG.log(Level.SEVERE, "Failed to create the MQ producer", e);
             throw e;

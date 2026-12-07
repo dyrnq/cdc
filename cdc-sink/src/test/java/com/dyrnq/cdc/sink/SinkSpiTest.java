@@ -14,9 +14,12 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.dyrnq.cdc.model.Env;
 import com.dyrnq.cdc.model.OpType;
 import com.dyrnq.cdc.sink.log.LogSinkWriter;
 import com.dyrnq.cdc.spi.SpiOptions;
+import com.dyrnq.cdc.spi.mq.MqContext;
+import com.dyrnq.cdc.spi.mq.MqFactory;
 import com.dyrnq.cdc.spi.sink.SinkContext;
 import com.dyrnq.cdc.spi.sink.SinkFactory;
 import com.dyrnq.cdc.spi.sink.SinkRecord;
@@ -176,5 +179,24 @@ class SinkSpiTest {
         assertEquals(1, lines.size(), "the landing wrote " + lines.size() + " lines");
         assertFalse(lines.get(0).contains(" row="), "the row was written although the option is off: " + lines.get(0));
         assertTrue(lines.get(0).endsWith("ts=1700000000000"), "the line is truncated: " + lines.get(0));
+    }
+
+    @Test
+    @DisplayName("a message queue that is not configured is rejected with the guidance that tells what to set")
+    void aMissingMessageQueueIsRejected() {
+        MqContext context = new MqContext("", Env.PROD, "cdc-sink", List.of(), "^flink\\..*", SpiOptions.of(null));
+        IllegalArgumentException e = assertThrows(
+                IllegalArgumentException.class, () -> MqFactory.createConsumer("", context, SinkConfig.Mq.TYPE_KEY));
+        String message = e.getMessage();
+        // the key that is empty
+        assertTrue(message.contains("cdc.sink.mq.type"), message);
+        // the file in which the key is set
+        assertTrue(message.contains("conf/app.yml"), message);
+        // the snippet of the file
+        assertTrue(message.contains("cdc:\n  sink:\n    mq:\n      type: "), message);
+        // the command line
+        assertTrue(message.contains("--cdc.sink.mq.type="), message);
+        // the types that the classpath holds
+        assertTrue(message.contains("redis"), message);
     }
 }
