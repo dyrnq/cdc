@@ -109,15 +109,18 @@ ok() {
 }
 
 # mysql_q <sql> — the rows of the result, without the header.
+#
+# The password goes through the environment and not through the command line: the client of MySQL
+# warns about a password on the command line, and the warning hides the errors of the client.
 mysql_q() {
-  mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" \
-    -u"$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" -N -B -e "$1" 2>/dev/null
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" \
+    -u"$MYSQL_ROOT_USER" -N -B -e "$1"
 }
 
 # mysql_exec <sql> — a statement that returns nothing.
 mysql_exec() {
-  mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" \
-    -u"$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" -e "$1" 2>/dev/null
+  MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" \
+    -u"$MYSQL_ROOT_USER" -e "$1"
 }
 
 # wait_for <seconds> <command...> — waits for the command to succeed.
