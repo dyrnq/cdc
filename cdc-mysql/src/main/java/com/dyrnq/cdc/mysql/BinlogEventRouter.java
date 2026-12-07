@@ -21,6 +21,7 @@ import com.github.shyiko.mysql.binlog.event.EventData;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.GtidEventData;
+import com.github.shyiko.mysql.binlog.event.GtidTaggedEventData;
 import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.RotateEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventData;
@@ -203,6 +204,16 @@ public class BinlogEventRouter {
                     // Only tag, do not open a transaction - the reason is in the class comment of
                     // TransactionAssembler
                     currentGtid = ((GtidEventData) data).getGtid();
+                    pendingGtid = currentGtid;
+                    markTxStart(header);
+                    break;
+                case GTID_TAGGED:
+                    // MySQL 8.4 replaces the GTID event of a tagged transaction (SET
+                    // GTID_NEXT='AUTOMATIC:tag') with a GTID_TAGGED event: the transaction is an
+                    // ordinary one, only its GTID carries a tag. It is handled like a GTID, so
+                    // that the transaction is executed when it is committed (the server must not
+                    // send it again after a reconnect).
+                    currentGtid = ((GtidTaggedEventData) data).getGtid();
                     pendingGtid = currentGtid;
                     markTxStart(header);
                     break;

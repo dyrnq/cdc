@@ -2921,6 +2921,13 @@ transaction that was being read**:
 - in the GTID mode the position is the **set of the executed GTIDs** (`uuid:1-5:8,uuid2:7`), and
   the server is asked for the transactions that are not in it.
 
+The **tagged transactions of MySQL 8.4** are part of it: a transaction that is tagged
+(`SET GTID_NEXT='AUTOMATIC:tag'`) has no GTID event in the binlog but a **GTID_TAGGED** one, and
+its GTID (`uuid:tag:8`) keeps its tag in the set (`uuid:1-5:8,uuid2:tag:3`). Every tag has its own
+sequence numbers, so the tag is what tells the transaction 8 of a tag from the transaction 8
+without one: without it the server would send the tagged transaction again after a reconnect, and
+the untagged one would never be sent.
+
 The offset store is **not** the position of a reconnect: it is older (it is only written after a
 successful delivery), so resuming from it would replay the whole in-flight window for nothing. The
 position the capture reads is always at or after the delivered offset, so nothing is lost.

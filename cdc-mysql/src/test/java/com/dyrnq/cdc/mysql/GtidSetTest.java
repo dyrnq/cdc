@@ -84,4 +84,97 @@ class GtidSetTest {
         set.add("uuid");
         assertEquals("uuid", set.toSetString(), "the whole history of that server");
     }
+
+    @Test
+    @DisplayName("a tagged GTID keeps its tag")
+    void aTaggedGtidKeepsItsTag() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:tag:7");
+        assertEquals("uuid:tag:7", set.toSetString());
+        assertTrue(!set.isEmpty());
+    }
+
+    @Test
+    @DisplayName("a tagged GTID and an ordinary one are kept apart")
+    void aTaggedGtidAndAnOrdinaryOneAreKeptApart() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:7");
+        set.add("uuid:tag:7");
+        assertEquals(
+                "uuid:7:tag:7",
+                set.toSetString(),
+                "every tag has its own sequence numbers: the transaction 7 of a tag is not the transaction 7"
+                        + " without a tag");
+    }
+
+    @Test
+    @DisplayName("the sequence numbers of a tag are merged into one interval")
+    void mergesTheSequenceNumbersOfATag() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:tag:1");
+        set.add("uuid:tag:2");
+        set.add("uuid:tag:4");
+        assertEquals("uuid:tag:1-2:4", set.toSetString());
+        set.add("uuid:tag:3");
+        assertEquals("uuid:tag:1-4", set.toSetString());
+    }
+
+    @Test
+    @DisplayName("the tags of a uuid are kept apart")
+    void keepsTheTagsApart() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:tag1:1");
+        set.add("uuid:tag2:1");
+        assertEquals("uuid:tag1:1:tag2:1", set.toSetString());
+    }
+
+    @Test
+    @DisplayName("a set that holds tags is parsed")
+    void parsesASetWithTags() {
+        GtidSet set = new GtidSet();
+        set.add("uuid1:1-5,uuid2:tag:7");
+        assertEquals("uuid1:1-5,uuid2:tag:7", set.toSetString());
+    }
+
+    @Test
+    @DisplayName("the tag applies to the sequence numbers that follow it")
+    void theTagAppliesToTheSequenceNumbersThatFollowIt() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:1-5:tag:7");
+        assertEquals(
+                "uuid:1-5:tag:7",
+                set.toSetString(),
+                "the transactions 1 to 5 have no tag, the transaction 7 has the tag");
+    }
+
+    @Test
+    @DisplayName("a tag is put in lower case, like MySQL does")
+    void theTagIsPutInLowerCase() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:MyTag:7");
+        assertEquals("uuid:mytag:7", set.toSetString());
+    }
+
+    @Test
+    @DisplayName("a set that holds tags survives the round trip")
+    void aSetWithTagsSurvivesTheRoundTrip() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:1-5:tag:7");
+        GtidSet again = new GtidSet();
+        again.add(set.toSetString());
+        assertEquals(
+                "uuid:1-5:tag:7",
+                again.toSetString(),
+                "the set the capture asks the server for holds the tagged transaction: the server does not send it"
+                        + " again");
+    }
+
+    @Test
+    @DisplayName("a part of a set that is neither a tag nor a number is ignored")
+    void ignoresAPartThatIsNeitherATagNorANumber() {
+        GtidSet set = new GtidSet();
+        set.add("uuid:not-a-number");
+        set.add("uuid:1");
+        assertEquals("uuid:1", set.toSetString());
+    }
 }
