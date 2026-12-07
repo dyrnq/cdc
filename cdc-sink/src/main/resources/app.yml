@@ -134,6 +134,9 @@ cdc:
       #                              http://127.0.0.1:9200)
       #             username, password (the credentials)
       #             index-pattern   (the name of the index of a table, default {db}.{table})
+      #             index-disambiguation (when the name of the index carries the identity of the
+      #                              table (a digest of the database and of the table), default
+      #                              auto; always; never)
       #             include-meta    (whether the metadata of the change is added to the document,
       #                              default true)
       #             include-f-ts    (whether the column f_ts of the document (the timestamp of

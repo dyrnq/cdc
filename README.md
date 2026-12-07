@@ -2070,7 +2070,20 @@ path is used, `true` by default) and `copy-threshold` (the number of rows from w
 
 - the **index** of a table is `<db>.<table>` by default (the option `index-pattern` changes it); the
   name is put in lower case and the characters that Elasticsearch does not accept are replaced by
-  an underscore;
+  an underscore. That is **not a one to one mapping**: the tables `T_Order` and `t_order` of the
+  same database get the same name, and so do the tables `my order` and `my_order`. The rows of two
+  such tables would overwrite each other, because the id of a document is the key of the row. The
+  name of the index therefore carries the **identity of the table** (a digest of the database and of
+  the table) when the name of the table does not survive the normalization as it is. The tables
+  whose name is already the name of an index keep the index they have, so the indices that exist
+  keep receiving their rows. The option `index-disambiguation` says when the identity is added:
+  `auto` (the default, only when the normalization loses something), `always` (every index carries
+  it) or `never` (no index carries it);
+- the landing **refuses to write** when two tables of the source land in the same index all the
+  same (the name of the index lost the difference between them): the rows of one of them would
+  overwrite the rows of the other one, so nothing is written and the log says which tables share
+  the index. Two tables that the operator puts in the same index on purpose (the pattern of the
+  index does not tell them apart) are not refused;
 - the **id of a document** is the key of the message (the primary key of the source), so a replay
   of a batch overwrites the document instead of creating a second one;
 - a **capture that builds no key** (`--cdc.capture.mysql.key-strategy=NONE`) publishes no key: the
@@ -2142,6 +2155,16 @@ schema of the source), and the **numbers are not rounded** on either of them (a 
 digits, and a big integer that is not signed keeps every one of the twenty digits it has). The
 differences between the two versions of the cluster are therefore known, and they are not a
 surprise of a deployment.
+
+**The migration of the indices that exist.** The name of an index only changes for the tables whose
+name does not survive the normalization as it is: the tables that keep the index they have are not
+touched at all. A table that gets another index (the log of the landing names the index of every
+table it opens) leaves its documents in the index it had: move them when the change is wanted, with
+a `_reindex` of the old index into the new one (`POST /_reindex` with the `source` and the `dest`
+of the two indices), and drop the old one when the rows are there. The tables that share an index
+(the rows of one of them overwrote the rows of the other one) cannot be told apart any more in the
+old index: the rows of the source are the truth, so the rows of the table that was not there are
+the ones to remove.
 
 ### The options of an implementation
 
@@ -2368,6 +2391,7 @@ The options of the **Elasticsearch landing** (`cdc-sink-es`):
 | `username`           | —                       | the user of the credentials                                                          |
 | `password`           | —                       | the password of the credentials                                                      |
 | `index-pattern`      | `{db}.{table}`          | the name of the index of a table; the placeholders `{db}` and `{table}` are replaced |
+| `index-disambiguation` | `auto`                | when the name of the index carries the identity of the table (a digest of the database and of the table): `auto` (when the name of the table does not survive the normalization as it is), `always` or `never` |
 | `include-meta`       | `true`                  | whether the metadata of the change is added to the document (the object `__cdc`)     |
 | `include-f-ts`       | `false`                 | whether the column `f_ts` of the document (the timestamp of the materialization) is written |
 | `auto-create`        | `true`                  | whether an index that does not exist is created (with the mapping)                   |

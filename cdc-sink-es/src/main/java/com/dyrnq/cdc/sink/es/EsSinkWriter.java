@@ -24,6 +24,14 @@ import com.dyrnq.cdc.spi.sink.SinkWriter;
  * document is the key of the message, so the same change always lands on the same document: the
  * landing is idempotent, as the at-least-once semantics of the sink require.
  *
+ * <p><b>Two tables never share an index</b>: the name of an index is put in lower case and the
+ * characters that Elasticsearch does not accept are replaced by an underscore, and that is not a
+ * one to one mapping (the tables {@code T_Order} and {@code t_order} get the same name). The
+ * name of the index carries therefore the identity of the table when the name of the table does
+ * not survive that normalization (the option {@code index-disambiguation}), and the landing
+ * refuses to write when two tables land in the same index all the same: the rows of one of them
+ * would overwrite the rows of the other one.
+ *
  * <p>The changes of a batch are grouped by index and sent in one bulk request per group (the
  * request is split when it is bigger than the option {@code bulk-size}). A bulk that holds an
  * error fails the whole batch, so the batch is retried and nothing is lost.
@@ -65,6 +73,16 @@ public final class EsSinkWriter implements SinkWriter {
      * The indices that were created (or that were found) by this writer.
      */
     private final Set<String> indices = new HashSet<>();
+
+    /**
+     * The table of the source that every index belongs to.
+     *
+     * <p>Two tables of the source that land in the same index overwrite the documents of each
+     * other: the identifier of a document is the key of the row, and the rows of two tables can
+     * have the same key. The writer keeps the owner of every index it writes to, and refuses to
+     * write when another table claims an index that belongs to one.
+     */
+    private final Map<String, Owner> owners = new HashMap<>();
 
     /**
      * The fields of the indices, by the name of the index: how the columns of the source are
@@ -139,12 +157,59 @@ public final class EsSinkWriter implements SinkWriter {
                 warnUnknownIdentity(record);
             }
             String index = options.indexOf(record.database(), record.table());
+            checkOwner(index, record);
             groups.computeIfAbsent(index, key -> new ArrayList<>()).add(record);
         }
         for (Map.Entry<String, List<SinkRecord>> group : groups.entrySet()) {
             land(group.getKey(), group.getValue());
         }
     }
+
+    /**
+     * Checks that the index of a change belongs to the table of the change.
+     *
+     * <p>Two tables of the source can land in the same index: the name of an index is put in
+     * lower case and the characters that Elasticsearch does not accept are replaced by an
+     * underscore, and that is not a one to one mapping (the tables {@code T_Order} and
+     * {@code t_order} get the same name). The rows of the two tables would overwrite each other,
+     * so the landing refuses them: nothing is lost, and the operator is told what to do.
+     *
+     * <p>Two tables that the operator put in the same index on purpose (the pattern of the
+     * index does not tell them apart) are not refused: the operator asked for it.
+     *
+     * @param index  the name of the index of the change
+     * @param record the change
+     * @throws NonRetryableException when another table of the source owns the index
+     */
+    private void checkOwner(String index, SinkRecord record) {
+        String source = record.database() + "." + record.table();
+        String name = options.nameOf(record.database(), record.table());
+        Owner owner = owners.putIfAbsent(index, new Owner(source, name));
+        if (owner == null || owner.source().equals(source)) {
+            return;
+        }
+        if (owner.name().equals(name)) {
+            // the pattern of the index puts the two tables in the same index on purpose
+            return;
+        }
+        throw new NonRetryableException(
+                null,
+                "Two tables of the source land in the same index of Elasticsearch, so the rows of one of them"
+                        + " overwrite the rows of the other one: the index '" + index + "' is the index of '"
+                        + owner.source() + "' and of '" + source + "'. The landing is refused, so that no row is lost."
+                        + " Set the option 'index-disambiguation' of the Elasticsearch landing to 'always' (the name"
+                        + " of the index then carries the identity of the table), or rename one of the tables of the"
+                        + " source.");
+    }
+
+    /**
+     * The table of the source that owns an index.
+     *
+     * @param source the table of the source (its database and its name)
+     * @param name   the name of the index the operator asked for (the pattern with the
+     *               placeholders replaced)
+     */
+    private record Owner(String source, String name) {}
 
     /**
      * Says that the document an update replaces could not be identified.

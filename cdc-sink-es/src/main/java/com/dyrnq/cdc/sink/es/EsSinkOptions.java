@@ -1,8 +1,13 @@
 package com.dyrnq.cdc.sink.es;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import com.dyrnq.cdc.spi.SpiOptions;
 
 /**
@@ -18,6 +23,10 @@ import com.dyrnq.cdc.spi.SpiOptions;
  *   <tr><td>{@code username} / {@code password}</td><td>-</td><td>the credentials</td></tr>
  *   <tr><td>{@code index-pattern}</td><td>{@code {db}.{table}}</td><td>the name of the index of a
  *       table; the placeholders {@code {db}} and {@code {table}} are replaced</td></tr>
+ *   <tr><td>{@code index-disambiguation}</td><td>{@code auto}</td><td>how the name of an index
+ *       tells two tables of the source apart: {@code auto} (the name of the index carries the
+ *       identity of the table when the name of the table does not survive the normalization as
+ *       it is), {@code always} (it always carries it) or {@code never} (it never does)</td></tr>
  *   <tr><td>{@code include-meta}</td><td>true</td><td>whether the metadata of the change is added
  *       to the document (the object {@code __cdc})</td></tr>
  *   <tr><td>{@code include-f-ts}</td><td>false</td><td>whether the column {@code f_ts} (the
@@ -52,6 +61,19 @@ public final class EsSinkOptions {
      */
     public static final String FTS_FIELD = "f_ts";
 
+    /**
+     * The longest name an index of Elasticsearch can have.
+     */
+    private static final int MAX_INDEX_LENGTH = 255;
+
+    /**
+     * The number of the hexadecimal characters of the digest that identifies a table.
+     *
+     * <p>64 bits: two tables of a source never get the same digest (the probability of it is
+     * far below the one of a hardware failure).
+     */
+    private static final int DIGEST_LENGTH = 16;
+
     private final List<String> hosts;
 
     private final String username;
@@ -59,6 +81,8 @@ public final class EsSinkOptions {
     private final String password;
 
     private final String indexPattern;
+
+    private final EsIndexDisambiguation disambiguation;
 
     private final boolean includeMeta;
 
@@ -80,11 +104,20 @@ public final class EsSinkOptions {
 
     private final int connectTimeoutMs;
 
+    /**
+     * The name of the index of every table of the source.
+     *
+     * <p>The name of the index is asked for every change, and the digest of the identity of the
+     * table is computed every time: the names are kept, so that they are computed once.
+     */
+    private final Map<String, String> indices = new ConcurrentHashMap<>();
+
     private EsSinkOptions(
             List<String> hosts,
             String username,
             String password,
             String indexPattern,
+            EsIndexDisambiguation disambiguation,
             boolean includeMeta,
             boolean includeFts,
             boolean autoCreate,
@@ -99,6 +132,7 @@ public final class EsSinkOptions {
         this.username = username;
         this.password = password;
         this.indexPattern = indexPattern;
+        this.disambiguation = disambiguation;
         this.includeMeta = includeMeta;
         this.includeFts = includeFts;
         this.autoCreate = autoCreate;
@@ -133,6 +167,7 @@ public final class EsSinkOptions {
                 options.get("username", ""),
                 options.get("password", ""),
                 pattern,
+                EsIndexDisambiguation.of(options.get("index-disambiguation", "auto")),
                 options.getBoolean("include-meta", true),
                 options.getBoolean("include-f-ts", false),
                 options.getBoolean("auto-create", true),
@@ -214,19 +249,138 @@ public final class EsSinkOptions {
     }
 
     /**
+     * @return how the name of an index tells two tables of the source apart
+     */
+    public EsIndexDisambiguation disambiguation() {
+        return disambiguation;
+    }
+
+    /**
      * The name of the index of a table.
      *
      * <p>The name of an index cannot hold an upper case letter, so it is put in lower case, and
-     * the characters that Elasticsearch does not accept are replaced by an underscore.
+     * the characters that Elasticsearch does not accept are replaced by an underscore. That is
+     * <b>not a one to one mapping</b>: the tables {@code T_Order} and {@code t_order} of the same
+     * database get the same name, and so do the tables {@code my order} and {@code my_order}. The
+     * rows of two such tables would overwrite each other, because the identifier of a document is
+     * the key of the row.
+     *
+     * <p>The name of the index therefore carries the identity of the table (a digest of the
+     * database and of the table) when the name of the table does not survive the normalization
+     * as it is. The tables whose name is already the name of an index keep the index they have,
+     * so the indices that exist keep receiving their rows.
      *
      * @param database the database of the source
      * @param table    the table of the source
      * @return the name of the index
      */
     public String indexOf(String database, String table) {
+        String db = database == null ? "" : database;
+        String name = table == null ? "" : table;
+        return indices.computeIfAbsent(key(db, name), ignored -> computeIndex(db, name));
+    }
+
+    /**
+     * The name of the index of a table, computed.
+     *
+     * @param database the database of the source
+     * @param table    the table of the source
+     * @return the name of the index
+     */
+    private String computeIndex(String database, String table) {
+        String name = nameOf(database, table);
+        String index = sanitize(name);
+        switch (disambiguation) {
+            case ALWAYS:
+                // the name of every index carries the identity of its table
+                return withIdentity(index, database, table);
+            case NEVER:
+                return index;
+            case AUTO:
+            default:
+                // The name of the table does not survive the normalization as it is (an upper
+                // case letter, a character that Elasticsearch does not accept): the identity of
+                // the table is added to the name of the index, so that two tables never share
+                // an index.
+                return index.equals(name) ? index : withIdentity(index, database, table);
+        }
+    }
+
+    /**
+     * The key of the identity of a table of the source.
+     *
+     * <p>The length of the database is part of it, so that the database and the table are told
+     * apart: the database {@code a} and the table {@code bc} are not the database {@code ab} and
+     * the table {@code c}.
+     *
+     * @param database the database of the source
+     * @param table    the table of the source
+     * @return the key
+     */
+    private static String key(String database, String table) {
+        String db = database == null ? "" : database;
+        String name = table == null ? "" : table;
+        return db.length() + ":" + db + name;
+    }
+
+    /**
+     * The name of an index, with the identity of the table it belongs to.
+     *
+     * <p>The identity is a digest of the database and of the table: it is stable (the same table
+     * always gets the same index) and it loses nothing (two tables never get the same one).
+     *
+     * @param index    the name of the index
+     * @param database the database of the source
+     * @param table    the table of the source
+     * @return the name of the index
+     */
+    private static String withIdentity(String index, String database, String table) {
+        String suffix = "-" + identity(database, table);
+        if (index.length() + suffix.length() > MAX_INDEX_LENGTH) {
+            // the name of an index cannot be longer than that: the beginning of the name is
+            // kept, the identity is not lost (it is at the end of the name)
+            index = index.substring(0, MAX_INDEX_LENGTH - suffix.length());
+        }
+        return index + suffix;
+    }
+
+    /**
+     * The identity of a table of the source: a digest of its database and of its name.
+     *
+     * @param database the database of the source
+     * @param table    the table of the source
+     * @return the identity, as a hexadecimal text
+     */
+    static String identity(String database, String table) {
+        String source = key(database, table);
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(source.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(DIGEST_LENGTH);
+            for (int i = 0; i < DIGEST_LENGTH / 2; i++) {
+                out.append(Character.forDigit((hash[i] >> 4) & 0xF, 16));
+                out.append(Character.forDigit(hash[i] & 0xF, 16));
+            }
+            return out.toString();
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-256 is part of every runtime
+            throw new IllegalStateException("The identity of the table cannot be computed", e);
+        }
+    }
+
+    /**
+     * The name of the index of a table, before it is normalized.
+     *
+     * <p>It is the pattern with the placeholders replaced: it is the name the operator asked
+     * for. Two tables whose name is the same here are two tables that the operator put in the
+     * same index on purpose.
+     *
+     * @param database the database of the source
+     * @param table    the table of the source
+     * @return the name of the index, before it is normalized
+     */
+    public String nameOf(String database, String table) {
         String name = indexPattern.replace("{db}", database == null ? "" : database);
-        name = name.replace("{table}", table == null ? "" : table);
-        return sanitize(name);
+        return name.replace("{table}", table == null ? "" : table);
     }
 
     /**
@@ -325,8 +479,8 @@ public final class EsSinkOptions {
      * @return the options as a text, for the log
      */
     public String describe() {
-        return "hosts=" + String.join(",", hosts) + " indexPattern=" + indexPattern + " includeMeta=" + includeMeta
-                + " autoCreate=" + autoCreate + " decimalHandling=" + decimalHandling.option() + " bulkSize="
-                + bulkSize;
+        return "hosts=" + String.join(",", hosts) + " indexPattern=" + indexPattern + " indexDisambiguation="
+                + disambiguation.option() + " includeMeta=" + includeMeta + " autoCreate=" + autoCreate
+                + " decimalHandling=" + decimalHandling.option() + " bulkSize=" + bulkSize;
     }
 }
