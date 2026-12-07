@@ -76,14 +76,15 @@ jobs:
             tar xzf "cdc-${app}/target/cdc-${app}-${VERSION}-bin.tar.gz" -C /tmp/dist
           done
           find /tmp/dist -mindepth 1 -maxdepth 2 | sort
-          for dir in /tmp/dist/*/; do
-            for expected in bin conf lib; do
-              if [ ! -d "${dir}${expected}" ]; then
-                echo "the archive is missing the directory ${expected}: ${dir}" >&2
+          for app in capture sink; do
+            dir="/tmp/dist/cdc-${app}-${VERSION}"
+            for expected in "cdc-${app}.jar" bin conf lib; do
+              if [ ! -e "${dir}/${expected}" ]; then
+                echo "the archive is missing ${expected}: ${dir}" >&2
                 exit 1
               fi
             done
-            if ! ls "${dir}"lib/*.jar >/dev/null 2>&1; then
+            if ! ls "${dir}"/lib/*.jar >/dev/null 2>&1; then
               echo "the archive has no add-on in its lib/: ${dir}" >&2
               exit 1
             fi
@@ -96,8 +97,10 @@ jobs:
         # the jars of the archives and fails when such a class is found.
         run: |
           set -euo pipefail
-          for dir in /tmp/dist/*/; do
-            python3 scripts/check-distribution.py "${dir}"cdc-*.jar "${dir}lib"
+          VERSION="${GITHUB_REF_NAME#v}"
+          for app in capture sink; do
+            dir="/tmp/dist/cdc-${app}-${VERSION}"
+            python3 scripts/check-distribution.py "${dir}/cdc-${app}.jar" "${dir}/lib"
           done
 
       - name: the release
