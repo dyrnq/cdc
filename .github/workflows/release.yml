@@ -25,6 +25,27 @@ jobs:
   release:
     name: the distributions and the release
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0.46
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -46,6 +67,11 @@ jobs:
 
       - name: the build
         run: ./mvnw -B clean install
+
+      - name: the mysql client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mysql-client
 
       - name: the archives
         run: |
@@ -101,6 +127,43 @@ jobs:
           for app in capture sink; do
             dir="/tmp/dist/cdc-${app}-${VERSION}"
             python3 scripts/check-distribution.py "${dir}/cdc-${app}.jar" "${dir}/lib"
+          done
+
+      - name: the distributions run
+        # The archives are not only well formed, they run: the capture of the archive reads the
+        # binlog of MySQL and publishes the messages in the Redis, and the sink of the archive
+        # reads them back and lands the rows in a MySQL. One path is enough here: the point is
+        # to know that what is published works, not to cover the product (the e2e pipeline
+        # covers the product).
+        id: dist
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf /tmp/dist-smoke
+          mkdir -p /tmp/dist-smoke
+          for app in capture sink; do
+            tar xzf "cdc-${app}/target/cdc-${app}-${VERSION}-bin.tar.gz" -C /tmp/dist-smoke
+          done
+          ./scripts/dist-e2e.sh \
+            "/tmp/dist-smoke/cdc-capture-${VERSION}" "/tmp/dist-smoke/cdc-sink-${VERSION}"
+
+      - name: the report of the run
+        if: always()
+        run: |
+          if [ -f /tmp/cdc-dist-e2e/report.md ]; then
+            cat /tmp/cdc-dist-e2e/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The reason of a failure is an annotation of the job: it can be read without the
+          # rights of the administration (the log of the job needs them).
+          if [ "${{ steps.dist.outcome }}" = "failure" ]; then
+            reason=$(sed -n '/\*\*failed\*\*/,$p' /tmp/cdc-dist-e2e/report.md 2>/dev/null | tr '\n' ' ')
+            [ -n "$reason" ] || reason=$(tail -n 20 /tmp/cdc-dist-e2e/*.log 2>/dev/null | tr '\n' ' ')
+            echo "::error title=the distributions of the release do not run::$reason"
+          fi
+          for f in /tmp/dist-smoke/cdc-*/logs/*.log; do
+            [ -f "$f" ] || continue
+            echo "=== $f ==="
+            tail -n 40 "$f"
           done
 
       - name: the release

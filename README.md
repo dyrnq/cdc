@@ -173,6 +173,11 @@ same bytes in every jar, so the order in which the JVM expands the wildcard of t
 not matter. The build proves it (`scripts/check-distribution.py` compares the jars of the
 distribution byte by byte, and the release fails when a class is in two jars with different bytes).
 
+**The archives are run before they are published**: the release pipeline unpacks them and lets the
+capture of the archive read a binlog and publish the messages in the Redis, and the sink of the
+archive read them back and land the rows in a MySQL (`scripts/dist-e2e.sh`). An archive that does
+not run never reaches the release page.
+
 ---
 
 ## Quick start (local MySQL + Redis Streams)
@@ -3799,6 +3804,7 @@ cdc/
 ├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode) and the source of the run (the version of MySQL)
 ├── scripts/lib/toxiproxy.sh the adapter of the toxiproxy (the faults of the source)
 ├── scripts/check-distribution.py the verifier of the jars of the distribution (the same class with different bytes in two jars)
+├── scripts/dist-e2e.sh      the end-to-end verification of the distributions of the release (the capture and the sink of the archives run)
 ├── dist/                  the files of the distribution: the scripts of the service and its readme
 ├── dist/bin/              the scripts of the service (start, stop, status, restart, logs), shared by the capture and the sink
 ├── dist/README.md         the readme of the distribution
@@ -3821,9 +3827,11 @@ configuration and the scripts of the service (see
 [The distribution](#the-distribution-the-archives-of-the-release)).
 
 The release is made by a tag: pushing `v0.1.0` builds the project, checks that the version of the
-tag is the version of the project, checks that the jars of the archives do not conflict, and puts
-the two archives (and the SHA-256 of them) on the release page. The job is idempotent: a release
-that is already there gets its assets uploaded again.
+tag is the version of the project, checks that the jars of the archives do not conflict, **runs the
+archives** (the capture of the archive reads the binlog of MySQL and publishes the messages in the
+Redis, the sink of the archive reads them back and lands the rows in a MySQL), and puts the two
+archives (and the SHA-256 of them) on the release page. The job is idempotent: a release that is
+already there gets its assets uploaded again. Nothing is published when the archives do not run.
 
 ```bash
 ./mvnw versions:set -DnewVersion=0.1.0   # the version of the project
