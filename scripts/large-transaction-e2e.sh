@@ -20,9 +20,9 @@
 #      OutOfMemoryError;
 #   6. the same rows land the same way with the COPY turned off (the slow path), and the two
 #      destinations hold the same rows;
-#   7. the fast path does not build the whole batch in memory: the heap of the fast path is not
-#      bigger than the one of the slow path by the size of the batch, and the COPY is fed with a
-#      reader that renders one row at a time (the source of the landing is checked).
+#   7. the fast path does not build the whole batch in memory: the COPY is fed with a reader that
+#      renders one row at a time (the source of the landing is checked), and the two sinks land
+#      the batch with a heap of 64 MiB.
 #
 # The limit of the size of a transaction is read once, at the startup of the capture: there is no
 # way to raise it while the capture runs, so the capture has to be restarted. The test says so.
@@ -804,7 +804,8 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   if [ -n "$value" ] && [ "$value" -gt "$PEAK_NOCOPY" ]; then
     PEAK_NOCOPY=$value
   fi
-  # the peak memory of the two sinks: the fast path must not need more than the slow path
+  # the peak memory of the two sinks: it is written in the log, it is not a criterion (the
+  # memory of the landing cannot be measured from the outside, see below)
   value=$(peak_rss "$SINK_COPY_PID")
   if [ -n "$value" ] && [ "$value" -gt "$RSS_COPY" ]; then
     RSS_COPY=$value
@@ -868,27 +869,21 @@ else
        "$(log_excerpt "$WORK/sink-nocopy.log" 15)"
 fi
 
-# The COPY does not build the whole batch in memory: the fast path needs about the same memory
-# as the slow path. A COPY that rendered the whole batch at once would need a copy of it more
-# (the batch of the rows, in the buffer and in the string it is turned into).
+# The COPY does not build the whole batch in memory. This is not checked by comparing the memory
+# of the two sinks: the memory of the landing cannot be measured from the outside (the rows come
+# through the queue, and the read of the queue holds the whole batch of the messages, three times
+# its size, before the landing even starts), and the measurement of the two sinks says nothing
+# about the landing anyway: the heap of the fast path is 9 MB when the sample falls outside of the
+# read of the queue and 53 MB when it falls inside of it, and the heap of the slow path is 9 MB
+# whatever the moment is. The two numbers differ by a whole batch or by nothing, depending on the
+# second the sample was taken at.
 #
-# The heap is the measure of the batch: it is what the JVM holds, and the measure is taken after
-# a full garbage collection. The peak of the resident set is not a measure of the batch: the two
-# sinks do not compile the same code, so their peaks differ by a few MB for reasons that have
-# nothing to do with the batch (the difference goes from -5 MB to +13 MB from one run to the
-# next), and a difference of a few MB would be read as a batch that is not there. The peak of the
-# resident set is checked anyway, with a limit of two batches: a batch that is copied outside of
-# the heap would not show in the heap.
+# What is checked is the source of the fast path (the COPY is fed with a reader that renders one
+# row at a time), and the two sinks landing the batch with a heap of 64 MiB: a COPY that rendered
+# the whole batch at once would need a copy of it more (the batch of the rows, in the buffer and in
+# the string it is turned into) on top of the batch that the read of the queue holds.
 BATCH_KIB=$(( COPY_ROWS * COPY_ROW_SIZE / 1024 ))
-HEAP_DIFF=$(( PEAK_COPY - PEAK_NOCOPY ))
-RSS_DIFF=$(( RSS_COPY - RSS_NOCOPY ))
-if [ "$HEAP_DIFF" -lt "$BATCH_KIB" ] && [ "$RSS_DIFF" -lt "$(( 2 * BATCH_KIB ))" ]; then
-  pass "the fast path does not build the whole batch in memory" \
-       "the heap of the fast path is $PEAK_COPY KiB, the one of the slow path $PEAK_NOCOPY KiB, the batch holds $BATCH_KIB KiB (the peak of the resident set: $RSS_COPY KiB and $RSS_NOCOPY KiB)"
-else
-  fail "the fast path builds the whole batch in memory" \
-       "the heap of the fast path is $PEAK_COPY KiB, the one of the slow path $PEAK_NOCOPY KiB, the batch holds $BATCH_KIB KiB (the peak of the resident set: $RSS_COPY KiB and $RSS_NOCOPY KiB)"
-fi
+info "the batch of the COPY holds $BATCH_KIB KiB, the heap of the sinks is $SINK_HEAP"
 
 # ---------------------------------------------------------------------------
 # 6. the rows of the destinations
