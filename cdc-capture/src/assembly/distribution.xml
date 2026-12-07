@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The distribution of the capture: the archive that the release page offers.
+
+    cdc-capture-<version>/
+      cdc-capture.jar        the fat jar (the application itself)
+      bin/cdc-capture        the launcher
+      bin/start.sh ...       the scripts of the service (start, stop, status, restart, logs)
+      conf/app.yml           the configuration, the copy that is meant to be edited
+      lib/*.jar              the add-ons: the implementations of the message queue and the
+                             backends of the HA mode, with their own libraries
+      LICENSE, README.md
+-->
+<assembly xmlns="http://maven.apache.org/plugins/maven-assembly-plugin/assembly/1.1.3"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/plugins/maven-assembly-plugin/assembly/1.1.3 http://maven.apache.org/xsd/assembly-1.1.3.xsd">
+    <id>bin</id>
+
+    <formats>
+        <format>tar.gz</format>
+    </formats>
+
+    <includeBaseDirectory>true</includeBaseDirectory>
+    <baseDirectory>cdc-capture-${project.version}</baseDirectory>
+
+    <fileSets>
+        <!-- The fat jar. It is the jar that the shade plugin wrote in target/. -->
+        <fileSet>
+            <directory>${project.build.directory}</directory>
+            <outputDirectory>.</outputDirectory>
+            <includes>
+                <include>cdc-capture.jar</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+
+        <!-- The launcher of the capture. -->
+        <fileSet>
+            <directory>bin</directory>
+            <outputDirectory>bin</outputDirectory>
+            <fileMode>0755</fileMode>
+        </fileSet>
+
+        <!-- The scripts of the service. They are the same for the capture and for the sink: they
+             find the application by the name of its jar. -->
+        <fileSet>
+            <directory>${project.basedir}/../dist/bin</directory>
+            <outputDirectory>bin</outputDirectory>
+            <fileMode>0755</fileMode>
+        </fileSet>
+
+        <!-- The configuration. The copy in the jar is the default one; this one is the copy that
+             the operator edits, and the launcher loads it. -->
+        <fileSet>
+            <directory>src/main/resources</directory>
+            <outputDirectory>conf</outputDirectory>
+            <includes>
+                <include>app.yml</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+
+        <!-- The license of the project and the readme of the distribution. -->
+        <fileSet>
+            <directory>${project.basedir}/..</directory>
+            <outputDirectory>.</outputDirectory>
+            <includes>
+                <include>LICENSE</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+        <fileSet>
+            <directory>${project.basedir}/../dist</directory>
+            <outputDirectory>.</outputDirectory>
+            <includes>
+                <include>README.md</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+    </fileSets>
+
+    <!--
+      The add-ons. They are the jars that the modules of the reactor built, taken from their
+      target/ directory: the archive holds the jars of this build, not the ones of the repository.
+      The dependency on them is 'provided', so the build has already packaged them when the
+      archive is assembled.
+    -->
+    <files>
+        <file>
+            <source>${project.basedir}/../cdc-mq-kafka/target/cdc-mq-kafka.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../cdc-mq-redis/target/cdc-mq-redis.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../cdc-mq-rocketmq/target/cdc-mq-rocketmq.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../cdc-ha-jdbc/target/cdc-ha-jdbc.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../cdc-ha-redis/target/cdc-ha-redis.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../cdc-ha-zookeeper/target/cdc-ha-zookeeper.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+    </files>
+</assembly>

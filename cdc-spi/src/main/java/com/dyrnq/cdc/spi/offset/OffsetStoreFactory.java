@@ -1,14 +1,10 @@
 package com.dyrnq.cdc.spi.offset;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import com.dyrnq.cdc.spi.SpiProviders;
 
 /**
  * Registry of the offset storages: it discovers the implementations with the Java SPI
@@ -20,9 +16,8 @@ import java.util.logging.Logger;
  */
 public final class OffsetStoreFactory {
 
-    private static final Logger LOG = Logger.getLogger(OffsetStoreFactory.class.getName());
-
-    private static final Map<String, OffsetStoreProvider> PROVIDERS = load();
+    private static final Map<String, OffsetStoreProvider> PROVIDERS =
+            SpiProviders.load(OffsetStoreProvider.class, OffsetStoreProvider::type, "offset stores");
 
     private OffsetStoreFactory() {}
 
@@ -77,26 +72,6 @@ public final class OffsetStoreFactory {
                             + provider.getClass().getName() + ": " + e.getMessage(),
                     e);
         }
-    }
-
-    private static Map<String, OffsetStoreProvider> load() {
-        Map<String, OffsetStoreProvider> map = new LinkedHashMap<>();
-        try {
-            for (OffsetStoreProvider provider :
-                    ServiceLoader.load(OffsetStoreProvider.class, OffsetStoreProvider.class.getClassLoader())) {
-                String type = normalize(provider.type());
-                OffsetStoreProvider previous = map.put(type, provider);
-                if (previous != null) {
-                    throw new IllegalStateException("Two offset store providers claim the type '" + type + "': "
-                            + previous.getClass().getName() + " and "
-                            + provider.getClass().getName());
-                }
-            }
-        } catch (ServiceConfigurationError e) {
-            LOG.log(Level.SEVERE, "An offset store provider could not be loaded, it is ignored", e);
-        }
-        LOG.info("The offset stores on the classpath: " + map.keySet());
-        return Collections.unmodifiableMap(map);
     }
 
     private static String normalize(String type) {

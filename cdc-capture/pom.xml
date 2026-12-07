@@ -28,23 +28,25 @@
         </dependency>
         <!-- The implementations of the message queue are add-ons, not dependencies: the jar of the
              implementation is dropped into the lib/ directory of the capture to enable it (the
-             option cdc.capture.mq.type names the implementation). They are on the test classpath
-             only, so that the discovery of the SPI implementations is covered by the tests of the
-             capture. -->
+             option cdc.capture.mq.type names the implementation). They are 'provided': the scope
+             keeps them out of the fat jar (the shade plugin does not pack them) and puts them on
+             the test classpath, so that the discovery of the SPI implementations is covered by the
+             tests of the capture. The dependency also fixes the order of the build: an add-on is
+             packaged before the capture, so the distribution can put it in its lib/ directory. -->
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-mq-kafka</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-mq-redis</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-mq-rocketmq</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
@@ -52,23 +54,22 @@
         </dependency>
         <!-- The backends of the HA mode are add-ons, not dependencies: the jar of the backend is
              dropped into the lib/ directory of the capture to enable it (the options
-             cdc.capture.offset-store and cdc.capture.ha.elector name the backend). They are on the
-             test classpath only, so that the discovery of the SPI implementations is covered by the
-             tests of the capture. -->
+             cdc.capture.offset-store and cdc.capture.ha.elector name the backend). They are
+             'provided', for the same reason as the implementations of the message queue above. -->
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-ha-jdbc</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-ha-zookeeper</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>com.dyrnq.cdc</groupId>
             <artifactId>cdc-ha-redis</artifactId>
-            <scope>test</scope>
+            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>org.noear</groupId>
@@ -115,6 +116,31 @@
                                     <mainClass>com.dyrnq.cdc.capture.CaptureApp</mainClass>
                                 </transformer>
                             </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- The distribution of the release: the archive with the fat jar, the add-ons, the
+                 configuration and the scripts. It is declared after the shade plugin, because the
+                 two run in the same phase: the jar that goes into the archive has to be the fat
+                 one. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-assembly-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>distribution</id>
+                        <goals>
+                            <goal>single</goal>
+                        </goals>
+                        <phase>package</phase>
+                        <configuration>
+                            <finalName>${project.artifactId}-${project.version}-bin</finalName>
+                            <appendAssemblyId>false</appendAssemblyId>
+                            <tarLongFileMode>posix</tarLongFileMode>
+                            <descriptors>
+                                <descriptor>src/assembly/distribution.xml</descriptor>
+                            </descriptors>
                         </configuration>
                     </execution>
                 </executions>

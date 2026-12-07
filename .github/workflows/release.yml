@@ -1,0 +1,138 @@
+name: release
+
+# The release: a tag that starts with a "v" (v0.1.0) builds the two distributions and puts them on
+# the release page of the repository, where they can be downloaded.
+#
+# The tag must carry the version of the project: the job fails when it does not, so that a release
+# can never carry the archives of another version.
+#
+# The job is idempotent: when the release already exists (the job is re-run), the assets are
+# uploaded again, overwriting the ones that are there.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  # The maven wrapper downloads the distribution of maven before the build. The mirror that serves
+  # it (the one of the local runs) is not reachable from the runners of the CI, so they download
+  # it from the canonical address of maven central instead.
+  MVNW_REPOURL: https://repo.maven.apache.org/maven2
+
+jobs:
+  release:
+    name: the distributions and the release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: the tag must carry the version of the project
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PROJECT_VERSION=$(./mvnw -B -q help:evaluate -Dexpression=project.version -DforceStdout | tail -n 1)
+          echo "the tag: ${TAG_VERSION}, the project: ${PROJECT_VERSION}"
+          if [ "$TAG_VERSION" != "$PROJECT_VERSION" ]; then
+            echo "the tag does not carry the version of the project" >&2
+            exit 1
+          fi
+
+      - name: the build
+        run: ./mvnw -B clean install
+
+      - name: the archives
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          for app in capture sink; do
+            ARCHIVE="cdc-${app}/target/cdc-${app}-${VERSION}-bin.tar.gz"
+            if [ ! -f "$ARCHIVE" ]; then
+              echo "the archive is missing: $ARCHIVE" >&2
+              exit 1
+            fi
+            ls -la "$ARCHIVE"
+          done
+          mkdir -p assets
+          cp cdc-capture/target/cdc-capture-${VERSION}-bin.tar.gz assets/
+          cp cdc-sink/target/cdc-sink-${VERSION}-bin.tar.gz assets/
+          cd assets
+          sha256sum *.tar.gz > sha256sum.txt
+          cat sha256sum.txt
+
+      - name: the layout of the archives
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf /tmp/dist
+          mkdir -p /tmp/dist
+          for app in capture sink; do
+            tar xzf "cdc-${app}/target/cdc-${app}-${VERSION}-bin.tar.gz" -C /tmp/dist
+          done
+          find /tmp/dist -mindepth 1 -maxdepth 2 | sort
+          for dir in /tmp/dist/*/; do
+            for expected in bin conf lib; do
+              if [ ! -d "${dir}${expected}" ]; then
+                echo "the archive is missing the directory ${expected}: ${dir}" >&2
+                exit 1
+              fi
+            done
+            if ! ls "${dir}"lib/*.jar >/dev/null 2>&1; then
+              echo "the archive has no add-on in its lib/: ${dir}" >&2
+              exit 1
+            fi
+          done
+
+      - name: the jars of the distributions must not conflict
+        # The add-ons all travel on the same classpath: a class that is in two jars and whose bytes
+        # differ is a class whose version depends on the order in which the JVM expands the
+        # wildcard of the classpath, an order the specification does not fix. The script compares
+        # the jars of the archives and fails when such a class is found.
+        run: |
+          set -euo pipefail
+          for dir in /tmp/dist/*/; do
+            python3 scripts/check-distribution.py "${dir}"cdc-*.jar "${dir}lib"
+          done
+
+      - name: the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<'EOF'
+          The distributions of the version __VERSION__ of the project.
+
+          * `cdc-capture-__VERSION__-bin.tar.gz` — the capture: the binlog of MySQL into a message queue.
+          * `cdc-sink-__VERSION__-bin.tar.gz` — the sink: a message queue into a target storage.
+
+          Unpack one of them, edit `conf/app.yml`, and start it with `./bin/start.sh`. The add-ons
+          are all in `lib/`: the message queues (Kafka, the Redis Streams, RocketMQ), the backends
+          of the HA mode (a JDBC database, Redis, ZooKeeper) and the landings (a JDBC database,
+          PostgreSQL, Elasticsearch).
+
+          A Java 21 runtime is the only thing that is needed: everything else is inside the
+          archive. The SHA-256 of the archives are in `sha256sum.txt`.
+          EOF
+          sed -i "s/__VERSION__/${VERSION}/g" notes.md
+
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "the release is already there, the assets are uploaded again"
+            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" assets/* \
+              --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes --verify-tag --latest
+          fi
+
+      - name: the release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME"

@@ -1,14 +1,10 @@
 package com.dyrnq.cdc.spi.sink;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import com.dyrnq.cdc.spi.SpiProviders;
 
 /**
  * Registry of the landing implementations: it discovers them with the Java SPI
@@ -24,9 +20,8 @@ import java.util.logging.Logger;
  */
 public final class SinkFactory {
 
-    private static final Logger LOG = Logger.getLogger(SinkFactory.class.getName());
-
-    private static final Map<String, SinkProvider> PROVIDERS = load();
+    private static final Map<String, SinkProvider> PROVIDERS =
+            SpiProviders.load(SinkProvider.class, SinkProvider::type, "sinks");
 
     private SinkFactory() {}
 
@@ -96,25 +91,6 @@ public final class SinkFactory {
                             + provider.getClass().getName() + ": " + e.getMessage(),
                     e);
         }
-    }
-
-    private static Map<String, SinkProvider> load() {
-        Map<String, SinkProvider> map = new LinkedHashMap<>();
-        try {
-            for (SinkProvider provider : ServiceLoader.load(SinkProvider.class, SinkProvider.class.getClassLoader())) {
-                String type = normalize(provider.type());
-                SinkProvider previous = map.put(type, provider);
-                if (previous != null) {
-                    throw new IllegalStateException("Two sink providers claim the type '" + type + "': "
-                            + previous.getClass().getName() + " and "
-                            + provider.getClass().getName());
-                }
-            }
-        } catch (ServiceConfigurationError e) {
-            LOG.log(Level.SEVERE, "A sink provider could not be loaded, it is ignored", e);
-        }
-        LOG.info("The sinks on the classpath: " + map.keySet());
-        return Collections.unmodifiableMap(map);
     }
 
     private static String normalize(String type) {

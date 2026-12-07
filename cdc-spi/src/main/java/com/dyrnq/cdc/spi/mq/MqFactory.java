@@ -1,14 +1,10 @@
 package com.dyrnq.cdc.spi.mq;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import com.dyrnq.cdc.spi.SpiProviders;
 
 /**
  * Registry of the message queues: it discovers the implementations with the Java SPI
@@ -23,8 +19,6 @@ import java.util.logging.Logger;
  */
 public final class MqFactory {
 
-    private static final Logger LOG = Logger.getLogger(MqFactory.class.getName());
-
     /**
      * The hint that tells where the implementation of the message queue comes from: no
      * implementation is built in, they are all add-on jars.
@@ -34,7 +28,8 @@ public final class MqFactory {
             + " application (cdc-mq-kafka.jar for kafka, cdc-mq-redis.jar for redis,"
             + " cdc-mq-rocketmq.jar for rocketmq).";
 
-    private static final Map<String, MqProvider> PROVIDERS = load();
+    private static final Map<String, MqProvider> PROVIDERS =
+            SpiProviders.load(MqProvider.class, MqProvider::type, "message queues");
 
     private MqFactory() {}
 
@@ -120,25 +115,6 @@ public final class MqFactory {
                             + provider.getClass().getName() + ": " + e.getMessage(),
                     e);
         }
-    }
-
-    private static Map<String, MqProvider> load() {
-        Map<String, MqProvider> map = new LinkedHashMap<>();
-        try {
-            for (MqProvider provider : ServiceLoader.load(MqProvider.class, MqProvider.class.getClassLoader())) {
-                String type = normalize(provider.type());
-                MqProvider previous = map.put(type, provider);
-                if (previous != null) {
-                    throw new IllegalStateException("Two MQ providers claim the type '" + type + "': "
-                            + previous.getClass().getName() + " and "
-                            + provider.getClass().getName());
-                }
-            }
-        } catch (ServiceConfigurationError e) {
-            LOG.log(Level.SEVERE, "An MQ provider could not be loaded, it is ignored", e);
-        }
-        LOG.info("The message queues on the classpath: " + map.keySet());
-        return Collections.unmodifiableMap(map);
     }
 
     private static String normalize(String type) {

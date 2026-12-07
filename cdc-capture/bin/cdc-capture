@@ -19,6 +19,13 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# The configuration of the distribution: the conf/app.yml of the directory that holds the bin/
+# directory. It is loaded on top of the one in the jar, so that the operator can edit it without
+# touching the jar. In the repository there is no conf/ directory, so nothing changes there.
+if [ -z "${CDC_CONFIG:-}" ] && [ -f "$HERE/../conf/app.yml" ]; then
+  export CDC_CONFIG="$HERE/../conf/app.yml"
+fi
+
 JAR=${CDC_JAR:-}
 if [ -z "$JAR" ]; then
   if [ -f "$HERE/../target/cdc-capture.jar" ]; then

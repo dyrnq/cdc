@@ -29,6 +29,8 @@ partition; the concurrency ceiling = the number of partitions.
 are **add-on jars** — the capture ships with none of them, and dropping `cdc-ha-jdbc` /
 `cdc-ha-zookeeper` / `cdc-ha-redis` (or one of your own) into the `lib/` directory turns the HA mode
 on, without touching the capture (see [Extension points](#extension-points-java-spi)).
+(**the archives of the release ship all of them in `lib/`: see
+[The distribution](#the-distribution-the-archives-of-the-release)**)
 **the message queue is pluggable the same way**: Kafka, the Redis Streams and RocketMQ are
 implementations of one contract, and switching from one to another is a configuration change only
 (`--cdc.capture.mq.type=rocketmq`); the wire format does not change. **None of them is built in**:
@@ -116,7 +118,68 @@ The contract of the landing is the fourth extension point of the SPI — see
 
 ---
 
+## The distribution (the archives of the release)
+
+The release page offers two archives: `cdc-capture-<version>-bin.tar.gz` and
+`cdc-sink-<version>-bin.tar.gz`. They hold the application, **all of its add-ons** and the scripts
+of the service, so a machine runs the pipeline without maven and without copying jars around.
+
+```bash
+curl -LO https://github.com/dyrnq/cdc/releases/download/v0.1.0/cdc-capture-0.1.0-bin.tar.gz
+tar xzf cdc-capture-0.1.0-bin.tar.gz
+cd cdc-capture-0.1.0
+```
+
+```text
+cdc-capture-0.1.0/
+├── cdc-capture.jar     the application itself (the fat jar)
+├── bin/
+│   ├── cdc-capture     the launcher (the foreground: it is what a container runs)
+│   ├── start.sh        starts the application in the background
+│   ├── stop.sh         stops it
+│   ├── status.sh       tells whether it runs (the exit code says it too)
+│   ├── restart.sh      stops it and starts it again, with the arguments of the last start
+│   └── logs.sh         follows the log
+├── conf/app.yml        the configuration: the copy that is meant to be edited
+├── lib/                the add-ons, with the libraries they need
+├── LICENSE
+└── README.md           the readme of the distribution
+```
+
+**The add-ons are all there**: `lib/` holds the implementations of the message queue (Kafka, the
+Redis Streams, RocketMQ), the backends of the HA mode (a JDBC database, Redis, ZooKeeper) and the
+landings of the sink (a JDBC database, PostgreSQL, Elasticsearch). The configuration names the one
+that is used (`cdc.capture.mq.type`, `cdc.capture.offset-store`, `cdc.capture.ha.elector`,
+`cdc.sink.sink.type`), the others are simply not opened. The archive is big (about 157 MB for the
+capture and 138 MB for the sink, the RocketMQ client alone is 96 MB of it) — that is the price of
+a distribution that needs nothing but a JRE.
+
+**The configuration is a file of its own**: `conf/app.yml` is loaded on top of the one in the jar,
+so it can be edited without touching the jar, and every option of it can also be given on the
+command line, which then has the priority:
+
+```bash
+./bin/start.sh --cdc.capture.mysql.host=10.0.0.9 --cdc.capture.mysql.username=cdc
+```
+
+The scripts of the service are the same for the capture and for the sink: they find the
+application by the name of its jar. `start.sh` refuses to start a second copy, writes the pid to
+`run/<app>.pid` and the log to `logs/<app>.log`, and `restart.sh` repeats the arguments of the
+last start.
+
+The libraries that several add-ons share (netty, gson, guava, the compression libraries, ...) are
+pinned to one version in the pom of the parent: on the classpath of the distribution they are the
+same bytes in every jar, so the order in which the JVM expands the wildcard of the classpath does
+not matter. The build proves it (`scripts/check-distribution.py` compares the jars of the
+distribution byte by byte, and the release fails when a class is in two jars with different bytes).
+
+---
+
 ## Quick start (local MySQL + Redis Streams)
+
+> **Or from the release archive**: the archives hold the add-ons already, so the steps below that
+> copy the jars into `lib/` are not needed — unpack the archive, edit `conf/app.yml`, and run
+> `./bin/start.sh` (see [The distribution](#the-distribution-the-archives-of-the-release)).
 
 The Redis Streams implementation of the message queue needs nothing but a Redis
 (`docker run -d --name redis -p 6379:6379 redis:7-alpine`); it is the shortest way to see the whole
@@ -3735,7 +3798,12 @@ cdc/
 ├── scripts/matrix-e2e-report.py the summary report of the end-to-end verification of the combinations
 ├── scripts/lib/            the adapters of the axes of the matrix (the queue, the HA mode, the landing, the position mode) and the source of the run (the version of MySQL)
 ├── scripts/lib/toxiproxy.sh the adapter of the toxiproxy (the faults of the source)
+├── scripts/check-distribution.py the verifier of the jars of the distribution (the same class with different bytes in two jars)
+├── dist/                  the files of the distribution: the scripts of the service and its readme
+├── dist/bin/              the scripts of the service (start, stop, status, restart, logs), shared by the capture and the sink
+├── dist/README.md         the readme of the distribution
 ├── .github/workflows/      the continuous integration (the build, the chaos test, the backends, the matrix)
+├── .github/workflows/release.yml the release: a tag builds the archives and puts them on the release page
 └── cdc-capture/Dockerfile, cdc-sink/Dockerfile
 ```
 
@@ -3745,6 +3813,21 @@ cdc/
 ./mvnw clean package -DskipTests
 docker build -t cdc-capture:0.1.0 cdc-capture
 docker build -t cdc-sink:0.1.0 cdc-sink
+```
+
+The build produces the archives of the distribution as well: `cdc-capture/target/cdc-capture-<version>-bin.tar.gz`
+and `cdc-sink/target/cdc-sink-<version>-bin.tar.gz`. They hold the fat jar, the add-ons, the
+configuration and the scripts of the service (see
+[The distribution](#the-distribution-the-archives-of-the-release)).
+
+The release is made by a tag: pushing `v0.1.0` builds the project, checks that the version of the
+tag is the version of the project, checks that the jars of the archives do not conflict, and puts
+the two archives (and the SHA-256 of them) on the release page. The job is idempotent: a release
+that is already there gets its assets uploaded again.
+
+```bash
+./mvnw versions:set -DnewVersion=0.1.0   # the version of the project
+git tag v0.1.0 && git push origin main --tags
 ```
 
 The base image is `eclipse-temurin:21-jre-noble` (Ubuntu 24.04 LTS, glibc 2.39, Temurin JRE 21).

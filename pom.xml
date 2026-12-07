@@ -43,14 +43,36 @@
         <rocketmq.client.version>5.5.1</rocketmq.client.version>
         <jedis.version>8.1.0</jedis.version>
         <jackson.version>2.23.0</jackson.version>
+        <!-- The annotations of Jackson are versioned on their own: the line of the core and
+             of the databind is 2.23.0, the line of the annotations is 2.23. -->
+        <jackson.annotations.version>2.23</jackson.annotations.version>
         <curator.version>5.9.0</curator.version>
         <zookeeper.version>3.9.7</zookeeper.version>
         <dropwizard.metrics.version>4.1.12.1</dropwizard.metrics.version>
         <snappy.version>1.1.10.5</snappy.version>
         <solon.version>4.2.0</solon.version>
         <slf4j.version>2.0.20</slf4j.version>
+        <!--
+          The libraries that more than one add-on drags in. They are pinned here because the
+          distribution of the release puts every add-on on the same classpath (the lib/
+          directory of the archive): two versions of the same library in two jars of that
+          directory is a conflict, and which one wins depends on the order in which the JVM
+          expands the wildcard of the classpath - an order the specification does not fix.
+          One version for the whole project makes the duplicates identical, and then the
+          order does not matter any more.
+        -->
+        <netty.version>4.1.138.Final</netty.version>
+        <guava.version>32.0.1-jre</guava.version>
+        <gson.version>2.15.0</gson.version>
+        <lz4.version>1.11.2</lz4.version>
+        <zstd.version>1.5.7-17</zstd.version>
+        <commons.codec.version>1.15</commons.codec.version>
+        <commons.logging.version>1.3.5</commons.logging.version>
+        <error.prone.version>2.50.0</error.prone.version>
+        <checker.qual.version>3.55.1</checker.qual.version>
         <junit.version>5.14.5</junit.version>
         <spotless.version>3.12.0</spotless.version>
+        <assembly.plugin.version>3.8.0</assembly.plugin.version>
     </properties>
 
     <dependencyManagement>
@@ -173,6 +195,90 @@
                 <groupId>com.fasterxml.jackson.core</groupId>
                 <artifactId>jackson-databind</artifactId>
                 <version>${jackson.version}</version>
+            </dependency>
+            <!-- The core and the annotations of Jackson are managed as well: the RocketMQ
+                 client drags in a jackson-core of its own (2.18.2), and the distribution of
+                 the release puts that jar next to the ones of the other add-ons. -->
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-core</artifactId>
+                <version>${jackson.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-annotations</artifactId>
+                <version>${jackson.annotations.version}</version>
+            </dependency>
+
+            <!--
+              The libraries that more than one add-on drags in. They come in transitively
+              (the RocketMQ client, the ZooKeeper client, the Kafka client, the Jedis client
+              and the client of Elasticsearch all want a version of their own), and the
+              versions they want are not the same. The distribution of the release puts
+              every add-on on one classpath, so the same library ends up in two jars of the
+              lib/ directory, and which of the two wins depends on the order in which the
+              JVM expands the wildcard of the classpath - an order that the specification
+              does not fix.
+
+              One version for the whole project makes the duplicates identical, and then the
+              order does not matter any more. The version that is picked is the newest one
+              of the two in every case: the netty of the ZooKeeper client (4.1.138), the
+              gson of the Jedis client (2.15.0), the lz4 and the zstd of the Kafka client
+              (1.11.2 and 1.5.7-17), the commons-codec of the client of Elasticsearch
+              (1.15). The line of netty is backward compatible inside itself, and the
+              others are the versions the clients of this project are tested with.
+            -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>${guava.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.code.gson</groupId>
+                <artifactId>gson</artifactId>
+                <version>${gson.version}</version>
+            </dependency>
+            <!-- The lz4 of Kafka is a fork (at.yawk.lz4), but it keeps the package of the
+                 original one (net.jpountz.lz4): the RocketMQ client and the Kafka client
+                 use the same artifact, so one version covers both. -->
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${lz4.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>commons-codec</groupId>
+                <artifactId>commons-codec</artifactId>
+                <version>${commons.codec.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>commons-logging</groupId>
+                <artifactId>commons-logging</artifactId>
+                <version>${commons.logging.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.errorprone</groupId>
+                <artifactId>error_prone_annotations</artifactId>
+                <version>${error.prone.version}</version>
+            </dependency>
+            <!-- The annotations of the checker framework: they come with the driver of
+                 PostgreSQL and with Guava, in two versions. -->
+            <dependency>
+                <groupId>org.checkerframework</groupId>
+                <artifactId>checker-qual</artifactId>
+                <version>${checker.qual.version}</version>
             </dependency>
             <!-- The client of Redis. It is used by the message queue over Redis Streams and by
                  the backends of the HA mode over Redis. -->
@@ -304,6 +410,13 @@
                         -->
                         <forceCreation>true</forceCreation>
                     </configuration>
+                </plugin>
+                <!-- The plugin that builds the distribution of the release: the archive with
+                     the fat jar, the add-ons, the configuration and the scripts. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-assembly-plugin</artifactId>
+                    <version>${assembly.plugin.version}</version>
                 </plugin>
                 <plugin>
                     <groupId>com.diffplug.spotless</groupId>

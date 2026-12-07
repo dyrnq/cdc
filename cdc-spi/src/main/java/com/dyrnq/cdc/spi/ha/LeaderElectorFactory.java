@@ -1,14 +1,10 @@
 package com.dyrnq.cdc.spi.ha;
 
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import com.dyrnq.cdc.spi.SpiProviders;
 
 /**
  * Registry of the leader elections: it discovers the implementations with the Java SPI
@@ -20,9 +16,8 @@ import java.util.logging.Logger;
  */
 public final class LeaderElectorFactory {
 
-    private static final Logger LOG = Logger.getLogger(LeaderElectorFactory.class.getName());
-
-    private static final Map<String, LeaderElectorProvider> PROVIDERS = load();
+    private static final Map<String, LeaderElectorProvider> PROVIDERS =
+            SpiProviders.load(LeaderElectorProvider.class, LeaderElectorProvider::type, "leader electors");
 
     private LeaderElectorFactory() {}
 
@@ -77,26 +72,6 @@ public final class LeaderElectorFactory {
                             + provider.getClass().getName() + ": " + e.getMessage(),
                     e);
         }
-    }
-
-    private static Map<String, LeaderElectorProvider> load() {
-        Map<String, LeaderElectorProvider> map = new LinkedHashMap<>();
-        try {
-            for (LeaderElectorProvider provider :
-                    ServiceLoader.load(LeaderElectorProvider.class, LeaderElectorProvider.class.getClassLoader())) {
-                String type = normalize(provider.type());
-                LeaderElectorProvider previous = map.put(type, provider);
-                if (previous != null) {
-                    throw new IllegalStateException("Two leader elector providers claim the type '" + type + "': "
-                            + previous.getClass().getName() + " and "
-                            + provider.getClass().getName());
-                }
-            }
-        } catch (ServiceConfigurationError e) {
-            LOG.log(Level.SEVERE, "A leader elector provider could not be loaded, it is ignored", e);
-        }
-        LOG.info("The leader electors on the classpath: " + map.keySet());
-        return Collections.unmodifiableMap(map);
     }
 
     private static String normalize(String type) {
