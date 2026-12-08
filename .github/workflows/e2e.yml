@@ -81,7 +81,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the images
@@ -145,7 +151,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the chaos test
@@ -237,7 +249,17 @@ jobs:
       - name: the clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client postgresql-client
+          # The clients alone are enough: the metapackage of the mysql client drags the server
+          # in, and the server cannot be configured on a runner (its postinst starts a service
+          # that never comes up). The clients that are already there work.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          if ! command -v psql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          command -v mysql
+          command -v psql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the client of ZooKeeper
@@ -320,7 +342,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the cluster of the capture
@@ -403,7 +431,17 @@ jobs:
       - name: the clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client postgresql-client
+          # The clients alone are enough: the metapackage of the mysql client drags the server
+          # in, and the server cannot be configured on a runner (its postinst starts a service
+          # that never comes up). The clients that are already there work.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          if ! command -v psql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          command -v mysql
+          command -v psql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the landings
@@ -472,7 +510,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
@@ -536,7 +580,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
@@ -590,7 +640,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the refusal of Kafka
@@ -641,7 +697,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the purged binlog
@@ -689,7 +751,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of a corrupted offset
@@ -742,7 +810,17 @@ jobs:
       - name: the clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client postgresql-client
+          # The clients alone are enough: the metapackage of the mysql client drags the server
+          # in, and the server cannot be configured on a runner (its postinst starts a service
+          # that never comes up). The clients that are already there work.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          if ! command -v psql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          command -v mysql
+          command -v psql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the big transaction
@@ -797,7 +875,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
@@ -855,7 +939,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the filtering
@@ -942,7 +1032,17 @@ jobs:
       - name: the clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client postgresql-client
+          # The clients alone are enough: the metapackage of the mysql client drags the server
+          # in, and the server cannot be configured on a runner (its postinst starts a service
+          # that never comes up). The clients that are already there work.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          if ! command -v psql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          command -v mysql
+          command -v psql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the time types
@@ -1008,7 +1108,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the RocketMQ e2e
@@ -1091,7 +1197,17 @@ jobs:
       - name: the clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client postgresql-client
+          # The clients alone are enough: the metapackage of the mysql client drags the server
+          # in, and the server cannot be configured on a runner (its postinst starts a service
+          # that never comes up). The clients that are already there work.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          if ! command -v psql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          command -v mysql
+          command -v psql
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the client of ZooKeeper

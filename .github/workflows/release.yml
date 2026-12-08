@@ -71,7 +71,13 @@ jobs:
       - name: the mysql client
         run: |
           sudo apt-get update
-          sudo apt-get install -y mysql-client
+          # The client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that
+          # never comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
 
       - name: the archives
         run: |
