@@ -247,17 +247,49 @@ public class RocketMqConsumer implements MqConsumer {
                 return out;
             }
             RebalanceImpl rebalance = consumer.getDefaultMQPushConsumerImpl().getRebalanceImpl();
-            for (MessageQueue queue : rebalance.getProcessQueueTable().keySet()) {
-                Long offset = queryOffset(factory, queue);
-                if (offset == null) {
-                    continue;
-                }
-                Map<String, Long> queues = out.computeIfAbsent(
-                        RocketMqTopics.logical(queue.getTopic(), separator), k -> new LinkedHashMap<String, Long>());
-                queues.put(String.valueOf(queue.getQueueId()), offset);
-            }
+            out = offsetsOf(
+                    new ArrayList<>(rebalance.getProcessQueueTable().keySet()),
+                    separator,
+                    queue -> queryOffset(factory, queue));
         } catch (Exception e) {
             LOG.log(Level.WARNING, "failed to read the committed offsets: " + e.getMessage(), e);
+        }
+        return out;
+    }
+
+    /**
+     * The offsets the broker committed, per topic and per queue.
+     *
+     * <p><b>A queue whose offset the broker does not know is skipped</b>: the broker does not know
+     * the offset of a queue the group has just started on (it writes the offsets of a group every
+     * few seconds). Such a queue must not hide the offsets of the other ones — the progress of the
+     * consumer group has to stay readable.
+     *
+     * @param queues    the queues of the consumer
+     * @param separator the separator of the topic names on the broker
+     * @param query     reads the offset of a queue from the broker
+     * @return the topic (in the CDC topic space) -&gt; the queue -&gt; the offset
+     */
+    static Map<String, Map<String, Long>> offsetsOf(List<MessageQueue> queues, String separator, OffsetQuery query) {
+        Map<String, Map<String, Long>> out = new LinkedHashMap<>();
+        for (MessageQueue queue : queues) {
+            Long offset;
+            try {
+                offset = query.offsetOf(queue);
+            } catch (Exception e) {
+                // The broker does not know the offset of this queue yet: the offsets of the
+                // other queues are still worth reporting.
+                LOG.log(
+                        Level.FINE,
+                        "the broker does not know the offset of " + queue.getTopic() + ": " + e.getMessage());
+                continue;
+            }
+            if (offset == null) {
+                continue;
+            }
+            Map<String, Long> offsets = out.computeIfAbsent(
+                    RocketMqTopics.logical(queue.getTopic(), separator), k -> new LinkedHashMap<String, Long>());
+            offsets.put(String.valueOf(queue.getQueueId()), offset);
         }
         return out;
     }
@@ -576,6 +608,19 @@ public class RocketMqConsumer implements MqConsumer {
             }
             return false;
         }
+    }
+
+    /**
+     * Reads the offset of a queue from the broker.
+     */
+    interface OffsetQuery {
+
+        /**
+         * @param queue the queue
+         * @return the offset the broker committed, {@code null} when it does not know one
+         * @throws Exception when the broker cannot be asked
+         */
+        Long offsetOf(MessageQueue queue) throws Exception;
     }
 
     /**

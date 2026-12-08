@@ -14,7 +14,10 @@
 #      operation) and the name of the topic is rebuilt in the CDC topic space;
 #   5. the name of the topic on the broker is the CDC one with a separator: RocketMQ does not
 #      accept dots in the name of a topic (flink.demo.t_order -> flink-demo-t_order);
-#   6. the sink commits its offsets on the broker, and they are readable (/offsets).
+#   6. the sink commits its offsets on the broker, and they are readable (/offsets);
+#   7. the topics of the tables whose name holds the separator, or a character the broker does
+#      not accept, are escaped on the broker (flink.demo.t-order -> flink-demo-t%Sorder), every
+#      table of the source has a topic of its own, and the broker holds no unescaped topic.
 #
 # The RocketMQ implementation is an add-on: the jar (cdc-mq-rocketmq) is dropped into the lib/
 # directory of the capture and of the sink, the same way the backends of the HA mode are.
@@ -60,17 +63,37 @@ SINK_PORT=${SINK_PORT:-8095}
 
 # the database and the table of the test
 DB=${DB:-demo}
-# The table carries a stamp, so that every run has a topic of its own: a topic of a previous run
-# still holds its messages on the broker, and the consumer would deliver them again.
+# The stamp of the run: the names of the tables carry it, so that every run has topics of its
+# own: a topic of a previous run still holds its messages on the broker, and the consumer would
+# deliver them again.
+STAMP=${STAMP:-$(date +%s)}
 OWN_TABLE=0
 if [ -z "${TABLE:-}" ]; then
-  TABLE="t_rmq_$(date +%s)"
+  TABLE="t_rmq_$STAMP"
   OWN_TABLE=1
 fi
-# the rows of the test
+# The rows of the test
 ROWS=${ROWS:-10}
 # how many times the row that carries the order is updated
 UPDATES=${UPDATES:-5}
+# The separator between the parts of a topic name on the broker (the default of the
+# implementation): the dots of the CDC topic become it.
+SEPARATOR=${SEPARATOR:--}
+# The second database of the test: its name holds the separator, so the topic of its table is
+# escaped on the broker.
+DB_SEPARATOR=${DB_SEPARATOR:-"${DB}-x"}
+# The cases of the escaping: the name of a database or of a table holds the separator, or a
+# character the broker does not accept. The topic of every case is escaped on the broker, and
+# the two cases whose names hold the separator do not share a topic: the plain replacement of
+# the dots would have put them on the same one.
+# Every case is "db|table|marker": the marker is the order_no of the row of the case, it tells
+# the row of the case apart in the log of the sink.
+CASES=(
+  "$DB|t-rmq-$STAMP|RMQ-SEPARATOR"
+  "$DB|t-rmq.$STAMP|RMQ-DOT"
+  "$DB|t rmq $STAMP|RMQ-SPACE"
+  "$DB_SEPARATOR|t_order|RMQ-DATABASE"
+)
 
 # the RocketMQ that the script starts when there is none
 RMQ_IMAGE=${RMQ_IMAGE:-apache/rocketmq:5.3.0}
@@ -83,10 +106,6 @@ RMQ_NAMESRV_PORT=${RMQ_NAMESRV_PORT:-9876}
 RMQ_BROKER_PORT=${RMQ_BROKER_PORT:-10911}
 # auto: start a RocketMQ when there is none, 1: always start one, 0: never
 ROCKETMQ_MANAGE=${ROCKETMQ_MANAGE:-auto}
-
-# the topic in the CDC topic space and the one on the broker (RocketMQ has no dots)
-CDC_TOPIC="flink.$DB.$TABLE"
-PHYSICAL_TOPIC="flink-$DB-$TABLE"
 
 FAILED=0
 PIDS=()
@@ -104,6 +123,13 @@ cleanup() {
   if [ "$OWN_TABLE" = "1" ]; then
     mysql_root "$DB" -e "DROP TABLE IF EXISTS $TABLE;" >/dev/null 2>&1 || true
   fi
+  # the tables of the cases and the database of the one whose name holds the separator
+  for case in "${CASES[@]}"; do
+    db=$(case_fields "$case" | sed -n 1p)
+    table=$(case_fields "$case" | sed -n 2p)
+    mysql_root "$db" -e "DROP TABLE IF EXISTS \`$table\`;" >/dev/null 2>&1 || true
+  done
+  mysql_root -e "DROP DATABASE IF EXISTS \`$DB_SEPARATOR\`;" >/dev/null 2>&1 || true
   if [ "$STARTED_ROCKETMQ" = "1" ]; then
     stop_rocketmq
   fi
@@ -112,6 +138,73 @@ trap cleanup EXIT
 
 mysql_root() {
   mysql -h"$MYSQL_HOST" -P"$MYSQL_PORT" -u"$MYSQL_ROOT_USER" -p"$MYSQL_ROOT_PASSWORD" "$@" 2>/dev/null
+}
+
+# The name of a topic on the broker: physical_topic <topic in the CDC topic space>
+#
+# The rule of the escaping, written again here: the dots of the CDC topic become the separator,
+# the separator and the characters the broker does not accept are escaped (the separator becomes
+# %S, the other ones %XX of their UTF-8 bytes, the % itself %25). The rule is written here and
+# not taken from the implementation, so that the test checks the implementation against the rule
+# and not against itself.
+physical_topic() {
+  python3 - "$1" "$SEPARATOR" <<'PY'
+import sys
+
+topic, separator = sys.argv[1], sys.argv[2]
+accepted = set("|abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+out = []
+i = 0
+while i < len(topic):
+    char = topic[i]
+    if char == ".":
+        out.append(separator)
+    elif topic.startswith(separator, i):
+        out.append("%S")
+        i += len(separator)
+        continue
+    elif char == "%":
+        out.append("%25")
+    elif char in accepted:
+        out.append(char)
+    else:
+        out.append("".join("%%%02X" % byte for byte in char.encode("utf-8")))
+    i += 1
+print("".join(out))
+PY
+}
+
+# The name of a topic on the broker as it was before the escaping: the dots become the separator
+# and nothing else. It is the name the implementation must not use any more: two tables whose
+# names hold the separator end up on the same one.
+plain_topic() {
+  python3 -c 'import sys; print(sys.argv[1].replace(".", sys.argv[2]))' "$1" "$SEPARATOR"
+}
+
+# The database, the table and the marker of a case: case_fields <case>
+case_fields() {
+  local db table marker
+  IFS='|' read -r db table marker <<< "$1"
+  printf '%s\n%s\n%s\n' "$db" "$table" "$marker"
+}
+
+# The DDL of the tables of the cases: every one of them has the shape of the table of the test.
+# The names are quoted, they hold the separator, a dot or a space.
+cases_ddl() {
+  local case db table
+  for case in "${CASES[@]}"; do
+    db=$(case_fields "$case" | sed -n 1p)
+    table=$(case_fields "$case" | sed -n 2p)
+    echo "CREATE DATABASE IF NOT EXISTS \`$db\`;"
+    echo "CREATE TABLE IF NOT EXISTS \`$db\`.\`$table\` ("
+    echo "  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,"
+    echo "  order_no VARCHAR(64) NOT NULL,"
+    echo "  amount DECIMAL(18,4) NOT NULL DEFAULT 0.0000,"
+    echo "  PRIMARY KEY(id),"
+    echo "  UNIQUE KEY uk_order_no(order_no)"
+    echo ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
+    echo "DELETE FROM \`$db\`.\`$table\`;"
+  done
 }
 
 # The value of a field of the JSON of an endpoint: json_get <url> <path>
@@ -152,22 +245,23 @@ except Exception:
 PY
 }
 
-# The messages of the sink that belong to the topic of the test
+# The messages of the sink that belong to a topic: handled_lines <topic>
 handled_lines() {
-  grep -F "[SINK] topic=$CDC_TOPIC " "$WORK/sink.log" 2>/dev/null || true
+  grep -F "[SINK] topic=$1 " "$WORK/sink.log" 2>/dev/null || true
 }
 
-# The number of the messages of the topic of the test that the sink handled
+# The number of the messages of a topic that the sink handled: handled_count <topic>
 handled_count() {
-  handled_lines | grep -c "" || true
+  handled_lines "$1" | grep -c "" || true
 }
 
-# Waits until the sink handled at least <want> messages: wait_for_handled <want> <timeout>
+# Waits until the sink handled at least <want> messages of a topic:
+# wait_for_handled <topic> <want> <timeout>
 wait_for_handled() {
-  local want="$1" timeout="$2" count=0
+  local topic="$1" want="$2" timeout="$3" count=0
   local deadline=$(( $(date +%s) + timeout ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    count=$(handled_count)
+    count=$(handled_count "$topic")
     [ -n "$count" ] || count=0
     [ "$count" -ge "$want" ] && return 0
     sleep 1
@@ -175,10 +269,51 @@ wait_for_handled() {
   return 1
 }
 
+# Waits until the sink committed its offset on a topic: wait_for_offset <topic> <timeout>
+#
+# The broker writes the offsets of the consumer group every few seconds: the offset of a topic
+# that was consumed a moment ago is not on the broker yet.
+wait_for_offset() {
+  local topic="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    case "$(json_get "localhost:$SINK_PORT/offsets" committed)" in
+      *"$topic"*) return 0 ;;
+    esac
+    sleep 2
+  done
+  return 1
+}
+
 # The order_no of the messages of the topic of the test, in the order they were handled
 handled_order_nos() {
-  handled_lines | grep -oE '"order_no":"[^"]*"' | sed 's/^"order_no":"//; s/"$//' || true
+  handled_lines "$CDC_TOPIC" | grep -oE '"order_no":"[^"]*"' | sed 's/^"order_no":"//; s/"$//' || true
 }
+
+# ---------------------------------------------------------------------------
+# the topics
+# ---------------------------------------------------------------------------
+# The topic of the test in the CDC topic space and the one on the broker (RocketMQ has no
+# dots): the name of the table of the test holds neither the separator nor a character the
+# broker does not accept, so the name on the broker is the CDC one with the dots replaced.
+CDC_TOPIC="flink.$DB.$TABLE"
+PHYSICAL_TOPIC=$(physical_topic "$CDC_TOPIC")
+
+# The topics of the cases: the name of a database or of a table holds the separator, or a
+# character the broker does not accept, so the name on the broker is escaped.
+CASE_TOPICS=()
+CASE_PHYSICAL_TOPICS=()
+CASE_PLAIN_TOPICS=()
+for case in "${CASES[@]}"; do
+  db=$(case_fields "$case" | sed -n 1p)
+  table=$(case_fields "$case" | sed -n 2p)
+  CASE_TOPICS+=("flink.$db.$table")
+  CASE_PHYSICAL_TOPICS+=("$(physical_topic "flink.$db.$table")")
+  CASE_PLAIN_TOPICS+=("$(plain_topic "flink.$db.$table")")
+done
+
+# The DDL of the tables of the cases
+CASES_DDL=$(cases_ddl)
 
 # ---------------------------------------------------------------------------
 # the RocketMQ
@@ -214,6 +349,10 @@ flushDiskType = ASYNC_FLUSH
 namesrvAddr = $RMQ_NAMESRV_CONTAINER:$RMQ_NAMESRV_PORT
 brokerIP1 = 127.0.0.1
 listenPort = $RMQ_BROKER_PORT
+# The topics of the cases of the escaping are not created before the test: the broker has to
+# create them when the capture publishes to them, so that the list of the topics tells which
+# names the implementation used.
+autoCreateTopicEnable = true
 EOF
 
   docker rm -f "$RMQ_NAMESRV_CONTAINER" "$RMQ_BROKER_CONTAINER" >/dev/null 2>&1 || true
@@ -262,16 +401,30 @@ wait_for_broker() {
   return 1
 }
 
-# Creates the topic of the test on the broker, so that the sink finds it when it starts
+# Creates a topic on the broker, so that the sink finds it when it starts: create_topic <topic>
 create_topic() {
   docker exec "$RMQ_BROKER_CONTAINER" sh mqadmin updateTopic \
-    -n "$RMQ_NAMESRV_ADDR" -c DefaultCluster -t "$PHYSICAL_TOPIC" >/dev/null 2>&1 || true
+    -n "$RMQ_NAMESRV_ADDR" -c DefaultCluster -t "$1" >/dev/null 2>&1 || true
 }
 
 # The topics the broker knows about
 broker_topics() {
   docker exec "$RMQ_BROKER_CONTAINER" sh mqadmin topicList \
     -n "$RMQ_NAMESRV_ADDR" 2>/dev/null || true
+}
+
+# Waits until the broker knows a topic: wait_for_topic <topic> <timeout>
+#
+# The name server learns the topics of the broker with its heartbeat (every 30 seconds), so the
+# list of the topics is not up to date right after a topic was created.
+wait_for_topic() {
+  local want="$1" timeout="$2"
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    broker_topics | grep -qxF "$want" && return 0
+    sleep 2
+  done
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -313,9 +466,11 @@ port_open "$NAMESRV_HOST" "$NAMESRV_PORT" \
 info "the name server is at $NAMESRV"
 
 if [ "$STARTED_ROCKETMQ" = "1" ]; then
-  # The topic of the test is created before the sink starts, so that the consumer knows its route
-  # right away (otherwise it takes a poll of the name server to find it)
-  create_topic
+  # The topic of the test is created before the sink starts, so that the consumer knows its
+  # route right away (otherwise it takes a poll of the name server to find it).
+  # The topics of the cases are not created on purpose: the broker has to hold them only if the
+  # implementation published to them, otherwise the check of their names would prove nothing.
+  create_topic "$PHYSICAL_TOPIC"
 fi
 
 # ---------------------------------------------------------------------------
@@ -347,6 +502,8 @@ CREATE TABLE IF NOT EXISTS $DB.$TABLE (
 
 DELETE FROM $DB.$TABLE;
 
+$CASES_DDL
+
 CREATE USER IF NOT EXISTS '$CDC_USER'@'%' IDENTIFIED BY '$CDC_PASSWORD';
 GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '$CDC_USER'@'%';
 FLUSH PRIVILEGES;
@@ -374,25 +531,28 @@ CDC_JAR="$CAPTURE_JAR" CDC_LIB="$LIB_DIR" "$CAPTURE_LAUNCHER" \
   --cdc.capture.mysql.username="$CDC_USER" \
   --cdc.capture.mysql.password="$CDC_PASSWORD" \
   --cdc.capture.mysql.server-id=10001 \
-  --cdc.capture.mysql.include-databases="$DB" \
+  --cdc.capture.mysql.include-databases="$DB,$DB_SEPARATOR" \
   --cdc.capture.mq.type=rocketmq \
   --cdc.capture.mq.env=PROD \
   --cdc.capture.mq.options.namesrv="$NAMESRV" \
+  --cdc.capture.mq.options.topic-separator="$SEPARATOR" \
   --cdc.capture.offset-options.path="$WORK/offset.json" \
   > "$WORK/capture.log" 2>&1 &
 PIDS+=($!)
 
 log "starting the sink (mq=rocketmq)"
-# The pattern is narrowed down to the topic of the test: the broker may still hold the messages
+# The pattern is narrowed down to the topics of the test: the broker may still hold the messages
 # of the topics of the previous runs, and a message that the sink cannot decode would block the
-# topic it belongs to.
+# topic it belongs to. The pattern is in the CDC topic space: the names of the databases and of
+# the tables hold the separator, and the topic on the broker is escaped.
 CDC_JAR="$SINK_JAR" CDC_LIB="$LIB_DIR" "$SINK_LAUNCHER" \
   --server.port="$SINK_PORT" \
   --cdc.sink.mq.type=rocketmq \
   --cdc.sink.mq.env=PROD \
   --cdc.sink.mq.group-id="$GROUP_ID" \
-  --cdc.sink.mq.topic-pattern="^flink\\.$DB\\.$TABLE.*" \
+  --cdc.sink.mq.topic-pattern="^flink\\.($DB|$DB_SEPARATOR)\\..*" \
   --cdc.sink.mq.options.namesrv="$NAMESRV" \
+  --cdc.sink.mq.options.topic-separator="$SEPARATOR" \
   --cdc.sink.instance-id=rocketmq-e2e \
   > "$WORK/sink.log" 2>&1 &
 PIDS+=($!)
@@ -452,13 +612,34 @@ mysql_root "$DB" -e "DELETE FROM $TABLE WHERE order_no='RMQ-01';"
 # the number of the messages: the rows, the row of the order, its updates and the deletion
 EXPECTED=$(( ROWS + 1 + UPDATES + 1 ))
 
-if wait_for_handled "$EXPECTED" 120; then
+if wait_for_handled "$CDC_TOPIC" "$EXPECTED" 120; then
   pass "the sink handled the $EXPECTED messages"
 else
-  fail "the sink handled only $(handled_count) of the $EXPECTED messages"
+  fail "the sink handled only $(handled_count "$CDC_TOPIC") of the $EXPECTED messages"
   tail -30 "$WORK/sink.log" >&2
   exit 1
 fi
+
+# One row per case of the escaping: the topic of a case is escaped on the broker, and the sink
+# has to find it. The broker creates the topic when the capture publishes to it, so the sink
+# picks it up when it refreshes its subscription.
+log "inserting the rows of the cases of the escaping"
+for case in "${CASES[@]}"; do
+  db=$(case_fields "$case" | sed -n 1p)
+  table=$(case_fields "$case" | sed -n 2p)
+  marker=$(case_fields "$case" | sed -n 3p)
+  mysql_root "$db" -e "INSERT INTO \`$table\`(order_no,amount) VALUES ('$marker',1.0000);"
+done
+
+for i in "${!CASES[@]}"; do
+  topic=${CASE_TOPICS[$i]}
+  if wait_for_handled "$topic" 1 120; then
+    pass "the sink handled the row of $topic"
+  else
+    fail "the sink did not handle the row of $topic"
+    tail -30 "$WORK/sink.log" >&2
+  fi
+done
 
 # ---------------------------------------------------------------------------
 # 6. the verification
@@ -497,28 +678,86 @@ else
   grep "\[SINK\]" "$WORK/sink.log" | head -3 >&2
 fi
 
+# the rows of the cases of the escaping landed on the topic of their own table
+log "checking the rows of the cases of the escaping"
+for i in "${!CASES[@]}"; do
+  db=$(case_fields "${CASES[$i]}" | sed -n 1p)
+  table=$(case_fields "${CASES[$i]}" | sed -n 2p)
+  marker=$(case_fields "${CASES[$i]}" | sed -n 3p)
+  topic=${CASE_TOPICS[$i]}
+  LINE="[SINK] topic=$topic op=insert db=$db table=$table "
+  if grep -qF "$LINE" "$WORK/sink.log" \
+     && grep -F "$LINE" "$WORK/sink.log" | grep -qF "\"order_no\":\"$marker\""; then
+    pass "the row of $db.$table landed on the topic of its own table"
+  else
+    fail "the row of $db.$table did not land on the topic of its own table"
+    handled_lines "$topic" | tail -3 >&2
+  fi
+done
+
+# every table of the source has a topic of its own: the plain replacement of the dots would have
+# put the two cases whose names hold the separator on the same topic
+log "checking that every table of the source has a topic of its own"
+DUPLICATED=$(printf '%s\n' "${CASE_PHYSICAL_TOPICS[@]}" | sort | uniq -d)
+if [ -z "$DUPLICATED" ]; then
+  pass "the topics of the cases are all different"
+else
+  fail "the topics of the cases are not all different:$DUPLICATED"
+fi
+
 # ---------------------------------------------------------------------------
 # 7. the offsets
 # ---------------------------------------------------------------------------
 log "checking the committed offsets"
-OFFSETS=$(json_get "localhost:$SINK_PORT/offsets" committed)
-info "$OFFSETS"
-case "$OFFSETS" in
-  *"$CDC_TOPIC"*) pass "the sink committed its offsets on the broker" ;;
-  *) fail "the committed offsets are empty" ;;
-esac
+# The broker writes the offsets of the consumer group every few seconds: the offset of a topic
+# that was consumed a moment ago is not on the broker yet, so the check waits for it.
+for topic in "$CDC_TOPIC" "${CASE_TOPICS[@]}"; do
+  if wait_for_offset "$topic" 90; then
+    pass "the sink committed its offset on $topic"
+  else
+    fail "the sink did not commit its offset on $topic"
+    json_get "localhost:$SINK_PORT/offsets" committed >&2
+  fi
+done
+info "$(json_get "localhost:$SINK_PORT/offsets" committed)"
 
 # ---------------------------------------------------------------------------
 # 8. the topic on the broker
 # ---------------------------------------------------------------------------
 if [ "$STARTED_ROCKETMQ" = "1" ]; then
   log "checking the name of the topic on the broker"
-  TOPICS=$(broker_topics)
-  if echo "$TOPICS" | grep -q "^$PHYSICAL_TOPIC"; then
+  if wait_for_topic "$PHYSICAL_TOPIC" 90; then
     pass "the topic on the broker is $PHYSICAL_TOPIC (RocketMQ has no dots)"
   else
     fail "the topic on the broker is not $PHYSICAL_TOPIC"
-    echo "$TOPICS" >&2
+    broker_topics >&2
+  fi
+
+  # the topics of the cases are escaped on the broker: the sink found them and consumed them
+  log "checking the topics of the cases of the escaping on the broker"
+  for i in "${!CASES[@]}"; do
+    physical=${CASE_PHYSICAL_TOPICS[$i]}
+    if wait_for_topic "$physical" 90; then
+      pass "the topic of ${CASE_TOPICS[$i]} is on the broker: $physical"
+    else
+      fail "the topic of ${CASE_TOPICS[$i]} is not on the broker: $physical"
+      broker_topics >&2
+    fi
+  done
+
+  # the broker holds no topic of the plain replacement of the dots: the separator inside a name
+  # is escaped, so two tables do not end up on the same topic
+  log "checking that the broker holds no unescaped topic"
+  UNESCAPED=""
+  for physical in "${CASE_PLAIN_TOPICS[@]}"; do
+    if broker_topics | grep -qxF "$physical"; then
+      UNESCAPED="$UNESCAPED $physical"
+    fi
+  done
+  if [ -z "$UNESCAPED" ]; then
+    pass "the broker holds no unescaped topic"
+  else
+    fail "the broker holds the unescaped topics:$UNESCAPED"
   fi
 fi
 

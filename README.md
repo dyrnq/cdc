@@ -3533,7 +3533,9 @@ takeover, the split brain and the minority) is a script too:
 
 The end-to-end verification of the **RocketMQ** implementation of the message queue (the rows
 arrive, the order of the changes of a row survives the round trip, the headers survive, the sink
-commits its offsets on the broker) is a script too:
+commits its offsets on the broker, the topics of the tables whose name holds the separator or a
+character the broker does not accept are escaped on the broker and every table of the source has a
+topic of its own) is a script too:
 
 ```bash
 ./scripts/rocketmq-e2e.sh             # a RocketMQ of its own is started with docker and stopped at the end

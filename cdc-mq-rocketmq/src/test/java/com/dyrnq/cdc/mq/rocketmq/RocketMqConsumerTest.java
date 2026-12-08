@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import org.apache.rocketmq.common.message.MessageQueue;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.spi.mq.MqMessage;
@@ -75,5 +77,38 @@ class RocketMqConsumerTest {
         assertEquals(1, delivered.size());
         assertSame(newer, delivered.get(0), "the newest delivery is the one that is kept");
         assertTrue(older.expired(), "the older delivery is over");
+    }
+
+    @Test
+    @DisplayName("a queue whose offset the broker does not know does not hide the other offsets")
+    void aQueueWithoutAnOffsetDoesNotHideTheOtherOnes() {
+        List<MessageQueue> queues = List.of(
+                new MessageQueue("flink-demo-t_order", "broker-a", 0),
+                new MessageQueue("flink-demo-t%Sorder", "broker-a", 0),
+                new MessageQueue("flink-demo-t_order", "broker-a", 1));
+
+        Map<String, Map<String, Long>> offsets = RocketMqConsumer.offsetsOf(queues, "-", queue -> {
+            if (queue.getTopic().endsWith("%Sorder")) {
+                // the group has just started on this queue: the broker does not know its offset
+                throw new IllegalStateException("the offset of the queue is not found");
+            }
+            return (long) queue.getQueueId();
+        });
+
+        assertEquals(1, offsets.size(), "the topic of the queue without an offset is not there");
+        assertEquals(
+                Map.of("0", 0L, "1", 1L),
+                offsets.get("flink.demo.t_order"),
+                "the offsets of the other queues are hidden");
+    }
+
+    @Test
+    @DisplayName("the offsets are reported in the CDC topic space")
+    void theOffsetsAreInTheCdcTopicSpace() {
+        List<MessageQueue> queues = List.of(new MessageQueue("flink-demo-t%Sorder", "broker-a", 0));
+
+        Map<String, Map<String, Long>> offsets = RocketMqConsumer.offsetsOf(queues, "-", queue -> 42L);
+
+        assertEquals(Map.of("flink.demo.t-order", Map.of("0", 42L)), offsets);
     }
 }
