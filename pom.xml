@@ -49,7 +49,7 @@
         <curator.version>5.9.0</curator.version>
         <zookeeper.version>3.9.7</zookeeper.version>
         <dropwizard.metrics.version>4.1.12.1</dropwizard.metrics.version>
-        <snappy.version>1.1.10.5</snappy.version>
+        <snappy.version>1.1.10.12</snappy.version>
         <solon.version>4.2.0</solon.version>
         <slf4j.version>2.0.20</slf4j.version>
         <!--
@@ -318,7 +318,8 @@
             </dependency>
             <!-- The compression of the snapshots of the ZooKeeper server. The server declares it
                  as provided, so it is only needed by the tests that run an ensemble of their
-                 own. The version is the one of the ensemble of ZooKeeper itself. -->
+                 own. The version is the one of the ensemble of ZooKeeper itself, with the
+                 patches that fix the flaws of the decompression. -->
             <dependency>
                 <groupId>org.xerial.snappy</groupId>
                 <artifactId>snappy-java</artifactId>
