@@ -15,7 +15,8 @@ import com.dyrnq.cdc.spi.SpiOptions;
  *     <li>{@code send-timeout-ms} — the timeout of a send (default {@code 3000})</li>
  *     <li>{@code retry-times} — the retries of a failed send (default {@code 2})</li>
  *     <li>{@code topic-separator} — the character that replaces the dots of a topic name
- *     (default {@code -}, see {@link RocketMqTopics})</li>
+ *     (default {@code -}, see {@link RocketMqTopics}); it has to be a character the broker
+ *     accepts</li>
  *     <li>{@code consume-from-where} — {@code earliest} (default) or {@code latest}</li>
  *     <li>{@code consume-thread-min} / {@code consume-thread-max} — the threads of the consumer
  *     (default {@code 1} / {@code 1}; more than one thread breaks the order of the changes of a
@@ -93,14 +94,16 @@ public class RocketMqOptions {
     }
 
     /**
+     * The character that replaces the dots of a topic name.
+     *
+     * <p>It is checked here, so that a separator the broker does not accept is refused when the
+     * producer or the consumer is created, and not when the first message is sent.
+     *
      * @return the character that replaces the dots of a topic name
      */
     public String topicSeparator() {
         String separator = options.getAny(RocketMqTopics.DEFAULT_SEPARATOR, "topic-separator", "topicSeparator");
-        if (separator == null || separator.isEmpty()) {
-            return RocketMqTopics.DEFAULT_SEPARATOR;
-        }
-        return separator;
+        return RocketMqTopics.separator(separator);
     }
 
     /**

@@ -2,6 +2,7 @@ package com.dyrnq.cdc.mq.rocketmq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,10 +38,19 @@ class RocketMqProducerTest {
      * @return a message of the topic of the test
      */
     private static MqMessage message(String key) {
+        return message("flink.demo.t_order", key);
+    }
+
+    /**
+     * @param topic the topic of the message
+     * @param key   the key of the message
+     * @return a message of the topic
+     */
+    private static MqMessage message(String topic, String key) {
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("cdc.db", "demo");
         headers.put("cdc.table", "t_order");
-        return new MqMessage("flink.demo.t_order", key, "{\"op\":0}".getBytes(StandardCharsets.UTF_8), headers);
+        return new MqMessage(topic, key, "{\"op\":0}".getBytes(StandardCharsets.UTF_8), headers);
     }
 
     /**
@@ -143,6 +153,22 @@ class RocketMqProducerTest {
                 "a name server that is down was taken for a permanent failure: " + e.getMessage());
     }
 
+    @Test
+    @DisplayName("the messages of two tables whose names hold the separator do not share a topic")
+    void twoTablesDoNotShareATopic() throws Exception {
+        FakeProducer fake = new FakeProducer(SendStatus.SEND_OK);
+        RocketMqProducer producer = producer(fake);
+
+        producer.send(message("flink.demo.t-order", "42"));
+        String first = fake.topic();
+        producer.send(message("flink.demo-t.order", "42"));
+        String second = fake.topic();
+
+        assertEquals("flink-demo-t%Sorder", first, "the topic of the first table is wrong");
+        assertEquals("flink-demo%St-order", second, "the topic of the second table is wrong");
+        assertNotEquals(first, second, "the two tables of the source must not share a topic");
+    }
+
     /**
      * A producer that answers a status instead of talking to a broker.
      */
@@ -167,6 +193,11 @@ class RocketMqProducerTest {
          * The key of the last message.
          */
         private String key;
+
+        /**
+         * The topic of the last message.
+         */
+        private String topic;
 
         FakeProducer(SendStatus status) {
             this(status, null);
@@ -196,11 +227,19 @@ class RocketMqProducerTest {
             return key;
         }
 
+        /**
+         * @return the topic of the last message
+         */
+        String topic() {
+            return topic;
+        }
+
         @Override
         public SendResult send(Message msg)
                 throws MQClientException, RemotingException, MQBrokerException, InterruptedException {
             sends++;
             key = msg.getKeys();
+            topic = msg.getTopic();
             if (failure != null) {
                 throwIt();
             }

@@ -396,12 +396,20 @@ Then the same two processes, with a different type and the options of the implem
 --cdc.sink.mq.group-id=cdc-sink
 ```
 
-Two things differ from Kafka on the wire, and both are handled by the implementation:
+Three things differ from Kafka on the wire, and all of them are handled by the implementation:
 
 - **RocketMQ does not accept dots in the name of a topic** (`flink.demo.t_order` is not a legal
   name). The implementation maps the CDC topic to a physical one by replacing the dots with
   dashes (`flink-demo-t_order`) and maps it back when it consumes, so the topic of the CDC topic
   space stays the same. The separator is configurable (`topic-separator`).
+- **A table whose name holds the separator gets a topic of its own.** Replacing the dots alone
+  would put `flink.demo.t-order` and `flink.demo-t.order` on the same topic
+  (`flink-demo-t-order`), and the sink would land the changes of a table it did not subscribe
+  to. The separator (and every character the broker does not accept) is therefore **escaped** in
+  the physical name: `flink.demo.t-order` becomes `flink-demo-t%Sorder`. The escape is
+  reversible, so the topic of a message and the pattern of the sink stay exact. **The topics of
+  the tables whose name holds the separator change** — the messages that are already in the old
+  topic stay there, and the sink has to consume that topic once more to get them.
 - **RocketMQ has no key based routing**: `Message.setKeys(...)` alone does not choose the queue.
   The implementation selects the queue by the key (the primary key of the row), so **the changes
   of one row keep their order** — the same guarantee the partition assignment gives in Kafka.
@@ -447,7 +455,9 @@ flink.<db>.ddl               a DDL that names no table (CREATE/DROP DATABASE, CR
 The topic space is the same for every implementation. A broker that does not accept dots in the
 name of a topic (RocketMQ) maps it to a physical name — `flink.<db>.<table>` becomes
 `flink-<db>-<table>` — and maps it back when it consumes, so the contract of the topic does not
-change.
+change. The mapping is injective: a table whose name holds the separator of the broker gets a
+physical name of its own (`flink.demo.t-order` becomes `flink-demo-t%Sorder`), so that two
+tables of the source never share a topic.
 
 ### Body
 
@@ -2211,7 +2221,7 @@ The options of the message queue implementations:
 | `redis`        | `tls-cert-file` / `tls-key-file` | —        | the certificate and the private key of the client (PKCS#8), for a mutual TLS   |
 | `redis`        | `tls-verify-hostname`   | `true`             | whether the name of the host has to match the certificate of the server       |
 | `rocketmq`     | `namesrv`               | `127.0.0.1:9876`   | the name server                                                               |
-| `rocketmq`     | `topic-separator`       | `-`                | the separator of the physical topic name (RocketMQ has no dots)               |
+| `rocketmq`     | `topic-separator`       | `-`                | the separator of the physical topic name (RocketMQ has no dots); it has to be a character the broker accepts |
 | `rocketmq`     | `consume-from-where`    | `earliest`         | where the consumer starts when there is no committed offset                  |
 | `rocketmq`     | `consume-thread-max`    | `1`                | the consume threads; the order of the changes of a row depends on it         |
 | `rocketmq`     | `producer-group`        | `cdc-capture`      | the group of the producer                                                    |
