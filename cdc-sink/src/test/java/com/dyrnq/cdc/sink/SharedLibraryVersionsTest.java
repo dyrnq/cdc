@@ -39,7 +39,7 @@ class SharedLibraryVersionsTest {
     static {
         PINNED.put("io.netty:netty-all", "4.1.138.Final");
         PINNED.put("io.netty:netty-common", "4.1.138.Final");
-        PINNED.put("com.google.guava:guava", "32.0.1-jre");
+        PINNED.put("com.google.guava:guava", "33.8.0-jre");
         PINNED.put("com.google.code.gson:gson", "2.15.0");
         PINNED.put("at.yawk.lz4:lz4-java", "1.11.4");
         PINNED.put("commons-codec:commons-codec", "1.15");
