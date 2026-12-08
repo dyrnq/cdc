@@ -1,11 +1,16 @@
 package com.dyrnq.cdc.capture.offset;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import com.dyrnq.cdc.model.BinlogOffset;
 import com.dyrnq.cdc.spi.offset.OffsetStore;
 import com.dyrnq.cdc.spi.offset.OffsetStoreCorruptedException;
@@ -23,6 +28,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * process is killed halfway through, it is the temporary file that is left behind, the offset file
  * itself is either the old one or the new one. A rename is atomic within a single file system.
  *
+ * <p><b>The write must be durable</b>: an atomic rename is not enough, the content of the
+ * temporary file has to be on the disk before the file is renamed (a rename that reaches the disk
+ * before the content does leaves a file that holds nothing after a crash), and the rename itself
+ * has to be on the disk of the directory before the save returns (otherwise the old name comes
+ * back after a power loss). A crash or a power loss therefore leaves the old offset or the new one
+ * on the disk — never a file that holds nothing and never the old offset after the new one was
+ * saved.
+ *
  * <p><b>A write that fails is not ignored</b>: the storage throws, like the shared ones do, so that
  * the publisher retries the batch. The offset does not move past a batch that was not persisted,
  * and the process does not carry on with an offset that is not on the disk.
@@ -39,6 +52,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * the offset of the leader it replaces).
  */
 public class FileOffsetStore implements OffsetStore {
+
+    private static final Logger LOG = Logger.getLogger(FileOffsetStore.class.getName());
 
     private final Path file;
 
@@ -96,7 +111,11 @@ public class FileOffsetStore implements OffsetStore {
     }
 
     /**
-     * Saves the offset (atomic write).
+     * Saves the offset (atomic and durable write).
+     *
+     * <p>The content of the temporary file is written to the disk before the file is renamed, and
+     * the rename is written to the disk of the directory before the save returns: a crash or a
+     * power loss leaves the old offset or the new one on the disk.
      *
      * @param offset the offset; {@code null} means ignore
      * @throws IllegalStateException when the offset cannot be written: the publisher retries the
@@ -118,15 +137,76 @@ public class FileOffsetStore implements OffsetStore {
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Files.write(tempFile, mapper.writeValueAsBytes(node));
-            try {
-                Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                // Very few file systems do not support an atomic rename, fall back to a plain replace
-                Files.move(tempFile, file, StandardCopyOption.REPLACE_EXISTING);
-            }
+            write(tempFile, mapper.writeValueAsBytes(node));
+            // The content has to be on the disk before the file is renamed: a rename that reaches
+            // the disk first leaves a file that holds nothing after a crash.
+            syncFile(tempFile);
+            move(tempFile, file);
+            // The rename has to be on the disk of the directory too, or the old name comes back
+            // after a power loss.
+            syncDirectory(parent);
         } catch (IOException e) {
             throw new IllegalStateException("failed to save the offset: " + file, e);
+        }
+    }
+
+    /**
+     * Writes the content of the temporary file.
+     *
+     * @param path  the file
+     * @param bytes the content
+     * @throws IOException when the file cannot be written
+     */
+    void write(Path path, byte[] bytes) throws IOException {
+        Files.write(path, bytes);
+    }
+
+    /**
+     * Writes the content of the file to the disk.
+     *
+     * @param path the file
+     * @throws IOException when the file cannot be written to the disk
+     */
+    void syncFile(Path path) throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+    }
+
+    /**
+     * Renames the temporary file.
+     *
+     * @param source the temporary file
+     * @param target the offset file
+     * @throws IOException when the file cannot be renamed
+     */
+    void move(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            // Very few file systems do not support an atomic rename, fall back to a plain replace
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * Writes the name of the file to the disk of the directory.
+     *
+     * <p>The directory cannot always be synced: Windows does not allow it, and a file system that
+     * does not support it refuses the call. The failure is logged and the save goes on - the
+     * content of the offset is on the disk all the same, only the name of the file could come back
+     * after a power loss.
+     *
+     * @param directory the directory of the offset file
+     */
+    void syncDirectory(Path directory) {
+        if (directory == null) {
+            return;
+        }
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.FINE, "the directory cannot be synced: " + directory, e);
         }
     }
 
