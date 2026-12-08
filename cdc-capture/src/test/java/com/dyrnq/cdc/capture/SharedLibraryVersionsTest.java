@@ -37,8 +37,8 @@ class SharedLibraryVersionsTest {
     private static final Map<String, String> PINNED = new LinkedHashMap<>();
 
     static {
-        PINNED.put("io.netty:netty-all", "4.1.138.Final");
-        PINNED.put("io.netty:netty-common", "4.1.138.Final");
+        PINNED.put("io.netty:netty-all", "4.1.142.Final");
+        PINNED.put("io.netty:netty-common", "4.1.142.Final");
         PINNED.put("com.google.guava:guava", "33.8.0-jre");
         PINNED.put("com.google.code.gson:gson", "2.15.0");
         PINNED.put("at.yawk.lz4:lz4-java", "1.11.4");
