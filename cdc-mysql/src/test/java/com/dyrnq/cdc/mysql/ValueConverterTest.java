@@ -220,6 +220,19 @@ class ValueConverterTest {
     }
 
     @Test
+    @DisplayName("an ENUM whose candidate value holds a control character is rendered as it is")
+    void enumColumnWithAControlCharacter() {
+        ColumnMeta column = column(Types.INTEGER);
+        column.setKind(Kind.ENUM);
+        // the candidate values are decoded when the COLUMN_TYPE of the source is parsed
+        column.setEnumValues(List.of("line1\nline2", "a\\b", "q'r"));
+
+        assertEquals("line1\nline2", ValueConverter.convert(column, 1, 0));
+        assertEquals("a\\b", ValueConverter.convert(column, 2, 0));
+        assertEquals("q'r", ValueConverter.convert(column, 3, 0));
+    }
+
+    @Test
     @DisplayName("a SET is restored into a comma separated string from its bit mask")
     void setColumn() {
         ColumnMeta column = column(Types.INTEGER);

@@ -41,6 +41,11 @@ class TableSchemaCacheTest {
     private static final String CHARSET_TABLE = "t_charset";
 
     /**
+     * A table whose ENUM holds the characters that MySQL escapes in the {@code COLUMN_TYPE}.
+     */
+    private static final String ESCAPE_TABLE = "t_enum_escapes";
+
+    /**
      * A table whose name holds a {@code _}: the name is a pattern for the JDBC metadata, so the
      * columns of {@link #POLLUTED_BY} come back with it.
      */
@@ -87,6 +92,14 @@ class TableSchemaCacheTest {
                     + "lat VARCHAR(64) CHARACTER SET latin1 NULL, "
                     + "utf VARCHAR(64) CHARACTER SET utf8mb4 NULL, "
                     + "qty INT NOT NULL DEFAULT 0, "
+                    + "PRIMARY KEY(id)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            // the candidate values hold the characters that MySQL escapes in the COLUMN_TYPE:
+            // a line feed, a carriage return, a NUL, a backslash, a double quote and a
+            // single quote
+            st.execute("CREATE TABLE " + ESCAPE_TABLE + " ("
+                    + "id BIGINT NOT NULL, "
+                    + "e ENUM('line1\\nline2','a\\\\b','x\"y','q''r','cr\\rhere','nul\\0here') NOT NULL, "
                     + "PRIMARY KEY(id)"
                     + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
             st.execute("CREATE TABLE " + POLLUTED_TABLE + " ("
@@ -146,6 +159,30 @@ class TableSchemaCacheTest {
     void parseEnumEscapedQuote() {
         assertEquals(List.of("a'b", "c"), TableSchemaCache.parseEnumValues("enum('a''b','c')"));
         assertEquals(List.of("a'b", "c"), TableSchemaCache.parseEnumValues("enum('a\\'b','c')"));
+    }
+
+    @Test
+    @DisplayName("the escaped characters of an ENUM are decoded")
+    void parseEnumEscapes() {
+        // the COLUMN_TYPE that the JDBC gives back for
+        // ENUM('line1\nline2','a\\b','x"y','q''r') - the "\n" is the two characters
+        // (a backslash and an n) and it stands for a line feed
+        assertEquals(
+                List.of("line1\nline2", "a\\b", "x\"y", "q'r"),
+                TableSchemaCache.parseEnumValues("enum('line1\\nline2','a\\\\b','x\"y','q''r')"));
+    }
+
+    @Test
+    @DisplayName("the control characters of an ENUM are decoded")
+    void parseEnumControlEscapes() {
+        assertEquals(
+                List.of("cr\rhere", "nul\0here", "tab\there", "bs\bhere", "ctl\032here"),
+                TableSchemaCache.parseEnumValues(
+                        "enum('cr\\rhere','nul\\0here','tab\\there','bs\\bhere','ctl\\Zhere')"));
+        // the double quote stands for itself
+        assertEquals(List.of("x\"y"), TableSchemaCache.parseEnumValues("enum('x\\\"y')"));
+        // an escape that MySQL does not know keeps the character without its backslash
+        assertEquals(List.of("q"), TableSchemaCache.parseEnumValues("enum('\\q')"));
     }
 
     @Test
@@ -267,6 +304,22 @@ class TableSchemaCacheTest {
             assertEquals("id", schema.column(0).getName());
             assertEquals("note", schema.column(1).getName());
             assertEquals(List.of("id"), schema.getPrimaryKeys(), "the primary key of another table came back");
+        }
+    }
+
+    @Test
+    @DisplayName("the candidate values of an ENUM that holds the control characters are read as they are")
+    void readsTheEnumCandidateValuesWithControlCharacters() throws SQLException {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        try (TableSchemaCache cache = new TableSchemaCache(url(), USER, PASSWORD)) {
+            TableSchema schema = cache.get(DB, ESCAPE_TABLE);
+            assertNotNull(schema);
+            // the COLUMN_TYPE of the source escapes these characters, they have to be decoded
+            // before they can be used
+            assertEquals(
+                    List.of("line1\nline2", "a\\b", "x\"y", "q'r", "cr\rhere", "nul\0here"),
+                    column(schema, "e").getEnumValues());
         }
     }
 

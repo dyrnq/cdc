@@ -46,6 +46,11 @@ class EnumValueCaptureTest {
 
     private static final String TABLE = "t_enum_value";
 
+    /**
+     * A table whose ENUM holds the characters that MySQL escapes in the {@code COLUMN_TYPE}.
+     */
+    private static final String ESCAPE_TABLE = "t_enum_escape";
+
     private static Connection admin;
 
     @BeforeAll
@@ -67,6 +72,13 @@ class EnumValueCaptureTest {
                     + "id INT NOT NULL, "
                     + "e ENUM(' new ','paid') NOT NULL, "
                     + "s SET(' x ','y') NULL, "
+                    + "PRIMARY KEY(id)"
+                    + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            // the candidate values hold the characters that MySQL escapes in the COLUMN_TYPE:
+            // a line feed and a carriage return
+            st.execute("CREATE TABLE " + ESCAPE_TABLE + " ("
+                    + "id INT NOT NULL, "
+                    + "e ENUM('line1\\nline2','cr\\rhere') NOT NULL, "
                     + "PRIMARY KEY(id)"
                     + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
         } catch (SQLException e) {
@@ -92,6 +104,33 @@ class EnumValueCaptureTest {
     void theCapturePublishesTheValueOfTheCandidate() throws Exception {
         Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
 
+        List<CdcRecord> records = capture("INSERT INTO " + DB + "." + TABLE + " VALUES (1, ' new ', ' x ')");
+
+        CdcRecord record = records.get(0);
+        assertEquals(" new", record.getRow().get("e"), "the value of the ENUM is published as it is");
+        assertEquals(" x", record.getRow().get("s"), "the value of the SET is published as it is");
+    }
+
+    @Test
+    @DisplayName("the value of an ENUM that holds a control character is published as it is")
+    void theCapturePublishesTheValueOfACandidateWithAControlCharacter() throws Exception {
+        Assumptions.assumeTrue(admin != null, "the local MySQL is unavailable, skipping");
+
+        List<CdcRecord> records = capture("INSERT INTO " + DB + "." + ESCAPE_TABLE + " VALUES (1, 'line1\\nline2')");
+
+        CdcRecord record = records.get(0);
+        assertEquals(
+                "line1\nline2", record.getRow().get("e"), "the control character of the ENUM is published as it is");
+    }
+
+    /**
+     * Captures the records of the insert that follows.
+     *
+     * @param insert the insert to run once the capture runs
+     * @return the records that arrived
+     * @throws Exception when the capture does not deliver anything
+     */
+    private List<CdcRecord> capture(String insert) throws Exception {
         String file;
         long position;
         try (Statement st = admin.createStatement();
@@ -135,7 +174,7 @@ class EnumValueCaptureTest {
             source.start();
             Thread.sleep(2000L);
             try (Statement st = admin.createStatement()) {
-                st.execute("INSERT INTO " + DB + "." + TABLE + " VALUES (1, ' new ', ' x ')");
+                st.execute(insert);
             }
 
             assertTrue(
@@ -143,9 +182,7 @@ class EnumValueCaptureTest {
                     "no record arrived, the capture is blocked: " + source.blocked());
             assertFalse(source.blocked(), "the capture is blocked on the value of an ENUM");
 
-            CdcRecord record = records.get(0);
-            assertEquals(" new", record.getRow().get("e"), "the value of the ENUM is published as it is");
-            assertEquals(" x", record.getRow().get("s"), "the value of the SET is published as it is");
+            return records;
         } finally {
             source.stop();
         }

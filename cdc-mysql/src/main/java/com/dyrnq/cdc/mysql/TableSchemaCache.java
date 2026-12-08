@@ -587,7 +587,7 @@ public class TableSchemaCache implements Closeable {
             char c = body.charAt(i);
             if (inQuote) {
                 if (c == '\\' && i + 1 < body.length()) {
-                    current.append(body.charAt(++i));
+                    current.append(decodeEscape(body.charAt(++i)));
                     continue;
                 }
                 if (c == '\'') {
@@ -628,6 +628,40 @@ public class TableSchemaCache implements Closeable {
             values.add(candidate(current, quoted));
         }
         return values;
+    }
+
+    /**
+     * Decodes the escaped character of a MySQL string literal.
+     *
+     * <p>The {@code COLUMN_TYPE} of an ENUM / SET writes the control characters of a candidate
+     * value in the C style ({@code \n} for the line feed, {@code \r} for the carriage return,
+     * {@code \0} for the NUL, ...), so they have to be decoded: otherwise the candidate value
+     * that reaches the destination is not the one the source holds. The backslash of an escape
+     * sequence that MySQL does not know is dropped and the character that follows it is kept,
+     * which is what MySQL does with the string literals too.
+     *
+     * @param escaped the character that follows the backslash
+     * @return the character the escape sequence stands for
+     */
+    private static char decodeEscape(char escaped) {
+        switch (escaped) {
+            case '0':
+                return '\0';
+            case 'b':
+                return '\b';
+            case 'n':
+                return '\n';
+            case 'r':
+                return '\r';
+            case 't':
+                return '\t';
+            case 'Z':
+                return '\032';
+            default:
+                // '\\', '\'' and '"' stand for themselves, and an unknown escape keeps the
+                // character without its backslash
+                return escaped;
+        }
     }
 
     /**
