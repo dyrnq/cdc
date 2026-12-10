@@ -1431,6 +1431,18 @@ public class JdbcSinkWriter implements SinkWriter {
      * @return the statement, rewritten
      */
     protected String rewriteDdl(String ddl, SinkRecord record, String schema, String table) {
+        if (DdlRewriter.isRename(ddl)) {
+            // A rename may name several tables at a time (RENAME TABLE a TO b, c TO d): every
+            // name it names is rewritten, the old ones and the new ones. Only the first one
+            // used to be rewritten, so the destination renamed a table that was not there, and
+            // the rows of the other tables landed in a table that did not exist.
+            if (DdlRewriter.renamePairs(ddl).isEmpty()) {
+                LOG.warning("The names of the tables of the rename cannot be read, the statement is applied as it is: "
+                        + ddl);
+                return ddl;
+            }
+            return DdlRewriter.rewriteRename(dialect, ddl, schema, options::tableName);
+        }
         return DdlRewriter.rewrite(dialect, ddl, record.database(), record.table(), schema, table);
     }
 

@@ -246,7 +246,8 @@ public class PostgresSinkWriter extends JdbcSinkWriter {
             // there is no statement to apply: a DDL change that carries no text is not a failure
             return List.of();
         }
-        List<String> translated = MysqlDdlTranslator.translate(ddl, record.database(), record.table(), schema, table);
+        List<String> translated =
+                MysqlDdlTranslator.translate(ddl, record.database(), record.table(), schema, table, options::tableName);
         if (translated == null) {
             throw new UntranslatableDdlException("The DDL of the source cannot be translated into the DDL of"
                     + " PostgreSQL, so it cannot be applied to the destination: " + ddl);

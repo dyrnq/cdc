@@ -370,8 +370,42 @@ public class BinlogEventRouter {
 
         // After a DDL the column set of the table may have changed, so the schema cache has to be
         // invalidated, otherwise the rows are silently misaligned
-        if (!db.isEmpty() && !table.isEmpty()) {
-            schemaCache.invalidate(db, table);
+        invalidateSchema(sql, db, table);
+    }
+
+    /**
+     * Invalidates the schema cache of the tables a DDL changes.
+     *
+     * <p>A rename may change several tables at a time ({@code RENAME TABLE a TO b, c TO d}): the
+     * cache of every table it names has to be invalidated, the old ones and the new ones. The
+     * cache of a new name may hold the schema of an older table that had that name, and the rows
+     * would then be decoded against the columns of that other table.
+     *
+     * @param sql   the statement of the DDL
+     * @param db    the database of the table of the DDL
+     * @param table the table of the DDL
+     */
+    private void invalidateSchema(String sql, String db, String table) {
+        List<DdlDetector.RenameTarget> targets = DdlDetector.renameTargets(sql);
+        if (targets.isEmpty()) {
+            if (!db.isEmpty() && !table.isEmpty()) {
+                schemaCache.invalidate(db, table);
+            }
+            return;
+        }
+        for (DdlDetector.RenameTarget target : targets) {
+            String oldDb = target.db() != null ? target.db() : db;
+            String newDb = target.newDb() != null ? target.newDb() : oldDb;
+            if (!oldDb.isEmpty()
+                    && target.oldTable() != null
+                    && !target.oldTable().isEmpty()) {
+                schemaCache.invalidate(oldDb, target.oldTable());
+            }
+            if (!newDb.isEmpty()
+                    && target.newTable() != null
+                    && !target.newTable().isEmpty()) {
+                schemaCache.invalidate(newDb, target.newTable());
+            }
         }
     }
 

@@ -4,8 +4,10 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import com.dyrnq.cdc.sink.jdbc.DdlRewriter;
 import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
 
 /**
@@ -70,6 +72,31 @@ public final class MysqlDdlTranslator {
      *         this class knows (the caller refuses it then)
      */
     public static List<String> translate(String ddl, String sourceDb, String sourceTable, String schema, String table) {
+        return translate(ddl, sourceDb, sourceTable, schema, table, UnaryOperator.identity());
+    }
+
+    /**
+     * Translates a statement of MySQL into the statements of PostgreSQL.
+     *
+     * @param ddl         the statement of MySQL
+     * @param sourceDb    the database of the source (the name of the database is dropped, the
+     *                    destination has its own schema)
+     * @param sourceTable the table of the source
+     * @param schema      the schema of the destination
+     * @param table       the table of the destination
+     * @param mapper      the name of a table of the destination, for the name of a table of the
+     *                    source (a rename names several tables, and the name of every one of
+     *                    them has to be mapped)
+     * @return the statements of PostgreSQL, {@code null} when the statement is not a DDL of MySQL
+     *         this class knows (the caller refuses it then)
+     */
+    public static List<String> translate(
+            String ddl,
+            String sourceDb,
+            String sourceTable,
+            String schema,
+            String table,
+            UnaryOperator<String> mapper) {
         if (ddl == null || ddl.isBlank()) {
             return null;
         }
@@ -92,7 +119,7 @@ public final class MysqlDdlTranslator {
             return List.of("TRUNCATE TABLE " + target);
         }
         if (upper.startsWith("RENAME TABLE")) {
-            return renameTable(sql, target);
+            return renameTable(sql, schema, mapper);
         }
         if (upper.startsWith("CREATE ") && upper.contains("INDEX")) {
             return createIndex(sql, target);
@@ -476,18 +503,28 @@ public final class MysqlDdlTranslator {
     /**
      * Translates a {@code RENAME TABLE}.
      *
+     * <p>A rename may name several tables at a time ({@code RENAME TABLE a TO b, c TO d}): every
+     * one of them is renamed with a statement of its own, because PostgreSQL renames one table at
+     * a time.
+     *
      * @param sql    the statement of MySQL
-     * @param target the fully qualified name of the table of the destination
+     * @param schema the schema of the destination
+     * @param mapper the name of a table of the destination, for the name of a table of the source
      * @return the statements of PostgreSQL
      */
-    private static List<String> renameTable(String sql, String target) {
-        String rest = sql.substring("RENAME TABLE".length());
-        int to = rest.toUpperCase(Locale.ROOT).indexOf(" TO ");
-        if (to < 0) {
+    private static List<String> renameTable(String sql, String schema, UnaryOperator<String> mapper) {
+        List<DdlRewriter.RenamePair> pairs = DdlRewriter.renamePairs(sql);
+        if (pairs.isEmpty()) {
             return List.of();
         }
-        String newName = unquote(rest.substring(to + 4).trim());
-        return List.of("ALTER TABLE " + target + " RENAME TO " + quote(newName));
+        List<String> statements = new ArrayList<>();
+        for (DdlRewriter.RenamePair pair : pairs) {
+            // the new name of a table of PostgreSQL cannot be qualified: the table stays in the
+            // schema it is in
+            statements.add("ALTER TABLE " + DIALECT.qualifiedName(schema, mapper.apply(pair.oldTable())) + " RENAME TO "
+                    + quote(mapper.apply(pair.newTable())));
+        }
+        return statements;
     }
 
     /**

@@ -156,6 +156,32 @@ class MysqlDdlTranslatorTest {
     }
 
     @Test
+    @DisplayName("every table of a rename is renamed")
+    void everyTableOfARenameIsRenamed() {
+        // A rename may name several tables at a time: PostgreSQL renames one table at a time,
+        // so every table of the rename needs a statement of its own
+        List<String> statements = translate("RENAME TABLE `t_order` TO `t_order_v2`, `t_customer` TO `t_customer_v2`");
+        assertEquals(2, statements.size(), "the tables of the rename were not all renamed");
+        assertEquals("ALTER TABLE \"landing\".\"t_order\" RENAME TO \"t_order_v2\"", statements.get(0));
+        assertEquals("ALTER TABLE \"landing\".\"t_customer\" RENAME TO \"t_customer_v2\"", statements.get(1));
+    }
+
+    @Test
+    @DisplayName("the names of the tables of a rename are mapped")
+    void theNamesOfARenameAreMapped() {
+        List<String> statements = MysqlDdlTranslator.translate(
+                "RENAME TABLE `t_order` TO `t_order_v2`, `t_customer` TO `t_customer_v2`",
+                SOURCE_DB,
+                SOURCE_TABLE,
+                SCHEMA,
+                "p_t_order",
+                name -> "p_" + name);
+        assertEquals(2, statements.size());
+        assertEquals("ALTER TABLE \"landing\".\"p_t_order\" RENAME TO \"p_t_order_v2\"", statements.get(0));
+        assertEquals("ALTER TABLE \"landing\".\"p_t_customer\" RENAME TO \"p_t_customer_v2\"", statements.get(1));
+    }
+
+    @Test
     @DisplayName("an index is created")
     void anIndexIsCreated() {
         List<String> statements = translate("CREATE INDEX `idx_name` ON `t_order` (`name`)");

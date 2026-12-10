@@ -1,0 +1,159 @@
+package com.dyrnq.cdc.sink.jdbc;
+
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * A connection that does not talk to a database and that remembers the statements that were
+ * executed on it.
+ *
+ * <p>It is a dynamic proxy: the tests of the landing do not need a database, they only need to
+ * know what the landing did.
+ */
+final class RecordingConnection {
+
+    /**
+     * The statements that were executed on the connection.
+     */
+    private final List<String> statements = new ArrayList<>();
+
+    /**
+     * Whether the connection was closed.
+     */
+    private boolean closed;
+
+    /**
+     * The connection itself: it is the same object for the whole life of the fake one.
+     */
+    private final Connection proxy = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (p, method, args) -> {
+                switch (method.getName()) {
+                    case "isClosed":
+                        return closed;
+                    case "isValid":
+                        return !closed;
+                    case "close":
+                        closed = true;
+                        return null;
+                    case "getAutoCommit":
+                        return Boolean.TRUE;
+                    case "setAutoCommit":
+                    case "commit":
+                    case "rollback":
+                        return null;
+                    case "createStatement":
+                        return statement();
+                    case "prepareStatement":
+                        return preparedStatement();
+                    case "toString":
+                        return "the recording connection";
+                    case "hashCode":
+                        return System.identityHashCode(p);
+                    case "equals":
+                        return p == args[0];
+                    default:
+                        return null;
+                }
+            });
+
+    /**
+     * @return the connection
+     */
+    Connection connection() {
+        return proxy;
+    }
+
+    /**
+     * The statements that were executed on the connection.
+     *
+     * @return the statements
+     */
+    List<String> statements() {
+        return statements;
+    }
+
+    /**
+     * A prepared statement: it answers that the schema of the destination exists, so that the
+     * landing does not try to create it.
+     *
+     * @return the statement
+     */
+    private Statement preparedStatement() {
+        return (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[] {PreparedStatement.class},
+                (p, method, args) -> {
+                    switch (method.getName()) {
+                        case "executeQuery":
+                            return resultSet();
+                        case "setString":
+                        case "close":
+                            return null;
+                        case "toString":
+                            return "the recording prepared statement";
+                        case "hashCode":
+                            return System.identityHashCode(p);
+                        case "equals":
+                            return p == args[0];
+                        default:
+                            return null;
+                    }
+                });
+    }
+
+    /**
+     * A result set that holds one row: the schema of the destination exists.
+     *
+     * @return the result set
+     */
+    private ResultSet resultSet() {
+        return (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(), new Class<?>[] {ResultSet.class}, (p, method, args) -> {
+                    switch (method.getName()) {
+                        case "next":
+                            return Boolean.TRUE;
+                        case "close":
+                            return null;
+                        case "toString":
+                            return "the recording result set";
+                        case "hashCode":
+                            return System.identityHashCode(p);
+                        case "equals":
+                            return p == args[0];
+                        default:
+                            return null;
+                    }
+                });
+    }
+
+    /**
+     * A statement that remembers what was executed on it.
+     *
+     * @return the statement
+     */
+    private Statement statement() {
+        return (Statement) Proxy.newProxyInstance(
+                Statement.class.getClassLoader(), new Class<?>[] {Statement.class}, (p, method, args) -> {
+                    switch (method.getName()) {
+                        case "execute":
+                            statements.add(String.valueOf(args[0]));
+                            return Boolean.TRUE;
+                        case "close":
+                            return null;
+                        case "toString":
+                            return "the recording statement";
+                        case "hashCode":
+                            return System.identityHashCode(p);
+                        case "equals":
+                            return p == args[0];
+                        default:
+                            return null;
+                    }
+                });
+    }
+}

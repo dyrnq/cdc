@@ -1,5 +1,7 @@
 package com.dyrnq.cdc.mysql;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -69,6 +71,17 @@ public final class DdlDetector {
             "^(?:CREATE\\s+(?:(?:UNIQUE|FULLTEXT|SPATIAL)\\s+)?INDEX|DROP\\s+INDEX)\\s+", Pattern.CASE_INSENSITIVE);
 
     private DdlDetector() {}
+
+    /**
+     * A table of a {@code RENAME TABLE}: the table of the source, and the name it is renamed to.
+     *
+     * @param db       the database of the table of the source, {@code null} when the name is not
+     *                 qualified
+     * @param oldTable the name of the table of the source
+     * @param newDb    the database of the new name, {@code null} when the name is not qualified
+     * @param newTable the name the table is renamed to
+     */
+    public record RenameTarget(String db, String oldTable, String newDb, String newTable) {}
 
     /**
      * The kind of a DDL.
@@ -190,6 +203,59 @@ public final class DdlDetector {
     }
 
     /**
+     * Parses the tables of a {@code RENAME TABLE}.
+     *
+     * <p>A rename may name several tables at a time: {@code RENAME TABLE a TO b, c TO d}. Every
+     * one of them has to be read: the schema cache of all of them has to be invalidated (the
+     * cache of a new name may hold the schema of an older table that had that name, and the rows
+     * would then be decoded against the columns of that other table), and the sink has to rewrite
+     * the name of all of them.
+     *
+     * @param sql the raw SQL
+     * @return the tables that are renamed, empty when the statement is not a rename
+     */
+    public static List<RenameTarget> renameTargets(String sql) {
+        if (sql == null) {
+            return List.of();
+        }
+        String stripped = stripLeadingNoise(sql);
+        Matcher matcher = RENAME_TARGET.matcher(stripped);
+        if (!matcher.find()) {
+            return List.of();
+        }
+        List<RenameTarget> targets = new ArrayList<>();
+        int i = matcher.end();
+        while (i < stripped.length()) {
+            int[] end = new int[1];
+            String[] oldName = readQualifiedName(stripped, i, end);
+            if (oldName == null) {
+                break;
+            }
+            i = end[0];
+            i = skipBlanks(stripped, i);
+            if (!isKeyword(stripped, i, "TO")) {
+                break;
+            }
+            i += 2;
+            int[] newEnd = new int[1];
+            String[] newName = readQualifiedName(stripped, i, newEnd);
+            if (newName == null) {
+                break;
+            }
+            i = newEnd[0];
+            targets.add(new RenameTarget(oldName[0], oldName[1], newName[0], newName[1]));
+            i = skipBlanks(stripped, i);
+            if (i < stripped.length() && stripped.charAt(i) == ',') {
+                // another table is renamed after this one
+                i++;
+                continue;
+            }
+            break;
+        }
+        return targets;
+    }
+
+    /**
      * Reads the name of a table at a position of a SQL.
      *
      * <p>The name may be qualified: {@code db.table}. The database is {@code null} when the name
@@ -201,8 +267,24 @@ public final class DdlDetector {
      */
     static String[] readQualifiedName(String sql, int from) {
         int[] end = new int[1];
+        return readQualifiedName(sql, from, end);
+    }
+
+    /**
+     * Reads the name of a table at a position of a SQL.
+     *
+     * <p>The name may be qualified: {@code db.table}. The database is {@code null} when the name
+     * is not qualified.
+     *
+     * @param sql  the SQL
+     * @param from the position where the name starts
+     * @param end  the position right after the name
+     * @return {@code {db, table}}, {@code null} when there is no name at that position
+     */
+    static String[] readQualifiedName(String sql, int from, int[] end) {
         String first = readIdentifier(sql, from, end);
         if (first == null) {
+            end[0] = from;
             return null;
         }
         int i = end[0];
@@ -215,10 +297,45 @@ public final class DdlDetector {
             int[] tableEnd = new int[1];
             String table = readIdentifier(sql, i + 1, tableEnd);
             if (table != null) {
+                end[0] = tableEnd[0];
                 return new String[] {first, table};
             }
         }
         return new String[] {null, first};
+    }
+
+    /**
+     * Skips the blanks of a SQL.
+     *
+     * @param sql  the SQL
+     * @param from the position where the blanks start
+     * @return the position of the first character that is not a blank
+     */
+    private static int skipBlanks(String sql, int from) {
+        int i = from;
+        int n = sql.length();
+        while (i < n && Character.isWhitespace(sql.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    /**
+     * Whether a keyword is at a position of a SQL.
+     *
+     * <p>The keyword is not a part of a longer word: {@code TOOL} is not the keyword {@code TO}.
+     *
+     * @param sql     the SQL
+     * @param at      the position where the keyword starts
+     * @param keyword the keyword
+     * @return whether the keyword is at that position
+     */
+    private static boolean isKeyword(String sql, int at, String keyword) {
+        if (!sql.regionMatches(true, at, keyword, 0, keyword.length())) {
+            return false;
+        }
+        int after = at + keyword.length();
+        return after >= sql.length() || !isIdentifierChar(sql.charAt(after));
     }
 
     /**

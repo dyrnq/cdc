@@ -1,7 +1,9 @@
 package com.dyrnq.cdc.sink.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -126,5 +128,55 @@ class DdlRewriterTest {
                         "t_order",
                         "landing",
                         "t_order"));
+    }
+
+    @Test
+    @DisplayName("the tables of a rename are read")
+    void theTablesOfARenameAreRead() {
+        assertEquals(
+                List.of(new DdlRewriter.RenamePair("t_a", "t_b"), new DdlRewriter.RenamePair("t_c", "t_d")),
+                DdlRewriter.renamePairs("RENAME TABLE t_a TO t_b, t_c TO t_d"));
+        // the name of the database is dropped: the destination has its own schema
+        assertEquals(
+                List.of(new DdlRewriter.RenamePair("t_a", "t_b")),
+                DdlRewriter.renamePairs("RENAME TABLE `demo`.`t_a` TO `t_b`"));
+        assertTrue(DdlRewriter.renamePairs("CREATE TABLE t (id INT)").isEmpty());
+        assertTrue(DdlRewriter.renamePairs(null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("the names of the tables of a rename are rewritten")
+    void theNamesOfARename() {
+        // every name of the statement is rewritten, the old ones and the new ones: only the
+        // first one used to be rewritten, so the destination renamed a table that was not there
+        assertEquals(
+                "RENAME TABLE `landing`.`t_a` TO `landing`.`t_b`, `landing`.`t_c` TO `landing`.`t_d`",
+                DdlRewriter.rewriteRename(
+                        mysql, "RENAME TABLE `t_a` TO `t_b`, `t_c` TO `t_d`", "landing", name -> name));
+    }
+
+    @Test
+    @DisplayName("the names of the tables of a rename are mapped")
+    void theNamesOfARenameAreMapped() {
+        assertEquals(
+                "RENAME TABLE `landing`.`p_t_a` TO `landing`.`p_t_b`, `landing`.`p_t_c` TO `landing`.`p_t_d`",
+                DdlRewriter.rewriteRename(
+                        mysql, "RENAME TABLE t_a TO t_b, t_c TO t_d", "landing", name -> "p_" + name));
+    }
+
+    @Test
+    @DisplayName("the names of the tables of a rename are rewritten with the quotes of the destination")
+    void theNamesOfARenameOfPostgres() {
+        assertEquals(
+                "RENAME TABLE \"landing\".\"t_a\" TO \"landing\".\"t_b\"",
+                DdlRewriter.rewriteRename(postgres, "RENAME TABLE t_a TO t_b", "landing", name -> name));
+    }
+
+    @Test
+    @DisplayName("what follows the tables of a rename is kept")
+    void theEndOfARenameIsKept() {
+        assertEquals(
+                "RENAME TABLE `landing`.`t_a` TO `landing`.`t_b`;",
+                DdlRewriter.rewriteRename(mysql, "RENAME TABLE t_a TO t_b;", "landing", name -> name));
     }
 }

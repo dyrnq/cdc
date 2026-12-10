@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -190,6 +191,34 @@ class DdlDetectorTest {
         assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf("BEGIN"));
         assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf(""));
         assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf(null));
+    }
+
+    @Test
+    @DisplayName("the tables of a rename are all read")
+    void parsesTheTablesOfARename() {
+        // A rename may name several tables at a time: only the first one used to be read, so
+        // the schema cache of the other tables was not invalidated and their rows were
+        // decoded against the columns of another table
+        List<DdlDetector.RenameTarget> targets = DdlDetector.renameTargets("RENAME TABLE a TO b, c TO d");
+        assertEquals(2, targets.size(), "the tables of the rename were not all read");
+        assertEquals(new DdlDetector.RenameTarget(null, "a", null, "b"), targets.get(0));
+        assertEquals(new DdlDetector.RenameTarget(null, "c", null, "d"), targets.get(1));
+
+        // the names may be qualified
+        List<DdlDetector.RenameTarget> qualified = DdlDetector.renameTargets("RENAME TABLE demo.a TO demo2.b");
+        assertEquals(1, qualified.size());
+        assertEquals(new DdlDetector.RenameTarget("demo", "a", "demo2", "b"), qualified.get(0));
+
+        // the names may be quoted
+        List<DdlDetector.RenameTarget> quoted =
+                DdlDetector.renameTargets("RENAME TABLE `order-items` TO `order-items-2`");
+        assertEquals(1, quoted.size());
+        assertEquals(new DdlDetector.RenameTarget(null, "order-items", null, "order-items-2"), quoted.get(0));
+
+        // a statement that is not a rename of a table has no table
+        assertTrue(DdlDetector.renameTargets("CREATE TABLE t (id INT)").isEmpty());
+        assertTrue(DdlDetector.renameTargets("RENAME USER 'a'@'%' TO 'b'@'%'").isEmpty());
+        assertTrue(DdlDetector.renameTargets(null).isEmpty());
     }
 
     @Test
