@@ -543,9 +543,10 @@ else
        "the queue holds $MQ_VALUES, the source holds $EXPECTED_SOURCE"
 fi
 
-# The values that the destination holds.
-DEST_VALUES=$(mysql_values "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;")
 if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_enum;" 4 60; then
+  # The values are read once the rows are there: the table of the destination is created by the
+  # sink, so it does not exist before the rows are landed.
+  DEST_VALUES=$(mysql_values "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;")
   if [ "$DEST_VALUES" = "$EXPECTED_SOURCE" ]; then
     pass "the destination holds the values of the source with their bytes" \
          "$DEST_VALUES"
@@ -720,6 +721,21 @@ log "the name of a table that is given to another one"
 mysql_root "$DB" -e "RENAME TABLE t_rename_b TO t_rename_a;"
 info "the statement of the rename is executed"
 
+# The row of the table that took the name travelled with the table: the destination renamed
+# pre_t_rename_b into pre_t_rename_a.
+#
+# The wait is before the row of the new name is written: the DDL of the rename is published on the
+# topic of the old name and the rows of the new name on the topic of the new name, so the sink
+# reads the two streams in any order. A row that is landed before the rename is applied creates the
+# table of the destination, and the rename of that table fails afterwards.
+if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';" 1 60; then
+  pass "the row of the renamed table travels with the table" \
+       "the destination holds the row of the table that took the name"
+else
+  fail "the row of the renamed table does not travel with the table" \
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';") such rows"
+fi
+
 # The row that is written into the new t_rename_a is decoded against the schema of t_rename_b:
 # the columns of the row are the ones of the table that took the name.
 mysql_root "$DB" -e "INSERT INTO t_rename_a(id, b_col) VALUES (2, 'the b of the second');"
@@ -753,16 +769,6 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 2 A
 else
   fail "the row of the table that took the name does not land in its own column" \
        "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 2 AND b_col = 'the b of the second';") such rows"
-fi
-
-# The row of the table that took the name travelled with the table: the destination renamed
-# pre_t_rename_b into pre_t_rename_a.
-if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';" 1 60; then
-  pass "the row of the renamed table travels with the table" \
-       "the destination holds the row of the table that took the name"
-else
-  fail "the row of the renamed table does not travel with the table" \
-       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';") such rows"
 fi
 
 # ---------------------------------------------------------------------------
