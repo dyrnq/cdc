@@ -3732,11 +3732,35 @@ difference between the two numbers is the one that the race is judged on. A stre
 while a group is waiting for its entries takes the messages of that group away, and they are
 gone.
 
+The end-to-end verification of the **identifiers of the documents and of the mapping of the
+indices** of the Elasticsearch landing (two rows without a key are two documents, two tables
+whose names are the same once they are normalized are two indices, and the mapping of an index
+follows the source) is a script too:
+
+```bash
+./scripts/es-index-e2e.sh    # a MySQL and a Redis that are already running
+```
+
+The capture builds no key (`key-strategy=NONE`), so the identifier of a document is the digest of
+the content of the row. The script writes two rows whose columns give the **same text** when they
+are joined with a `=` and a newline, and it checks that the index holds the two rows: the digest
+has to encode the content in a way that tells the two rows apart, or the second row overwrites
+the first one. It writes the tables `my order` and `my_order` of the same database, and the
+tables `t_order` of two databases whose names are the same once they are normalized (`es idx` and
+`es_idx`): the name of an index is put in lower case and the characters that the cluster does
+not accept are replaced by an underscore, so the four tables want the same two names, and the
+index of each of them has to carry the identity of its table. The last phase gives a column to a
+table while the landing runs: the mapping of the index has to follow the source (the new column
+is a scaled float whose scaling factor is the scale of the column), and a value that the field
+of the index cannot carry has to be **refused** — the cluster would round it, and the digits that
+are lost are lost for good.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
-the big transaction, the type matrix, the filtering, the time types, the XA transactions and the
-trimming of the Redis Streams on every push and pull request of `main`.
+the big transaction, the type matrix, the filtering, the time types, the XA transactions, the
+trimming of the Redis Streams and the indices of Elasticsearch on every push and pull request of
+`main`.
 
 ### The matrix of the combinations
 
