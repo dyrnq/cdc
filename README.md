@@ -3712,11 +3712,31 @@ of their own). It writes a tagged transaction as well and it checks that the tag
 the executed GTIDs of the offset: the capture is killed, it starts again with that set, and it
 publishes nothing a second time.
 
+The end-to-end verification of the **trimming of the Redis Streams** (the cap of the length of a
+stream is honored only when every consumer group has read the entries, an entry that was
+delivered but not acknowledged is kept, and a group that is created while the trimming runs does
+not lose the entries that it has to read) is a script too:
+
+```bash
+./scripts/redis-trim-e2e.sh    # a MySQL and a Redis that are already running
+```
+
+The script starts a capture with a small `maxlen` and it writes a table per scenario. A stream
+that **no consumer group** has read is not trimmed at all, a group that reads from the first entry
+keeps the entries that it has not read yet, an entry that was delivered but not acknowledged stays
+in the stream, and the cap of the length is honored as soon as every group has consumed
+everything. The last phase injects the **race between the trimming and the creation of a consumer
+group**: the groups are created and destroyed over and over again while the capture writes, and
+every group that is created has to read every entry that the stream held when it was created — the
+difference between the two numbers is the one that the race is judged on. A stream that is trimmed
+while a group is waiting for its entries takes the messages of that group away, and they are
+gone.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
-the big transaction, the type matrix, the filtering, the time types and the XA transactions on
-every push and pull request of `main`.
+the big transaction, the type matrix, the filtering, the time types, the XA transactions and the
+trimming of the Redis Streams on every push and pull request of `main`.
 
 ### The matrix of the combinations
 
