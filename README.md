@@ -3755,12 +3755,33 @@ is a scaled float whose scaling factor is the scale of the column), and a value 
 of the index cannot carry has to be **refused** — the cluster would round it, and the digits that
 are lost are lost for good.
 
+The end-to-end verification of the **fold key and of the order of the JDBC landing** (two rows
+whose key holds the separator of the fold are two rows, and a change that refers to a row of
+another table is written after the row it refers to) is a script too:
+
+```bash
+./scripts/jdbc-fold-order-e2e.sh    # a MySQL and a Redis that are already running
+```
+
+The landing folds the changes of one row of a batch: only the last one of them is written, the
+ones before it are overwritten by it anyway. The row was identified by the values of the conflict
+target, joined with a NUL and without any escape: the rows (`"x\0y"`, `"z"`) and (`"x"`,
+`"y\0z"`) gave the same key, so the second one overwrote the first one and it was lost without a
+trace. The script writes those two rows and it checks that the destination holds the two of them.
+
+The landing used to group the records of a batch by the table of the destination before it wrote
+them, so the order of the binlog was lost as soon as a transaction touched several tables: a
+legal transaction (a delete of a child, an insert of a parent and an insert of a child that refers
+to it) was written as the insert of the child before the insert of the parent, and the destination
+refused it with a foreign key that was broken. The script writes such a transaction and it checks
+that the destination holds the child and that the sink skipped nothing.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
 the big transaction, the type matrix, the filtering, the time types, the XA transactions, the
-trimming of the Redis Streams and the indices of Elasticsearch on every push and pull request of
-`main`.
+trimming of the Redis Streams, the indices of Elasticsearch and the fold key of the JDBC landing on
+every push and pull request of `main`.
 
 ### The matrix of the combinations
 
