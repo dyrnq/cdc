@@ -3692,11 +3692,31 @@ well, and the PostgreSQL landing applies the DDL of the source: the `ON UPDATE C
 of MySQL has no counterpart in PostgreSQL, so the translation drops the clause and keeps the
 default.
 
+The end-to-end verification of the **XA transactions and of the tagged GTIDs** (the rows of a
+transaction that is prepared are published when it is committed and not before, the rows of a
+transaction that is rolled back never reach the downstream, the rows of two transactions are not
+mixed, and the GTID of a tagged transaction is in the set of the executed ones) is a script too:
+
+```bash
+./scripts/xa-e2e.sh    # a MySQL of its own is started with docker
+```
+
+The script starts a MySQL of the 9.7 with the GTID mode turned on: the tagged GTID
+(`SET GTID_NEXT='AUTOMATIC:tag'`) is a feature of MySQL 8.4 and later, and the XA transactions are
+read in the GTID mode — the mode is the one that tells whether a transaction is executed or not.
+It writes an XA transaction that is rolled back, one that is committed and two that are prepared at
+the same time, and it checks that the rows of a prepared transaction are published only when it is
+committed, that the rows of a rolled back transaction never reach the downstream and that the rows
+of the two transactions are published in the order of the commits (they are not mixed in a batch
+of their own). It writes a tagged transaction as well and it checks that the tag is in the set of
+the executed GTIDs of the offset: the capture is killed, it starts again with that set, and it
+publishes nothing a second time.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
-the big transaction, the type matrix, the filtering and the time types on every push and pull
-request of `main`.
+the big transaction, the type matrix, the filtering, the time types and the XA transactions on
+every push and pull request of `main`.
 
 ### The matrix of the combinations
 
