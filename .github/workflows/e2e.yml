@@ -1070,6 +1070,13 @@ jobs:
             sudo apt-get install -y --no-install-recommends mysql-client-core
           fi
           command -v mysql
+      - name: the trace of the syscalls
+        # a crash of the machine cannot be simulated in a runner, so the durability of the write of
+        # the offset file is checked with the trace of the syscalls of the capture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends strace
+          command -v strace
       - name: the build
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of a corrupted offset

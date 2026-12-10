@@ -3629,6 +3629,17 @@ policy does not apply to the shared storages (they hold the offset of the whole 
 always fail fast, whatever the policy says) and that the file storage honours the three policies
 (`fail`, `earliest`, `latest`), the default being `fail`.
 
+The same script checks the **crash of the capture** that writes its offset in a file. The file of
+the offset is written atomically — the content goes to a temporary file, it is put on the disk, and
+it is renamed over the file of the offset — so a kill leaves the old offset or the new one on the
+disk, and never a file that holds nothing. The capture that is started again resumes from the
+offset that is on the disk: the rows that were written while it was down are captured, and the
+batch that was delivered before the crash is not delivered again. The durability of the write is
+checked with the trace of the syscalls of the capture (`strace`): the content of the temporary file
+has to be on the disk before the file is renamed, and the directory has to be on the disk after the
+rename. A kill does not lose the page cache of the machine, so the trace of the syscalls is the
+only thing that can show it.
+
 The end-to-end verification of the **big transaction and the big rows** (a transaction that is
 bigger than the limit of the capture, and a batch of rows that is bigger than the heap of the sink)
 is a script too:

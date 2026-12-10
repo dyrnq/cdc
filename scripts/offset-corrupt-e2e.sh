@@ -18,6 +18,15 @@
 #      starts at the oldest binlog file of the source (everything is replayed) and 'latest' starts
 #      at the current position of the source (the increments of the window are lost);
 #   5. the policy of a corrupted offset is 'fail' when the configuration does not say otherwise.
+#   6. a crash of the capture that writes its offset in a file does not break the file of the
+#      offset: the write is atomic, so the crash leaves the old offset or the new one on the
+#      disk, and never a file that holds nothing. The capture that is started again resumes from
+#      the offset that is on the disk: the increments that were written while it was down are
+#      captured, and the batch that was delivered before the crash is not delivered again.
+#   7. the write of the offset of the file storage is durable: the content of the temporary file is
+#      put on the disk before the file is renamed, and the directory is put on the disk after the
+#      rename. A kill does not lose the page cache of the machine, so the trace of the syscalls is
+#      the only thing that can show it.
 #
 # The three kinds of a corrupted offset are covered for every storage: an illegal position, a
 # payload that cannot be parsed and an empty value.
@@ -32,6 +41,13 @@
 # The source of the test is a MySQL of its own, in a container: the replay of the oldest binlog
 # file (the policy 'earliest') runs into every event of the binlog of the machine, and the tables
 # of the other tests do not exist any more by then - the capture blocks on them.
+#
+# The file of the offset of the file storage is written atomically: the content goes to a
+# temporary file, it is put on the disk, and it is renamed over the file of the offset. A crash
+# leaves the old offset or the new one on the disk, and never a file that holds nothing. The
+# capture that is started again resumes from the offset that is on the disk: the increments that
+# were written while it was down are captured, and the batch that was delivered before the crash
+# is not delivered again.
 #
 # It needs: a running Redis on 127.0.0.1:6379 (the queue and the Redis offset storage), the built
 # capture jar, the built cdc-mq-redis, cdc-ha-jdbc, cdc-ha-redis and cdc-ha-zookeeper jars,
@@ -144,12 +160,19 @@ PUBLISH_TIMEOUT=${PUBLISH_TIMEOUT:-120}
 BEFORE_VALUE="before-the-start"
 AFTER_VALUE="after-the-start"
 
+# The rows of the crash: the one that is delivered before the crash (it must not be delivered
+# again after the restart) and the one that is written while the capture is down (it must be
+# delivered after the restart: the offset was not lost).
+CRASH_VALUE="before-the-crash"
+AFTER_CRASH_VALUE="after-the-crash"
+
 # The lines of the log that the checks look for
 CORRUPTED_GROUP="The offset storage of the group is corrupted ("
 CORRUPTED_FILE="The offset storage is corrupted ("
 AT_CURRENT_POSITION="the capture starts at the current position of the source"
 AT_OLDEST_BINLOG="the capture starts at the oldest binlog file of the source"
 NO_OFFSET="holds no offset for the stream"
+OFFSET_FOUND="was found in the storage"
 
 FAILED=0
 PIDS=()
@@ -498,6 +521,34 @@ stop_capture() {
   CAPTURE_PID=""
 }
 
+# Kills the capture that runs in the background: kill_capture
+#
+# The signal is a KILL: the process has no chance to clean up, the way a crash of the machine does
+# not give it any chance either.
+kill_capture() {
+  [ -n "${CAPTURE_PID:-}" ] || return 0
+  kill -9 "$CAPTURE_PID" 2>/dev/null || true
+  wait "$CAPTURE_PID" 2>/dev/null || true
+  CAPTURE_PID=""
+}
+
+# Starts the capture in the background, under strace: start_capture_traced <log> <trace> <args...>
+#
+# The syscalls that write the offset to the disk are traced: the trace shows that the content of
+# the temporary file is written to the disk before the file is renamed, and that the directory is
+# written to the disk after the rename. The capture is killed with the trace: the option -k makes
+# the kernel kill the tracee when the tracer dies, so the capture does not survive the kill of the
+# trace and the trace is complete when the run ends.
+start_capture_traced() {
+  local logfile="$1" trace="$2"
+  shift 2
+  strace -f -k -y -e trace=fsync,fdatasync,rename,renameat,renameat2 -o "$trace" \
+    env CDC_JAR="$CAPTURE_JAR" CDC_LIB="$LIB" "$CAPTURE_LAUNCHER" "$@" > "$logfile" 2>&1 &
+  CAPTURE_PID=$!
+  PIDS+=("$CAPTURE_PID")
+  disown "$CAPTURE_PID" 2>/dev/null || true
+}
+
 # ---------------------------------------------------------------------------
 # the fixture
 # ---------------------------------------------------------------------------
@@ -549,6 +600,53 @@ insert_the_row_after_the_start() {
 # Empties the stream of the table of the test: reset_the_stream
 reset_the_stream() {
   redis_cmd del --key "$TOPIC_KEY" --key "$REGISTRY_KEY" >/dev/null 2>&1 || true
+}
+
+# The row that is delivered before the crash: insert_the_row_before_the_crash
+insert_the_row_before_the_crash() {
+  mysql_root "$DB" -e "INSERT INTO $TABLE(v) VALUES ('$CRASH_VALUE');"
+}
+
+# The row that is written while the capture is down: insert_the_row_after_the_crash
+insert_the_row_after_the_crash() {
+  mysql_root "$DB" -e "INSERT INTO $TABLE(v) VALUES ('$AFTER_CRASH_VALUE');"
+}
+
+# The number of the messages of the stream that hold a value: count_messages <value>
+count_messages() {
+  local count
+  count=$(stream_bodies | grep -cF "$1" || true)
+  echo "${count:-0}"
+}
+
+# The offset that the file of the offset holds: read_offset_file
+#
+# The result is "<file>:<position>" when the file holds a valid offset, "missing" when there is no
+# file, and "broken" when the file is there but cannot be read (it is empty, or it is not a JSON
+# that holds an offset).
+read_offset_file() {
+  if [ ! -f "$OFFSET_FILE" ]; then
+    echo "missing"
+    return 0
+  fi
+  python3 - "$OFFSET_FILE" <<'PY' 2>/dev/null || echo "broken"
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as handle:
+        raw = handle.read()
+    node = json.loads(raw.decode("utf-8"))
+except Exception:
+    sys.exit(1)
+if not isinstance(node, dict):
+    sys.exit(1)
+name = node.get("file")
+position = node.get("position")
+if not isinstance(name, str) or not name.strip():
+    sys.exit(1)
+if isinstance(position, bool) or not isinstance(position, int) or position <= 0:
+    sys.exit(1)
+print("%s:%d" % (name, position))
+PY
 }
 
 # ---------------------------------------------------------------------------
@@ -838,6 +936,275 @@ run_file_start_case() {
   wait_for_port_free 127.0.0.1 "$PORT" 30 || true
 }
 
+# The case of a crash of the capture that writes its offset in a file:
+# run_crash_case <name> <wait for the offset: yes|no>
+#
+# The capture is killed while it runs, it is started again with the same file of the offset, and
+# the increments that were written in the meantime have to be captured: the offset was not lost.
+# The batch that was delivered before the crash must not be delivered again: the offset did not go
+# back.
+#
+# The second argument says whether the case waits for the offset of the delivered batch to be on
+# the disk before the crash. The case that does not wait kills the capture while the offset may
+# still be written: the offset of the batch is then missing, and the capture starts at the current
+# position of the source (the policy of a missing offset), and the increments of the window are
+# lost - that is the documented behaviour, and the case checks it.
+run_crash_case() {
+  local name="$1" wait_for_the_offset="$2"
+  local label="the crash of the capture with the file storage ($name)"
+  local first_log="$LOGS/file-crash-$name-first.log"
+  local second_log="$LOGS/file-crash-$name-second.log"
+  local saved="" after_crash="" count
+
+  log "$label"
+  # the file of the offset of the previous cases is gone: the capture starts at the current
+  # position of the source, like a capture that runs for the first time
+  rm -f "$OFFSET_FILE" "$OFFSET_FILE.tmp"
+  reset_the_stream
+
+  capture_args file ""
+  start_capture "$first_log" "${CAPTURE_ARGS[@]}"
+  if ! wait_for_ready "$PORT" "$CAPTURE_TIMEOUT"; then
+    fail "$label: the capture starts" \
+         "the capture is not ready after ${CAPTURE_TIMEOUT}s (the log is $first_log)"
+    stop_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 1
+  fi
+  pass "$label: the capture starts" "the capture is ready on the port $PORT"
+
+  # The row that is delivered before the crash.
+  insert_the_row_before_the_crash
+  if ! wait_for_message "$CRASH_VALUE" "$PUBLISH_TIMEOUT"; then
+    fail "$label: the row that is written before the crash is published" \
+         "the stream does not hold the row after ${PUBLISH_TIMEOUT}s"
+    stop_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 1
+  fi
+  pass "$label: the row that is written before the crash is published" "the stream holds the row"
+
+  # The offset of the batch that was delivered is on the disk: the crash must not land between
+  # the delivery of the batch and the write of its offset, or the batch is delivered again.
+  if [ "$wait_for_the_offset" = "yes" ]; then
+    local deadline=$(( $(date +%s) + 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      saved=$(read_offset_file)
+      case "$saved" in
+        *:*) break ;;
+      esac
+      sleep 1
+    done
+    case "$saved" in
+      *:*) pass "$label: the offset of the delivered batch is on the disk" "$saved" ;;
+      *) fail "$label: the offset of the delivered batch is on the disk" \
+               "the file of the offset holds '$saved'" ;;
+    esac
+    # the write of the offset settles before the crash
+    sleep 3
+  fi
+
+  # The crash: the process is killed, it does not clean up.
+  kill_capture
+  wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+  info "the capture is killed"
+
+  # The file of the offset is never broken by the crash: it holds the old offset or the new one,
+  # and never a file that holds nothing.
+  after_crash=$(read_offset_file)
+  case "$after_crash" in
+    *:*) pass "$label: the crash does not break the file of the offset" "it holds $after_crash" ;;
+    missing)
+      if [ "$wait_for_the_offset" = "yes" ]; then
+        fail "$label: the crash does not break the file of the offset" "the file of the offset is gone"
+      else
+        pass "$label: the crash does not break the file of the offset" \
+             "the file of the offset is not there: the batch was not committed yet"
+      fi
+      ;;
+    *) fail "$label: the crash breaks the file of the offset" \
+             "the file of the offset holds '$after_crash'" ;;
+  esac
+
+  # The offset did not go back: the file of the offset holds the offset of the batch that was
+  # delivered, and not an older one.
+  case "$saved" in
+    *:*) case "$after_crash" in
+           *:*) if [ "${after_crash##*:}" -ge "${saved##*:}" ]; then
+                   pass "$label: the offset did not go back" \
+                        "the file of the offset holds $after_crash, it held $saved"
+                 else
+                   fail "$label: the offset went back" \
+                        "the file of the offset holds $after_crash, it held $saved"
+                 fi ;;
+         esac ;;
+  esac
+
+  # The row that is written while the capture is down: the capture has to capture it when it
+  # starts again, or the offset was lost.
+  insert_the_row_after_the_crash
+
+  # The capture starts again with the same file of the offset. The server id is another one: the
+  # server of the source still holds the client of the capture that was killed.
+  SERVER_ID=$((SERVER_ID + 1))
+  capture_args file ""
+  start_capture "$second_log" "${CAPTURE_ARGS[@]}"
+  if ! wait_for_ready "$PORT" "$CAPTURE_TIMEOUT"; then
+    fail "$label: the capture starts again" \
+         "the capture is not ready after ${CAPTURE_TIMEOUT}s (the log is $second_log)"
+    stop_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 1
+  fi
+  pass "$label: the capture starts again" "the capture is ready on the port $PORT"
+
+  if [ "$after_crash" = "missing" ]; then
+    # The offset of the batch was not on the disk when the capture was killed: the capture starts
+    # at the current position of the source (the policy of a missing offset), and the increments
+    # of the window are lost. That is the documented behaviour, and the case checks it.
+    if grep -qF "$AT_CURRENT_POSITION" "$second_log" 2>/dev/null; then
+      pass "$label: the capture starts at the current position of the source" \
+           "the offset of the batch was not on the disk: the window is lost, as it is documented"
+    else
+      fail "$label: the capture starts at the current position of the source" \
+           "the log of the second run does not hold the line '$AT_CURRENT_POSITION'"
+    fi
+    stop_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 0
+  fi
+
+  # The capture resumes from the offset that is on the disk: the log says where it found it.
+  if grep -qF "$OFFSET_FOUND" "$second_log" 2>/dev/null; then
+    pass "$label: the capture resumes from the offset that is on the disk" \
+         "$(grep -m1 -F "$OFFSET_FOUND" "$second_log" | cut -c1-160)"
+  else
+    fail "$label: the capture resumes from the offset that is on the disk" \
+         "the log of the second run does not hold the line '$OFFSET_FOUND' (the log is $second_log)"
+  fi
+
+  # The capture does not start at the current position of the source: the offset was not lost.
+  if grep -qF "$AT_CURRENT_POSITION" "$second_log" 2>/dev/null \
+     || grep -qF "$NO_OFFSET" "$second_log" 2>/dev/null; then
+    fail "$label: the capture does not start at the current position of the source" \
+         "the log of the second run holds the line of a capture that starts at the current position"
+  else
+    pass "$label: the capture does not start at the current position of the source" \
+         "the log of the second run does not hold it"
+  fi
+
+  # The row that was written while the capture was down is captured: the offset was not lost.
+  if wait_for_message "$AFTER_CRASH_VALUE" "$PUBLISH_TIMEOUT"; then
+    pass "$label: the row that was written while the capture was down is captured" \
+         "the capture resumed from the offset that was on the disk"
+  else
+    fail "$label: the row that was written while the capture was down is captured" \
+         "the stream does not hold the row after ${PUBLISH_TIMEOUT}s: the increments of the window are lost"
+  fi
+
+  # The batch that was delivered before the crash is not delivered again: the offset did not go
+  # back.
+  count=$(count_messages "$CRASH_VALUE")
+  if [ "$count" = "1" ]; then
+    pass "$label: the batch that was delivered before the crash is not delivered again" \
+         "the stream holds the row once"
+  else
+    fail "$label: the batch that was delivered before the crash is delivered again" \
+         "the stream holds the row $count times"
+  fi
+
+  stop_capture
+  wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+}
+
+# The case of the durability of the write of the offset: run_durability_case
+#
+# The capture runs under strace, and the trace has to show that the content of the temporary file
+# is written to the disk before the file is renamed, and that the directory is written to the disk
+# after the rename. A kill does not lose the page cache of the machine, so the crash of the
+# capture cannot show that the content was written to the disk.
+run_durability_case() {
+  local label="the durability of the write of the offset"
+  local logfile="$LOGS/file-durable.log"
+  local trace="$LOGS/file-durable.trace"
+  local name dir sync_tmp sync_rename sync_dir
+
+  # The name of the file of the offset and the name of its directory: the trace holds the paths
+  name=$(basename "$OFFSET_FILE")
+  dir=$(dirname "$OFFSET_FILE")
+
+  rm -f "$OFFSET_FILE" "$OFFSET_FILE.tmp" "$trace"
+  reset_the_stream
+
+  capture_args file ""
+  start_capture_traced "$logfile" "$trace" "${CAPTURE_ARGS[@]}"
+  if ! wait_for_ready "$PORT" "$CAPTURE_TIMEOUT"; then
+    fail "$label: the capture starts under the trace" \
+         "the capture is not ready after ${CAPTURE_TIMEOUT}s (the log is $logfile)"
+    kill_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 1
+  fi
+  pass "$label: the capture starts under the trace" "the capture is ready on the port $PORT"
+
+  # The row that is delivered: the offset of its batch is written to the disk.
+  insert_the_row_before_the_crash
+  if ! wait_for_message "$CRASH_VALUE" "$PUBLISH_TIMEOUT"; then
+    fail "$label: the row that is written under the trace is published" \
+         "the stream does not hold the row after ${PUBLISH_TIMEOUT}s"
+    kill_capture
+    wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+    return 1
+  fi
+  pass "$label: the row that is written under the trace is published" "the stream holds the row"
+
+  # The capture is killed: the trace is complete when it is.
+  kill_capture
+  wait_for_port_free 127.0.0.1 "$PORT" 30 || true
+
+  # The syscalls of the write of the offset: the content of the temporary file is written to the
+  # disk (the line of the fsync of the temporary file), the file is renamed (the line of the
+  # rename), and the directory is written to the disk (the line of the fsync of the directory).
+  sync_tmp=$(grep -n -F "$name.tmp>" "$trace" 2>/dev/null | head -1 | cut -d: -f1)
+  sync_rename=$(grep -n -F "$name.tmp" "$trace" 2>/dev/null | grep -F "rename" \
+                | grep -F "$name" | head -1 | cut -d: -f1)
+  # the fsync of the directory that comes after the rename
+  if [ -n "$sync_rename" ]; then
+    sync_dir=$(grep -n -F "$dir>" "$trace" 2>/dev/null | cut -d: -f1 \
+               | awk -v r="$sync_rename" '$1 > r {print $1; exit}')
+  else
+    sync_dir=""
+  fi
+
+  if [ -z "$sync_tmp" ]; then
+    fail "$label: the content of the temporary file is written to the disk" \
+         "the trace does not hold the fsync of $name.tmp (the trace is $trace)"
+  elif [ -z "$sync_rename" ]; then
+    fail "$label: the content of the temporary file is written to the disk" \
+         "the trace does not hold the rename of $name.tmp (the trace is $trace)"
+  elif [ "$sync_tmp" -lt "$sync_rename" ]; then
+    pass "$label: the content of the temporary file is written to the disk before the rename" \
+         "the fsync of $name.tmp is at the line $sync_tmp, the rename at the line $sync_rename"
+  else
+    fail "$label: the file is renamed before its content is written to the disk" \
+         "the fsync of $name.tmp is at the line $sync_tmp, the rename at the line $sync_rename"
+  fi
+
+  if [ -z "$sync_dir" ]; then
+    fail "$label: the rename is written to the disk of the directory" \
+         "the trace does not hold the fsync of $dir (the trace is $trace)"
+  elif [ -z "$sync_rename" ]; then
+    fail "$label: the rename is written to the disk of the directory" \
+         "the trace does not hold the rename of $name.tmp (the trace is $trace)"
+  elif [ "$sync_dir" -gt "$sync_rename" ]; then
+    pass "$label: the rename is written to the disk of the directory" \
+         "the fsync of $dir is at the line $sync_dir, the rename at the line $sync_rename"
+  else
+    fail "$label: the rename is not written to the disk of the directory" \
+         "the fsync of $dir is at the line $sync_dir, the rename at the line $sync_rename"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # the cleanup
 # ---------------------------------------------------------------------------
@@ -991,7 +1358,51 @@ log "the default of the policy of a corrupted offset"
 run_refuse_case "file" "$KIND_ILLEGAL" ""
 
 # ---------------------------------------------------------------------------
-# 5. the summary
+# 5. the crash of the capture with the file storage
+# ---------------------------------------------------------------------------
+#
+# The file of the offset is written atomically: a crash leaves the old offset or the new one on
+# the disk, and never a file that holds nothing. The capture that is started again resumes from
+# the offset that is on the disk: the increments that were written while it was down are captured,
+# and the batch that was delivered before the crash is not delivered again.
+#
+# The first case waits for the offset of the delivered batch to be on the disk before the crash:
+# the crash lands after the batch was committed. The second case kills the capture while the
+# offset may still be written: the offset of the batch is then missing, and the capture starts at
+# the current position of the source (the policy of a missing offset), and the increments of the
+# window are lost - that is the documented behaviour of a missing offset.
+
+log "the crash of the capture with the file storage"
+run_crash_case "committed" "yes"
+run_crash_case "any-moment" "no"
+
+# ---------------------------------------------------------------------------
+# 6. the durability of the write of the offset
+# ---------------------------------------------------------------------------
+#
+# The offset of the file storage is written to the disk before the file is renamed: an atomic
+# rename is not enough. The content of the temporary file has to be on the disk (or the file that
+# the rename leaves behind holds nothing after a crash), and the rename has to be on the disk of
+# the directory too (or the old name comes back after a power loss).
+#
+# A kill does not lose the page cache of the machine, so the crash of the capture cannot show
+# that the content was written to the disk: the syscalls of the capture are traced instead, and the
+# trace has to show that the content of the temporary file is written to the disk before the file
+# is renamed, and that the directory is written to the disk after the rename. A capture that
+# renames the file without writing its content to the disk loses the offset when the machine loses
+# the power, and nothing says so.
+#
+# The case is skipped when strace is not on the machine.
+
+log "the durability of the write of the offset"
+if ! command -v strace >/dev/null 2>&1; then
+  info "strace is not on the machine: the syscalls of the write of the offset are not checked"
+else
+  run_durability_case
+fi
+
+# ---------------------------------------------------------------------------
+# 7. the summary
 # ---------------------------------------------------------------------------
 
 TOTAL=$(wc -l < "$CHECKS" 2>/dev/null | head -1 || echo 0)
