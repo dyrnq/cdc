@@ -1591,6 +1591,15 @@ SIGKILL of the leader and resumes from the shared offset, the stream continues w
 the role is handed over within a second after a graceful stop. The messages go into a stream of
 Redis, so it needs a Redis on 127.0.0.1:6379 as well.
 
+The combination of ZooKeeper verifies one case more: the znode of the token is deleted and created
+again (an operator deletes it by mistake), and the version of its data starts over at zero. The
+write of the offset was fenced by that version, so a leader that was replaced could pass the check
+again and overwrite the offset of the leader that replaced it (the ABA problem). Every term has an
+identity of its own now: the script deletes the znode of the token while the first leader is
+frozen, lets a second leader take the term, resumes the first one and verifies that the write of
+its offset is refused, that the offset of the new leader is not overwritten and that the term of
+the storage does not go back.
+
 ### The cluster of the capture (three replicas, the split brain)
 
 Two replicas are enough to show that the leadership moves. A cluster of three is where the

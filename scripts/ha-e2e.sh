@@ -28,7 +28,10 @@
 #   7. the offset of a stream is stored under its identity, and not under the address of the
 #      source;
 #   8. the status tells the state of the connection to the backend of the election: the backend of
-#      zookeeper tells it, the other ones do not.
+#      zookeeper tells it, the other ones do not;
+#   9. with the backend of zookeeper, a term node that is deleted and created again does not give
+#      the write right back to the leader that was replaced: its offset is not overwritten and the
+#      term of the storage does not go back.
 #
 # The combination of the offset storage and of the leader election is chosen with the environment:
 #   OFFSET_STORE  jdbc | zookeeper | redis   (the storage of the offset, default jdbc)
@@ -306,6 +309,45 @@ zk_exists() {
   fi
 }
 
+# the value of a field of the payload of an offset that is stored in a znode:
+# zk_offset_field <path> <field>
+#
+# The payload is the JSON of the offset: it holds the term (the epoch), the file of the binlog and
+# the position of the source.
+zk_offset_field() {
+  zk_get "$1" | python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    payload = {}
+value = payload.get(sys.argv[1], "")
+print("" if value is None else value)
+' "$2" 2>/dev/null
+}
+
+# Waits until the term of the offset that is stored in a znode is the expected one:
+# wait_for_epoch <path> <epoch> <timeout>
+wait_for_epoch() {
+  local deadline=$(( $(date +%s) + $3 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(zk_offset_field "$1" epoch)" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Waits until the position of the offset that is stored in a znode moves:
+# wait_for_position <path> <position> <timeout>
+wait_for_position() {
+  local deadline=$(( $(date +%s) + $3 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(zk_offset_field "$1" position)" != "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
 # How the script talks to the Redis: the helper speaks RESP itself, so neither redis-cli nor
 # redis-py has to be installed on the machine that runs the test.
 redis_cmd() {
@@ -534,8 +576,11 @@ start_capture() {
 # Builds the arguments of a capture that is alone (no election): it captures the stream right
 # away. The identity of the stream is the name under which its offset is stored, and the policy
 # of a missing offset says what an empty storage means.
+#
+# The last argument is the path of the offset: when it is given, the capture stores its offset
+# there and not under the identity of the stream (two captures have to share it).
 standalone_args() {
-  local port="$1" server_id="$2" host="$3" stream_id="$4" policy="$5"
+  local port="$1" server_id="$2" host="$3" stream_id="$4" policy="$5" offset_path="${6:-}"
   local args=(
     --server.port="$port"
     --cdc.capture.mysql.host="$host"
@@ -572,6 +617,9 @@ standalone_args() {
       ;;
     zookeeper)
       args+=(--cdc.capture.offset-options.connect="$ZK_CONNECT")
+      if [ -n "$offset_path" ]; then
+        args+=(--cdc.capture.offset-options.path="$offset_path")
+      fi
       if [ -n "$ZK_USERNAME" ]; then
         args+=(
           --cdc.capture.offset-options.username="$ZK_USERNAME"
@@ -596,8 +644,8 @@ standalone_args() {
 
 # Starts a capture that is alone, in the background.
 start_standalone() {
-  local port="$1" server_id="$2" log="$3" host="$4" stream_id="$5" policy="$6"
-  standalone_args "$port" "$server_id" "$host" "$stream_id" "$policy"
+  local port="$1" server_id="$2" log="$3" host="$4" stream_id="$5" policy="$6" offset_path="${7:-}"
+  standalone_args "$port" "$server_id" "$host" "$stream_id" "$policy" "$offset_path"
   CDC_JAR="$JAR" CDC_LIB="$LIB_DIR" "$LAUNCHER" "${ARGS[@]}" > "$log" 2>&1 &
   PIDS+=($!)
 }
@@ -1153,6 +1201,133 @@ elif [ "$OFFSET_STORE" = "zookeeper" ]; then
   zk_delete "/cdc/$STREAM_ID"
   zk_delete "/cdc/$OTHER_STREAM_ID"
   [ "$ZK_CDC_ROOT_EXISTED" = "no" ] && zk_delete "/cdc"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. the term node of zookeeper that is deleted and created again
+# ---------------------------------------------------------------------------
+# The condition of the write of the offset is the version of the data of the znode of the token,
+# and that version can be reused: a znode that was deleted and created again starts over at zero.
+# A leader that was replaced could therefore pass the check again and overwrite the offset of the
+# leader that replaced it (the ABA problem).
+#
+# The phase plays the two leaders with two captures that share the same node of the offset:
+#   1. the first capture takes the term (the epoch 1) and writes its offset;
+#   2. it is frozen, and the node of the token is deleted (an operator deletes it by mistake);
+#   3. the second capture takes the term (the epoch 2): it creates the node of the token again and
+#      the version of its data starts over at zero;
+#   4. the first capture is resumed: it publishes a row and it writes an offset that belongs to
+#      its own term. That write has to be refused: the offset of the second leader must not be
+#      overwritten, and the term of the storage must not go back.
+#
+# The captures of this phase are alone (there is no election): the phase is about the fencing of
+# the offset, and a leader that does not know that it was replaced is the one that writes the
+# offset that must not be accepted.
+if [ "$OFFSET_STORE" = "zookeeper" ]; then
+  log "the term node that is deleted and created again"
+  FENCE_PATH="$ZK_ROOT/$SOURCE_ID/fencing-offset"
+  FENCE_TERM_PATH="$FENCE_PATH-term"
+  FENCE_STREAM_ID="ha-e2e-fencing-$$"
+  zk_delete "$FENCE_PATH"
+
+  # The first capture takes the term and writes its offset.
+  IDX=${#PIDS[@]}
+  start_standalone "$PORT_C" "$SERVER_ID_C" "$WORK/fence1.log" "$MYSQL_HOST" "$FENCE_STREAM_ID" latest "$FENCE_PATH"
+  PID_FENCE_1=${PIDS[$IDX]}
+  if wait_for_role "$PORT_C" standalone 30; then
+    pass "the first capture is up"
+  else
+    fail "the first capture did not come up"
+    tail -20 "$WORK/fence1.log" >&2 || true
+    exit 1
+  fi
+
+  mysql_root demo -e "INSERT INTO t_order(order_no,amount) VALUES('HA-F1',11.0000);"
+  if wait_for_epoch "$FENCE_PATH" 1 30; then
+    pass "the first capture took the term and wrote its offset (the epoch 1)"
+  else
+    fail "the first capture did not take the term"
+    tail -20 "$WORK/fence1.log" >&2 || true
+    exit 1
+  fi
+
+  # The first capture is frozen: it does not write any more. The node of the token is deleted
+  # while it sleeps: the version of the data of a znode that is created again starts over at zero,
+  # so the version alone cannot tell the two leaders apart any more.
+  kill -STOP "$PID_FENCE_1"
+  zk_delete "$FENCE_TERM_PATH"
+  if zk_exists "$FENCE_TERM_PATH"; then
+    fail "the node of the token is still there"
+  else
+    pass "the node of the token is deleted"
+  fi
+
+  # The second capture takes the term: it creates the node of the token again.
+  IDX=${#PIDS[@]}
+  start_standalone "$PORT_D" "$SERVER_ID_D" "$WORK/fence2.log" "$MYSQL_HOST" "$FENCE_STREAM_ID" latest "$FENCE_PATH"
+  PID_FENCE_2=${PIDS[$IDX]}
+  if wait_for_role "$PORT_D" standalone 30; then
+    pass "the second capture is up"
+  else
+    fail "the second capture did not come up"
+    tail -20 "$WORK/fence2.log" >&2 || true
+    exit 1
+  fi
+  if wait_for_epoch "$FENCE_PATH" 2 30; then
+    pass "the second capture took the term and wrote its offset (the epoch 2)"
+  else
+    fail "the second capture did not take the term"
+    tail -20 "$WORK/fence2.log" >&2 || true
+    exit 1
+  fi
+
+  # A row that the second leader publishes: the first one publishes it again when it is resumed,
+  # and the offset it writes then belongs to its own term.
+  POSITION_BEFORE=$(zk_offset_field "$FENCE_PATH" position)
+  mysql_root demo -e "INSERT INTO t_order(order_no,amount) VALUES('HA-F2',12.0000);"
+  if wait_for_position "$FENCE_PATH" "$POSITION_BEFORE" 30; then
+    pass "the second capture wrote the offset of the new row"
+  else
+    fail "the second capture did not write the offset of the new row"
+  fi
+
+  # The first capture is resumed: it publishes the row again and it writes an offset that belongs
+  # to its own term. The write has to be refused.
+  kill -CONT "$PID_FENCE_1"
+  FENCED=no
+  DEADLINE=$(( $(date +%s) + 90 ))
+  while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    if grep -q "The leadership was lost" "$WORK/fence1.log" 2>/dev/null; then
+      FENCED=yes
+      break
+    fi
+    sleep 1
+  done
+  if [ "$FENCED" = "yes" ]; then
+    pass "the first capture was told that the write of its offset was refused"
+  else
+    fail "the first capture wrote its offset although it was replaced"
+    tail -20 "$WORK/fence1.log" >&2 || true
+  fi
+
+  # The offset of the leader that replaced the first one is not overwritten, and the term of the
+  # storage does not go back either.
+  EPOCH_AFTER=$(zk_offset_field "$FENCE_PATH" epoch)
+  if [ "$EPOCH_AFTER" = "2" ]; then
+    pass "the offset of the leader that replaced the first one is not overwritten"
+  else
+    fail "the offset of the leader that replaced the first one is overwritten" \
+         "the term of the storage is $EPOCH_AFTER, it should be 2"
+  fi
+
+  kill -TERM "$PID_FENCE_1" 2>/dev/null || true
+  kill -TERM "$PID_FENCE_2" 2>/dev/null || true
+  wait "$PID_FENCE_1" 2>/dev/null || true
+  wait "$PID_FENCE_2" 2>/dev/null || true
+  # the phase leaves nothing behind: the node of the offset and the node of the token (with the
+  # identities of the terms that it holds) are removed
+  zk_delete "$FENCE_PATH"
+  zk_delete "$FENCE_TERM_PATH"
 fi
 
 # ---------------------------------------------------------------------------
