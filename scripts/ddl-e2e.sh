@@ -162,6 +162,19 @@ mysql_root() {
     --init-command="SET NAMES utf8mb4" "$@"
 }
 
+# The first line of a query: mysql_value <query>
+#
+# The result is empty when the query fails (the table of the destination does not exist yet, for
+# instance): the check that uses it reports the failure, and the run goes on.
+mysql_value() {
+  mysql_root -N -B -e "$1" 2>/dev/null | head -1 || true
+}
+
+# The lines of a query, joined with a comma: mysql_values <query>
+mysql_values() {
+  mysql_root -N -B -e "$1" 2>/dev/null | paste -sd, - || true
+}
+
 # The key of the stream of a table (the topic of the DDL of the database is "ddl").
 stream_key() {
   printf '%sflink.%s.%s' "$REDIS_PREFIX" "$DB" "$1"
@@ -171,7 +184,7 @@ stream_key() {
 stream_len() {
   local len
   len=$(python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
-    --key "$(stream_key "$1")" xlen 2>/dev/null | head -1)
+    --key "$(stream_key "$1")" xlen 2>/dev/null | head -1 || true)
   printf '%s' "${len:-0}"
 }
 
@@ -281,7 +294,7 @@ skipped_count() {
 wait_for_dest() {
   local deadline=$(( $(date +%s) + $3 ))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ "$(mysql_root -N -B -e "$1" 2>/dev/null | head -1)" = "$2" ]; then
+    if [ "$(mysql_value "$1")" = "$2" ]; then
       return 0
     fi
     sleep 1
@@ -499,7 +512,7 @@ fi
 
 # The values that the source holds, in hexadecimal: the bytes of the values are what the test is
 # about, and the hexadecimal form does not depend on the locale of the machine.
-EXPECTED_SOURCE=$(mysql_root -N -B -e "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DB.t_enum ORDER BY id;" | paste -sd, -)
+EXPECTED_SOURCE=$(mysql_values "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DB.t_enum ORDER BY id;")
 info "the source holds: $EXPECTED_SOURCE"
 
 # The values that the queue holds: the body of the message is the JSON of the change, and the
@@ -531,7 +544,7 @@ else
 fi
 
 # The values that the destination holds.
-DEST_VALUES=$(mysql_root -N -B -e "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;" 2>/dev/null | paste -sd, -)
+DEST_VALUES=$(mysql_values "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;")
 if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_enum;" 4 60; then
   if [ "$DEST_VALUES" = "$EXPECTED_SOURCE" ]; then
     pass "the destination holds the values of the source with their bytes" \
@@ -541,7 +554,7 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_enum;" 4 60; then
          "the destination holds $DEST_VALUES, the source holds $EXPECTED_SOURCE"
   fi
 else
-  DEST_VALUES=$(mysql_root -N -B -e "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;" 2>/dev/null | paste -sd, -)
+  DEST_VALUES=$(mysql_values "SELECT CONCAT(id, ':', HEX(e), ':', HEX(s)) FROM $DEST.${TPREFIX}t_enum ORDER BY id;")
   fail "the destination does not hold the values of the source with their bytes" \
        "the destination holds $DEST_VALUES, the source holds $EXPECTED_SOURCE"
 fi
@@ -575,11 +588,11 @@ else
 fi
 
 # The destination holds none of the objects of the source.
-OBJECTS=$(mysql_root -N -B -e "
+OBJECTS=$(mysql_value "
   SELECT (SELECT COUNT(*) FROM information_schema.views WHERE table_schema = '$DEST')
        + (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = '$DEST')
        + (SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = '$DEST')
-       + (SELECT COUNT(*) FROM information_schema.events WHERE event_schema = '$DEST');" 2>/dev/null | head -1)
+       + (SELECT COUNT(*) FROM information_schema.events WHERE event_schema = '$DEST');")
 if [ "${OBJECTS:-1}" = "0" ]; then
   pass "the destination holds no view, no trigger, no routine and no event" \
        "the sink did not execute the statements that name no table"
@@ -641,7 +654,7 @@ fi
 # The sink does not execute it: a CREATE USER of the source must not create a user of the
 # destination.
 sleep 3
-USERS=$(mysql_root -N -B -e "SELECT COUNT(*) FROM mysql.user WHERE user = 'u_ddl_manual';" 2>/dev/null | head -1)
+USERS=$(mysql_value "SELECT COUNT(*) FROM mysql.user WHERE user = 'u_ddl_manual';")
 if [ "${USERS:-1}" = "0" ]; then
   pass "the sink did not execute the DDL that names no table" \
        "the user of the message was not created"
@@ -667,7 +680,7 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a;" 1 60 \
   pass "the three tables of the rename are in the destination"
 else
   fail "the three tables of the rename are not in the destination" \
-       "the destination holds $(mysql_root -N -B -e "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a;" 2>/dev/null), $(mysql_root -N -B -e "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_b;" 2>/dev/null) and $(mysql_root -N -B -e "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_c;" 2>/dev/null) rows"
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a;"), $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_b;") and $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_c;") rows"
   exit 1
 fi
 
@@ -684,11 +697,11 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_d WHERE c_col = 
        "the destination holds the rows of t_rename_d and of t_rename_e"
 else
   fail "the rows of the renamed tables do not travel with the tables" \
-       "the destination holds $(mysql_root -N -B -e "SELECT GROUP_CONCAT(table_name) FROM information_schema.tables WHERE table_schema = '$DEST';" 2>/dev/null) tables"
+       "the destination holds $(mysql_value "SELECT GROUP_CONCAT(table_name) FROM information_schema.tables WHERE table_schema = '$DEST';") tables"
 fi
 
 # The old names of the tables are gone in the destination.
-OLD_TABLES=$(mysql_root -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DEST' AND table_name IN ('${TPREFIX}t_rename_a','${TPREFIX}t_rename_c');" 2>/dev/null | head -1)
+OLD_TABLES=$(mysql_value "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DEST' AND table_name IN ('${TPREFIX}t_rename_a','${TPREFIX}t_rename_c');")
 if [ "${OLD_TABLES:-1}" = "0" ]; then
   pass "the old names of the tables are gone in the destination"
 else
@@ -739,7 +752,7 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 2 A
        "the value of the column of the destination is the value of the source"
 else
   fail "the row of the table that took the name does not land in its own column" \
-       "the destination holds $(mysql_root -N -B -e "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 2 AND b_col = 'the b of the second';" 2>/dev/null) such rows"
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 2 AND b_col = 'the b of the second';") such rows"
 fi
 
 # The row of the table that took the name travelled with the table: the destination renamed
@@ -749,7 +762,7 @@ if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 A
        "the destination holds the row of the table that took the name"
 else
   fail "the row of the renamed table does not travel with the table" \
-       "the destination holds $(mysql_root -N -B -e "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';" 2>/dev/null) such rows"
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_a WHERE id = 1 AND b_col = 'the b of the first';") such rows"
 fi
 
 # ---------------------------------------------------------------------------
