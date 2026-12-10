@@ -32,6 +32,15 @@ import com.dyrnq.cdc.model.ColumnSchema;
  * <p>After a DDL, {@link #invalidate(String, String)} must be called to invalidate the cache,
  * otherwise a newly added column is silently misaligned (see the schema guard of
  * {@link BinlogEventRouter}).
+ *
+ * <p>The cache is read by two threads: the thread of the binlog, and the thread of the
+ * management endpoints. A JDBC connection is <b>not</b> thread safe, and the JDBC specification
+ * does not guarantee it either: two threads that drive the same connection at the same time mix
+ * their statements up (the result of one of them is read as the result of the other one). Every
+ * use of the connection of the metadata is therefore serialized on this object - the methods that
+ * read the metadata are synchronized, and the lock of the cache is the monitor of the object.
+ * The cache itself is a {@link ConcurrentHashMap}, so the lookup of a cached schema does not
+ * need the lock and does not slow the thread of the binlog down.
  */
 public class TableSchemaCache implements Closeable {
 
@@ -59,6 +68,10 @@ public class TableSchemaCache implements Closeable {
 
     /**
      * Gets the table schema, falling back to JDBC on a cache miss.
+     *
+     * <p>A cached schema is returned without the lock of the cache: the thread of the binlog
+     * reads the schema of every row, and it may not wait for the thread of the management
+     * endpoints. The read of the metadata on a cache miss is serialized (see {@link #load}).
      *
      * @param db    the database name
      * @param table the table name
@@ -104,7 +117,7 @@ public class TableSchemaCache implements Closeable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         Connection conn = connection;
         connection = null;
         if (conn != null) {
@@ -116,6 +129,15 @@ public class TableSchemaCache implements Closeable {
         }
     }
 
+    /**
+     * The connection to the source.
+     *
+     * <p>The caller has to hold the lock of the cache: the connection is shared with the other
+     * threads, and it may not be used by two of them at the same time.
+     *
+     * @return the connection to the source
+     * @throws SQLException when the source cannot be reached
+     */
     synchronized Connection connection() throws SQLException {
         Connection conn = connection;
         if (conn == null || conn.isClosed() || !conn.isValid(2)) {
@@ -184,7 +206,18 @@ public class TableSchemaCache implements Closeable {
         }
     }
 
-    private TableSchema load(String db, String table) throws SQLException {
+    /**
+     * Reads the schema of a table from the metadata of the source.
+     *
+     * <p>The method is synchronized: the connection to the source is shared with the thread of
+     * the management endpoints, and it may not be used by two threads at the same time.
+     *
+     * @param db    the database name
+     * @param table the table name
+     * @return the schema, {@code null} when the table does not exist
+     * @throws SQLException when the metadata query fails
+     */
+    private synchronized TableSchema load(String db, String table) throws SQLException {
         DatabaseMetaData meta = connection().getMetaData();
         List<ColumnMeta> columns = readColumns(meta, db, table);
         if (columns.isEmpty()) {
@@ -283,7 +316,7 @@ public class TableSchemaCache implements Closeable {
      * @param table the table name
      * @return the column name (lower case) to its details
      */
-    private Map<String, ColumnDetail> readColumnDetails(String db, String table) throws SQLException {
+    private synchronized Map<String, ColumnDetail> readColumnDetails(String db, String table) throws SQLException {
         Map<String, ColumnDetail> details = new TreeMap<>();
         String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, "
                 + "NUMERIC_SCALE, DATETIME_PRECISION, IS_NULLABLE, CHARACTER_SET_NAME "
@@ -330,8 +363,11 @@ public class TableSchemaCache implements Closeable {
 
     /**
      * Reads the collations of the source (the id of every collation and the name of its charset).
+     *
+     * <p>The method is synchronized: the connection to the source is shared with the thread of
+     * the management endpoints, and it may not be used by two threads at the same time.
      */
-    private void readCollations() {
+    private synchronized void readCollations() {
         String sql = "SELECT ID, CHARACTER_SET_NAME FROM information_schema.collations";
         try (PreparedStatement ps = connection().prepareStatement(sql);
                 ResultSet rs = ps.executeQuery()) {
