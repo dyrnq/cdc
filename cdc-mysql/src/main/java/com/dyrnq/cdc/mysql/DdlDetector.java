@@ -71,20 +71,78 @@ public final class DdlDetector {
     private DdlDetector() {}
 
     /**
+     * The kind of a DDL.
+     *
+     * <p>The kind says what the statement changes: a table (the schema of a table), a database
+     * (the database itself), or an object that is neither of them (a user, a view, a trigger, a
+     * function, a procedure, an event).
+     */
+    public enum Kind {
+
+        /**
+         * The statement changes a table (a table, an index, a truncation, a rename).
+         */
+        TABLE,
+
+        /**
+         * The statement changes a database ({@code CREATE DATABASE} and the like).
+         */
+        DATABASE,
+
+        /**
+         * The statement changes something that is not a table and not a database: a user, a
+         * view, a trigger, a function, a procedure, an event...
+         *
+         * <p>Such a statement is not a change of the structure of a table: it is not published,
+         * so that the destination never executes it. A DDL of a table whose name cannot be read
+         * is of this kind too: it names no table either.
+         */
+        OBJECT,
+
+        /**
+         * The statement is not a DDL.
+         */
+        NONE
+    }
+
+    /**
      * Whether a SQL statement is a DDL.
      *
      * @param sql the raw SQL
      * @return whether it is a DDL
      */
     public static boolean isDdl(String sql) {
+        return kindOf(sql) != Kind.NONE;
+    }
+
+    /**
+     * The kind of a SQL statement.
+     *
+     * <p>The kind is read from the statement itself: a DDL that names a table is a DDL of a
+     * table, a DDL that names a database is a DDL of a database, and a DDL that names neither
+     * is a DDL of an object that is not a table ({@code CREATE USER}, {@code CREATE VIEW},
+     * {@code CREATE TRIGGER}, {@code CREATE FUNCTION}, {@code CREATE PROCEDURE},
+     * {@code CREATE EVENT} ...).
+     *
+     * @param sql the raw SQL
+     * @return the kind of the statement
+     */
+    public static Kind kindOf(String sql) {
         if (sql == null || sql.isBlank()) {
-            return false;
+            return Kind.NONE;
         }
         String stripped = stripLeadingNoise(sql);
-        if (stripped.isEmpty()) {
-            return false;
+        if (stripped.isEmpty() || !DDL_PATTERN.matcher(stripped).find()) {
+            return Kind.NONE;
         }
-        return DDL_PATTERN.matcher(stripped).find();
+        String[] target = targetOf(sql);
+        if (target == null) {
+            // The statement names no table and no database: it changes something else (a user, a
+            // view, a trigger, a function, a procedure, an event). It is not a change of the
+            // structure of a table, and it must not reach the destination.
+            return Kind.OBJECT;
+        }
+        return target[1] == null || target[1].isEmpty() ? Kind.DATABASE : Kind.TABLE;
     }
 
     /**
@@ -92,7 +150,8 @@ public final class DdlDetector {
      *
      * @param sql the raw SQL
      * @return {@code {db, table}}; the db is {@code null} when it cannot be parsed,
-     *         {@code null} is returned when it is not a DDL
+     *         {@code null} is returned when the statement names no table and no database
+     *         (see {@link #kindOf(String)})
      */
     public static String[] targetOf(String sql) {
         if (sql == null) {

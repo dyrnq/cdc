@@ -153,6 +153,46 @@ class DdlDetectorTest {
     }
 
     @Test
+    @DisplayName("the DDL of a table, of a database and of another object are told apart")
+    void tellsTheKindsOfDdlApart() {
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("CREATE TABLE t (id INT)"));
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("ALTER TABLE demo.t_order ADD COLUMN x INT"));
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("DROP TABLE demo.t_order"));
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("TRUNCATE demo.t_order"));
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("RENAME TABLE demo.a TO demo.b"));
+        assertEquals(DdlDetector.Kind.TABLE, DdlDetector.kindOf("CREATE INDEX idx_x ON t_order (a)"));
+
+        assertEquals(DdlDetector.Kind.DATABASE, DdlDetector.kindOf("CREATE DATABASE demo"));
+        assertEquals(DdlDetector.Kind.DATABASE, DdlDetector.kindOf("DROP DATABASE IF EXISTS `demo`"));
+
+        // A user, a view, a trigger, a function, a procedure and an event are not tables: they
+        // must not be published, otherwise the destination executes them
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("CREATE USER 'x'@'%'"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("ALTER USER 'x'@'%' IDENTIFIED BY 'p'"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP USER 'x'@'%'"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("RENAME USER 'a'@'%' TO 'b'@'%'"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("CREATE VIEW v AS SELECT 1"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP VIEW v"));
+        assertEquals(
+                DdlDetector.Kind.OBJECT,
+                DdlDetector.kindOf("CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET @x = 1"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP TRIGGER trg"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("CREATE FUNCTION f() RETURNS INT RETURN 1"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP FUNCTION f"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("CREATE PROCEDURE p() BEGIN END"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP PROCEDURE p"));
+        assertEquals(
+                DdlDetector.Kind.OBJECT, DdlDetector.kindOf("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DO SELECT 1"));
+        assertEquals(DdlDetector.Kind.OBJECT, DdlDetector.kindOf("DROP EVENT e"));
+
+        // A statement that is not a DDL at all
+        assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf("INSERT INTO t VALUES (1)"));
+        assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf("BEGIN"));
+        assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf(""));
+        assertEquals(DdlDetector.Kind.NONE, DdlDetector.kindOf(null));
+    }
+
+    @Test
     @DisplayName("normalization: squeezes the whitespace and lowercases")
     void normalizes() {
         assertEquals(

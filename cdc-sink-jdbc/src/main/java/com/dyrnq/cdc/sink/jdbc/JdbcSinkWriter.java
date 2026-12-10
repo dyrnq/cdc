@@ -1346,6 +1346,15 @@ public class JdbcSinkWriter implements SinkWriter {
             LOG.info("The DDL is not applied (apply-ddl is off): " + record.ddl());
             return;
         }
+        if (record.table() == null || record.table().isEmpty()) {
+            // A DDL that names no table does not change the structure of a table: it is not
+            // applied to the destination. It used to be applied as it was, so that a
+            // CREATE USER of the source created a user of the destination. The schema of the
+            // destination is created by the sink itself (see ensureSchema), so the DDL of a
+            // database is not needed either.
+            LOG.info("The DDL does not name a table, it is not applied: " + record.ddl());
+            return;
+        }
         List<String> statements;
         try {
             statements = ddlStatements(record.ddl(), record, group.schema, group.table);

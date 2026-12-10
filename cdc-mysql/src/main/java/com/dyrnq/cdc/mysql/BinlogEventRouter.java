@@ -308,15 +308,32 @@ public class BinlogEventRouter {
             closeTransaction();
             return;
         }
-        if (!DdlDetector.isDdl(sql)) {
+        DdlDetector.Kind kind = DdlDetector.kindOf(sql);
+        if (kind == DdlDetector.Kind.NONE) {
+            return;
+        }
+        if (kind == DdlDetector.Kind.OBJECT) {
+            // A DDL that names no table (CREATE USER, CREATE VIEW, CREATE TRIGGER, CREATE
+            // FUNCTION, CREATE PROCEDURE, CREATE EVENT ...) does not change the structure of a
+            // table: it is not published, so that the destination never executes it. It used to
+            // be published as a DDL of the database, and the sink applied it to the
+            // destination - a CREATE USER of the source created a user of the destination.
+            LOG.log(Level.FINE, "the DDL does not change a table, it is not published: " + sql);
             return;
         }
 
         String[] target = DdlDetector.targetOf(sql);
+        if (target == null) {
+            // The name of the table could not be read (a DROP INDEX without an ON): the DDL is
+            // not published, because a DDL that names no table cannot be rewritten for the
+            // destination either.
+            LOG.log(Level.FINE, "the target of the DDL cannot be read, it is not published: " + sql);
+            return;
+        }
         // When the SQL does not name the database, fall back to the current database of the
         // session (the Query event carries db_name)
-        String db = target != null && target[0] != null ? target[0] : nullSafe(query.getDatabase());
-        String table = target == null ? "" : target[1];
+        String db = target[0] != null ? target[0] : nullSafe(query.getDatabase());
+        String table = target[1];
 
         // A DDL has to go through the database / table filtering as well - otherwise
         // include-databases only filters the row events and the DDL of the other databases is
