@@ -864,6 +864,68 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  ddl:
+    name: the semantics of the DDL
+    runs-on: ubuntu-latest
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.0.46
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: the mysql client
+        run: |
+          sudo apt-get update
+          # the client alone is enough: the metapackage of the client drags the server in, and
+          # the server cannot be configured on a runner (its postinst starts a service that never
+          # comes up). The client that is already there works.
+          if ! command -v mysql >/dev/null; then
+            sudo apt-get install -y --no-install-recommends mysql-client-core
+          fi
+          command -v mysql
+      - name: the build
+        run: ./mvnw -B clean install -DskipTests
+      - name: the e2e of the DDL
+        # the escapes of the candidate values of an ENUM and of a SET, the statements that name
+        # no table, and the renames of several tables: the cache of the schema of a table that
+        # takes the name of another one, and the metadata that is read by many threads at once
+        id: ddl
+        run: ./scripts/ddl-e2e.sh
+      - name: the logs
+        if: always()
+        run: |
+          for f in /tmp/cdc-ddl-e2e/*.log; do
+            echo "=== $f ==="
+            tail -n 60 "$f"
+          done
+      - name: the artifact of the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ddl-e2e
+          path: |
+            /tmp/cdc-ddl-e2e/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
   kafka-refusal:
     name: the refusal of Kafka (the capture and the sink stop)
     runs-on: ubuntu-latest

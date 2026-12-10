@@ -3785,12 +3785,50 @@ to it) was written as the insert of the child before the insert of the parent, a
 refused it with a foreign key that was broken. The script writes such a transaction and it checks
 that the destination holds the child and that the sink skipped nothing.
 
+The end-to-end verification of the **semantics of the DDL** (the escapes of the candidate values of
+an ENUM and of a SET, the statements that name no table, and the renames of several tables) is a
+script too:
+
+```bash
+./scripts/ddl-e2e.sh    # a MySQL and a Redis that are already running
+```
+
+The candidate values of an ENUM and of a SET are read from the `COLUMN_TYPE` of the metadata of
+the source, where MySQL writes the control characters of a candidate as the escapes of a string
+literal: the escapes were read as a backslash and the character that follows it, so a candidate
+that held a newline became `line1nline2` instead of `line1<LF>line2`, and the value that was
+published and the value that was landed were not the value of the source. The script writes the
+rows and it checks that the queue and the destination hold the bytes of the source.
+
+A statement that names no table (a `CREATE USER`, a `CREATE VIEW`, a `CREATE TRIGGER`, a `CREATE
+FUNCTION`, a `CREATE PROCEDURE`, a `CREATE EVENT`) does not change the structure of a table: such
+a statement is not published any more, and the sink does not apply it either — the capture and the
+sink can be of different versions. The script writes those statements and it checks that the queue
+holds no DDL of the database and that the destination holds no object of the source. It publishes
+the message of a `CREATE USER` by hand, the way an older capture publishes it, and it checks that
+the sink does not create the user of the destination.
+
+A `RENAME TABLE` may name several tables at a time (`RENAME TABLE a TO b, c TO d`): every name of
+the statement is rewritten in the destination now, with the mapping of the destination, and the
+schema cache of every table of the rename is invalidated — the old names and the new ones. The
+script renames two tables at a time and it checks that the rows of the renamed tables travel with
+the tables. It then gives the name of a table to another one: the schema cache of that name may
+hold the schema of the table that had the name before, and the rows of the new table would then be
+decoded against the columns of the old one, so the values would be silently misaligned. The
+script checks that the row that is written after the rename holds the columns of the table that
+took the name.
+
+The last phase asks the schema of several tables at the same time, from many threads at once: the
+connection of the metadata is shared by the binlog thread and by the threads of the management
+endpoints, and a connection that is used by two threads at the same time mixes the two statements
+up, so the answer of an endpoint could hold the columns of another table.
+
 The continuous integration (`.github/workflows/e2e.yml`) runs the build, the unit tests, the
 chaos test, the four backends of the HA mode, the landings of the sink, the RocketMQ
 implementation of the message queue, the refusal of Kafka, the purged binlog, the corrupted offset,
 the big transaction, the type matrix, the filtering, the time types, the XA transactions, the
-trimming of the Redis Streams, the indices of Elasticsearch and the fold key of the JDBC landing on
-every push and pull request of `main`.
+trimming of the Redis Streams, the indices of Elasticsearch, the fold key of the JDBC landing and
+the semantics of the DDL on every push and pull request of `main`.
 
 ### The matrix of the combinations
 
