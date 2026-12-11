@@ -2041,6 +2041,12 @@ rows of a table travel on the topic of its name and the rename travels on the to
 name, so the sink reads the two topics in any order: the table of the new name may be in the
 destination when the rename is read, and the rename of it fails then (`Table 'x' already exists`).
 
+**A rename that gives the name of a table to another one** is applied in the order that frees the
+name: the statement of MySQL renames the tables in the order it names them, and the table of the
+new name has to be free when its pair is applied (`RENAME TABLE a TO b, b TO c` is applied as
+`RENAME TABLE b TO c, a TO b`, otherwise the table `b` is in the way of its own rename). The rows
+of the two tables are not merged: they are the rows of two different tables of the source.
+
 **A conflict target that the destination does not have** (the primary key of the source is not a
 column of the table of the destination, and the schema of the destination is not evolved) is a
 permanent failure as well: the upsert cannot be built out of it. The landing policy decides what

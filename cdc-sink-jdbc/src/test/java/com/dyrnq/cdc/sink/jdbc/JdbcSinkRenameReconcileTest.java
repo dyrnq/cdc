@@ -128,6 +128,17 @@ class JdbcSinkRenameReconcileTest {
     }
 
     /**
+     * A rename that names several tables at a time.
+     *
+     * @param table the name of the table of the source the rename is published on
+     * @param ddl   the statement of the rename
+     * @return the change
+     */
+    private static SinkRecord rename(String table, String ddl) {
+        return new SinkRecord("flink.demo." + table, null, OpType.DDL, "demo", table, ddl, 1700000000000L, Map.of());
+    }
+
+    /**
      * The names of the tables of the destination.
      *
      * @param database the database
@@ -217,6 +228,103 @@ class JdbcSinkRenameReconcileTest {
                 List.of("1/the first row"),
                 rows(database, NEW_TABLE),
                 "the row of the source did not land in the table of the new name");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a rename that names several tables is applied as a whole")
+    void aRenameThatNamesSeveralTablesIsAppliedAsAWhole(TestDatabases.Database database) throws Exception {
+        assumeAvailable(database);
+
+        String other = "t_order_b";
+        String otherNew = "t_order_c";
+        try (JdbcSinkWriter writer = writer(database)) {
+            writer.write(List.of(change(OLD_TABLE, 1L, "the first row"), change(other, 2L, "the second row")));
+            // the rename is applied
+            writer.write(List.of(rename(
+                    OLD_TABLE, "RENAME TABLE " + OLD_TABLE + " TO " + NEW_TABLE + ", " + other + " TO " + otherNew)));
+            // the batch is written again (the destination was down): the whole statement was
+            // applied already, and the tables are not renamed a second time
+            writer.write(List.of(rename(
+                    OLD_TABLE, "RENAME TABLE " + OLD_TABLE + " TO " + NEW_TABLE + ", " + other + " TO " + otherNew)));
+        }
+
+        assertEquals(
+                Stream.of(NEW_TABLE, otherNew).sorted().toList(),
+                tables(database).stream().sorted().toList(),
+                "the destination holds a table that the source does not have");
+        assertEquals(
+                List.of("1/the first row"),
+                rows(database, NEW_TABLE),
+                "the row of the source did not land in the table of the new name");
+        assertEquals(
+                List.of("2/the second row"),
+                rows(database, otherNew),
+                "the row of the source did not land in the table of the new name");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a rename that gives the name of a table to another one is applied by the statement")
+    void aRenameThatGivesTheNameOfATableToAnotherOneIsAppliedByTheStatement(TestDatabases.Database database)
+            throws Exception {
+        assumeAvailable(database);
+
+        String third = "t_order_v3";
+        try (JdbcSinkWriter writer = writer(database)) {
+            // the rows of the two tables of the rename are landed first
+            writer.write(List.of(change(OLD_TABLE, 1L, "the first row"), change(NEW_TABLE, 2L, "the second row")));
+            // the rows of the new name of the last table of the rename are landed too: they
+            // travel on the topic of that name, so the sink may read them before the rename
+            writer.write(List.of(change(third, 2L, "the second row")));
+            writer.write(List.of(rename(
+                    OLD_TABLE, "RENAME TABLE " + OLD_TABLE + " TO " + NEW_TABLE + ", " + NEW_TABLE + " TO " + third)));
+        }
+
+        assertEquals(
+                Stream.of(NEW_TABLE, third).sorted().toList(),
+                tables(database).stream().sorted().toList(),
+                "the destination holds a table that the source does not have");
+        assertEquals(
+                List.of("1/the first row"),
+                rows(database, NEW_TABLE),
+                "the row of the source did not land in the table of the new name");
+        assertEquals(
+                List.of("2/the second row"),
+                rows(database, third),
+                "the rows of the two names of the table were not merged");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("databases")
+    @DisplayName("a rename that gives the name of a table to another one is applied in the order that frees the name")
+    void aRenameThatGivesTheNameOfATableToAnotherOneIsAppliedInTheOrderThatFreesTheName(TestDatabases.Database database)
+            throws Exception {
+        assumeAvailable(database);
+
+        String third = "t_order_v3";
+        try (JdbcSinkWriter writer = writer(database)) {
+            // the rows of the two tables of the rename are landed first
+            writer.write(List.of(change(OLD_TABLE, 1L, "the first row"), change(NEW_TABLE, 2L, "the second row")));
+            // the rename gives the name of the second table to the first one: the table of the new
+            // name of the last pair is not in the destination, so the statement has to move the
+            // table of that name away before it takes it
+            writer.write(List.of(rename(
+                    OLD_TABLE, "RENAME TABLE " + OLD_TABLE + " TO " + NEW_TABLE + ", " + NEW_TABLE + " TO " + third)));
+        }
+
+        assertEquals(
+                Stream.of(NEW_TABLE, third).sorted().toList(),
+                tables(database).stream().sorted().toList(),
+                "the destination holds a table that the source does not have");
+        assertEquals(
+                List.of("1/the first row"),
+                rows(database, NEW_TABLE),
+                "the row of the source did not land in the table of the new name");
+        assertEquals(
+                List.of("2/the second row"),
+                rows(database, third),
+                "the rows of the two names of the table were not merged");
     }
 
     @Test
