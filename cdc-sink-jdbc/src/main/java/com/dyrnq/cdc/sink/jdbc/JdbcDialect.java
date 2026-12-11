@@ -230,6 +230,36 @@ public interface JdbcDialect {
     String insertSql(String qualifiedTable, List<String> columns);
 
     /**
+     * The statements that rename the tables of the destination.
+     *
+     * <p>MySQL renames several tables in one statement, and the rename is then atomic: none of
+     * the tables is renamed when one of the renames fails. PostgreSQL renames one table at a
+     * time.
+     *
+     * @param schema  the schema of the destination
+     * @param renames the tables that are renamed: the name of the table of the destination and the
+     *                name it takes
+     * @return the statements
+     */
+    List<String> renameTableSql(String schema, List<RenamePair> renames);
+
+    /**
+     * The statement that copies the rows of a table of the destination into another one.
+     *
+     * <p>The rows that are in the target already are <b>not</b> overwritten: the target holds the
+     * rows of the new name of a table, they are the newer ones, and they win when the two tables
+     * have a row with the same key.
+     *
+     * @param schema     the schema of the destination
+     * @param target     the name of the table the rows are copied into
+     * @param source     the name of the table the rows are copied from
+     * @param columns    the columns that are copied (the columns the two tables have in common)
+     * @param keyColumns the columns of the conflict target
+     * @return the statement
+     */
+    String mergeRowsSql(String schema, String target, String source, List<String> columns, List<String> keyColumns);
+
+    /**
      * The statement that tells whether a row is in the destination.
      *
      * @param qualifiedTable the fully qualified name of the table

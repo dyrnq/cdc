@@ -9,6 +9,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import com.dyrnq.cdc.sink.jdbc.DdlRewriter;
 import com.dyrnq.cdc.sink.jdbc.PostgresDialect;
+import com.dyrnq.cdc.sink.jdbc.RenamePair;
 
 /**
  * The translation of the DDL of MySQL into the DDL of PostgreSQL.
@@ -513,12 +514,12 @@ public final class MysqlDdlTranslator {
      * @return the statements of PostgreSQL
      */
     private static List<String> renameTable(String sql, String schema, UnaryOperator<String> mapper) {
-        List<DdlRewriter.RenamePair> pairs = DdlRewriter.renamePairs(sql);
+        List<RenamePair> pairs = DdlRewriter.renamePairs(sql);
         if (pairs.isEmpty()) {
             return List.of();
         }
         List<String> statements = new ArrayList<>();
-        for (DdlRewriter.RenamePair pair : pairs) {
+        for (RenamePair pair : pairs) {
             // the new name of a table of PostgreSQL cannot be qualified: the table stays in the
             // schema it is in
             statements.add("ALTER TABLE " + DIALECT.qualifiedName(schema, mapper.apply(pair.oldTable())) + " RENAME TO "

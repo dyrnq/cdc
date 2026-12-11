@@ -905,8 +905,9 @@ jobs:
         run: ./mvnw -B clean install -DskipTests
       - name: the e2e of the DDL
         # the escapes of the candidate values of an ENUM and of a SET, the statements that name
-        # no table, and the renames of several tables: the cache of the schema of a table that
-        # takes the name of another one, and the metadata that is read by many threads at once
+        # no table, and the renames of the tables: the cache of the schema of a table that takes
+        # the name of another one, the rename whose new name is in the destination already, and
+        # the metadata that is read by many threads at once
         id: ddl
         run: ./scripts/ddl-e2e.sh
       - name: the logs

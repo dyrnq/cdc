@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink.jdbc;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import com.dyrnq.cdc.model.ColumnSchema;
 
@@ -112,5 +113,50 @@ public class StandardDialect extends AbstractJdbcDialect {
     @Override
     public void bindTime(PreparedStatement statement, int index, String text) throws SQLException {
         statement.setString(index, text);
+    }
+
+    @Override
+    public List<String> renameTableSql(String schema, List<RenamePair> renames) {
+        List<String> statements = new ArrayList<>();
+        if (renames == null) {
+            return statements;
+        }
+        for (RenamePair pair : renames) {
+            // The new name of a table cannot be qualified in the standard SQL: the table stays in
+            // the schema it is in.
+            statements.add(
+                    "ALTER TABLE " + qualifiedName(schema, pair.oldTable()) + " RENAME TO " + quote(pair.newTable()));
+        }
+        return statements;
+    }
+
+    @Override
+    public String mergeRowsSql(
+            String schema, String target, String source, List<String> columns, List<String> keyColumns) {
+        String targetName = qualifiedName(schema, target);
+        String sourceName = qualifiedName(schema, source);
+        StringBuilder sb = new StringBuilder();
+        sb.append("MERGE INTO ")
+                .append(targetName)
+                .append(" AS t USING ")
+                .append(sourceName)
+                .append(" AS s ON ");
+        for (int i = 0; i < keyColumns.size(); i++) {
+            if (i > 0) {
+                sb.append(" AND ");
+            }
+            sb.append("t.").append(quote(keyColumns.get(i))).append(" = s.").append(quote(keyColumns.get(i)));
+        }
+        // The row of the target is the newer one (the rows of the new name were written after the
+        // rename), so only the rows that are not there yet are written.
+        sb.append(" WHEN NOT MATCHED THEN INSERT (").append(quoteAll(columns)).append(") VALUES (");
+        for (int i = 0; i < columns.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append("s.").append(quote(columns.get(i)));
+        }
+        sb.append(")");
+        return sb.toString();
     }
 }

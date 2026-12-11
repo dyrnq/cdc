@@ -110,6 +110,11 @@ public class JdbcSinkWriter implements SinkWriter {
     protected final WritePlanner planner;
 
     /**
+     * The renames of the tables of the destination.
+     */
+    private final TableRenamer renamer;
+
+    /**
      * The report of the changes that are skipped: they are written to the dead letter by the
      * sink.
      */
@@ -171,6 +176,7 @@ public class JdbcSinkWriter implements SinkWriter {
         this.binder = new ValueBinder(dialect);
         this.evolution = new SchemaEvolution(dialect, options);
         this.planner = new WritePlanner(options);
+        this.renamer = new TableRenamer(this.dialect);
         LOG.info("The JDBC landing is ready: " + options.describe() + ", the database is " + dialect.name());
     }
 
@@ -1355,6 +1361,13 @@ public class JdbcSinkWriter implements SinkWriter {
             LOG.info("The DDL does not name a table, it is not applied: " + record.ddl());
             return;
         }
+        if (DdlRewriter.isRename(record.ddl())) {
+            // The rename is applied table by table: the table of the new name may be in the
+            // destination already (the rows of the new name were landed before the rename was
+            // read), and the tables have to be reconciled.
+            applyRename(conn, record, group);
+            return;
+        }
         List<String> statements;
         try {
             statements = ddlStatements(record.ddl(), record, group.schema, group.table);
@@ -1367,6 +1380,20 @@ public class JdbcSinkWriter implements SinkWriter {
             skipped.onSkipped(record, e.getMessage());
             return;
         }
+        applyStatements(conn, record, group, statements);
+    }
+
+    /**
+     * Executes the statements of a DDL.
+     *
+     * @param conn      the connection to the destination
+     * @param record    the DDL
+     * @param group     the group of the DDL
+     * @param statements the statements to execute
+     * @throws SQLException when the DDL fails and the policy is {@code fail}
+     */
+    private void applyStatements(Connection conn, SinkRecord record, Group group, List<String> statements)
+            throws SQLException {
         for (String sql : statements) {
             if (sql == null || sql.isBlank()) {
                 continue;
@@ -1399,6 +1426,50 @@ public class JdbcSinkWriter implements SinkWriter {
                 skipped.onSkipped(record, e.getMessage());
             }
         }
+    }
+
+    /**
+     * Applies a rename of the source to the destination.
+     *
+     * <p>The tables of the destination are reconciled first: the rows of the new name travel on
+     * the topic of the new name, and the rename on the topic of the old one, so the sink reads
+     * them in any order. The table of the new name may therefore be in the destination before the
+     * rename is read (see {@link TableRenamer}).
+     *
+     * <p>The names of the tables of the destination are the names of the source with the mapping
+     * of the destination (the schema, the prefix and the suffix).
+     *
+     * @param conn   the connection to the destination
+     * @param record the DDL
+     * @param group  the group of the DDL
+     * @throws SQLException when the DDL fails and the policy is {@code fail}
+     */
+    protected void applyRename(Connection conn, SinkRecord record, Group group) throws SQLException {
+        List<RenamePair> pairs = DdlRewriter.renamePairs(record.ddl());
+        if (pairs.isEmpty()) {
+            // The names of the tables cannot be read: the statement is applied as it is.
+            LOG.warning("The names of the tables of the rename cannot be read, the statement is applied as it is: "
+                    + record.ddl());
+            applyStatements(conn, record, group, List.of(record.ddl()));
+            return;
+        }
+        List<RenamePair> renames = new ArrayList<>();
+        for (RenamePair pair : pairs) {
+            renames.add(new RenamePair(options.tableName(pair.oldTable()), options.tableName(pair.newTable())));
+        }
+        List<RenamePair> pending = renamer.reconcile(conn, group.schema, renames);
+        // The metadata of the tables of the rename is not valid any more: the names of the
+        // tables changed, and the table of the new name may hold the rows of the old one.
+        for (RenamePair pair : renames) {
+            forget(group.schema, pair.oldTable());
+            forget(group.schema, pair.newTable());
+        }
+        if (pending.isEmpty()) {
+            // every table of the rename was reconciled: there is nothing to execute
+            return;
+        }
+        List<String> statements = dialect.renameTableSql(group.schema, pending);
+        applyStatements(conn, record, group, statements);
     }
 
     /**
@@ -1608,7 +1679,17 @@ public class JdbcSinkWriter implements SinkWriter {
      * @param group the group of the table
      */
     private void forget(Group group) {
-        String key = group.schema + "." + group.table;
+        forget(group.schema, group.table);
+    }
+
+    /**
+     * Forgets the metadata of a table, e.g. after a DDL that changed it.
+     *
+     * @param schema the schema of the destination
+     * @param table  the name of the table
+     */
+    private void forget(String schema, String table) {
+        String key = schema + "." + table;
         tables.remove(key);
         synced.remove(key);
     }

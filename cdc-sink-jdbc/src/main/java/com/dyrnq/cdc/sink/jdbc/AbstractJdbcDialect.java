@@ -58,6 +58,25 @@ public abstract class AbstractJdbcDialect implements JdbcDialect {
         return String.join(", ", quoted);
     }
 
+    /**
+     * Appends a list of columns of a table to a statement.
+     *
+     * <p>The columns are named with the table they belong to: a statement that reads the columns
+     * of a table and writes them into another one has to tell them apart.
+     *
+     * @param sb            the statement
+     * @param qualifiedTable the name of the table the columns belong to
+     * @param columns       the columns
+     */
+    protected void appendColumns(StringBuilder sb, String qualifiedTable, List<String> columns) {
+        for (int i = 0; i < columns.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(qualifiedTable).append(".").append(quote(columns.get(i)));
+        }
+    }
+
     @Override
     public String quote(String identifier) {
         if (identifier == null) {

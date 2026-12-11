@@ -6,6 +6,7 @@ import java.sql.Types;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.List;
 import com.dyrnq.cdc.model.ColumnSchema;
 
@@ -103,6 +104,39 @@ public class PostgresDialect extends AbstractJdbcDialect {
     public void bindJson(PreparedStatement statement, int index, String json) throws SQLException {
         // the driver sends the text as it is, PostgreSQL casts it into the JSONB of the column
         statement.setObject(index, json, Types.OTHER);
+    }
+
+    @Override
+    public List<String> renameTableSql(String schema, List<RenamePair> renames) {
+        List<String> statements = new ArrayList<>();
+        if (renames == null) {
+            return statements;
+        }
+        for (RenamePair pair : renames) {
+            // The new name of a table of PostgreSQL cannot be qualified: the table stays in the
+            // schema it is in.
+            statements.add(
+                    "ALTER TABLE " + qualifiedName(schema, pair.oldTable()) + " RENAME TO " + quote(pair.newTable()));
+        }
+        return statements;
+    }
+
+    @Override
+    public String mergeRowsSql(
+            String schema, String target, String source, List<String> columns, List<String> keyColumns) {
+        String targetName = qualifiedName(schema, target);
+        String sourceName = qualifiedName(schema, source);
+        StringBuilder sb = new StringBuilder();
+        sb.append("INSERT INTO ")
+                .append(targetName)
+                .append(" (")
+                .append(quoteAll(columns))
+                .append(") SELECT ");
+        appendColumns(sb, sourceName, columns);
+        // The row of the target is the newer one (the rows of the new name were written after the
+        // rename), so the conflict leaves it alone.
+        sb.append(" FROM ").append(sourceName).append(" ON CONFLICT DO NOTHING");
+        return sb.toString();
     }
 
     @Override

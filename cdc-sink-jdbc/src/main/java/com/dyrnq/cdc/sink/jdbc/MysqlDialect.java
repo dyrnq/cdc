@@ -101,6 +101,51 @@ public class MysqlDialect extends AbstractJdbcDialect {
     }
 
     @Override
+    public List<String> renameTableSql(String schema, List<RenamePair> renames) {
+        if (renames == null || renames.isEmpty()) {
+            return List.of();
+        }
+        // MySQL renames several tables in one statement, and the rename is then atomic.
+        StringBuilder sb = new StringBuilder("RENAME TABLE ");
+        for (int i = 0; i < renames.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            RenamePair pair = renames.get(i);
+            sb.append(qualifiedName(schema, pair.oldTable()))
+                    .append(" TO ")
+                    .append(qualifiedName(schema, pair.newTable()));
+        }
+        return List.of(sb.toString());
+    }
+
+    @Override
+    public String mergeRowsSql(
+            String schema, String target, String source, List<String> columns, List<String> keyColumns) {
+        String targetName = qualifiedName(schema, target);
+        String sourceName = qualifiedName(schema, source);
+        StringBuilder sb = new StringBuilder();
+        sb.append("INSERT INTO ")
+                .append(targetName)
+                .append(" (")
+                .append(quoteAll(columns))
+                .append(") SELECT ");
+        appendColumns(sb, sourceName, columns);
+        sb.append(" FROM ").append(sourceName).append(" ON DUPLICATE KEY UPDATE ");
+        // The row of the target is the newer one (the rows of the new name were written after the
+        // rename), so the conflict leaves it alone.
+        String column = quote(columns.get(0));
+        sb.append(targetName)
+                .append(".")
+                .append(column)
+                .append(" = ")
+                .append(targetName)
+                .append(".")
+                .append(column);
+        return sb.toString();
+    }
+
+    @Override
     public void bindJson(PreparedStatement statement, int index, String json) throws SQLException {
         statement.setString(index, json);
     }

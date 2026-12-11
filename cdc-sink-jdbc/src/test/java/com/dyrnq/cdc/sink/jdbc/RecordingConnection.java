@@ -2,6 +2,7 @@ package com.dyrnq.cdc.sink.jdbc;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -50,6 +51,8 @@ final class RecordingConnection {
                         return statement();
                     case "prepareStatement":
                         return preparedStatement();
+                    case "getMetaData":
+                        return metadata();
                     case "toString":
                         return "the recording connection";
                     case "hashCode":
@@ -121,6 +124,61 @@ final class RecordingConnection {
                             return null;
                         case "toString":
                             return "the recording result set";
+                        case "hashCode":
+                            return System.identityHashCode(p);
+                        case "equals":
+                            return p == args[0];
+                        default:
+                            return null;
+                    }
+                });
+    }
+
+    /**
+     * The metadata of the fake database: it holds no table at all.
+     *
+     * <p>The landing reads the metadata of the tables of the destination (to know whether a table
+     * is there already, for instance), so the fake has to answer it.
+     *
+     * @return the metadata
+     */
+    private DatabaseMetaData metadata() {
+        return (DatabaseMetaData) Proxy.newProxyInstance(
+                DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class}, (p, method, args) -> {
+                    switch (method.getName()) {
+                        case "getTables":
+                        case "getColumns":
+                        case "getPrimaryKeys":
+                        case "getIndexInfo":
+                            // no table is in the destination
+                            return emptyResultSet();
+                        case "toString":
+                            return "the recording metadata";
+                        case "hashCode":
+                            return System.identityHashCode(p);
+                        case "equals":
+                            return p == args[0];
+                        default:
+                            return null;
+                    }
+                });
+    }
+
+    /**
+     * A result set that holds no row at all.
+     *
+     * @return the result set
+     */
+    private ResultSet emptyResultSet() {
+        return (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(), new Class<?>[] {ResultSet.class}, (p, method, args) -> {
+                    switch (method.getName()) {
+                        case "next":
+                            return Boolean.FALSE;
+                        case "close":
+                            return null;
+                        case "toString":
+                            return "the empty recording result set";
                         case "hashCode":
                             return System.identityHashCode(p);
                         case "equals":

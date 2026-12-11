@@ -134,12 +134,11 @@ class DdlRewriterTest {
     @DisplayName("the tables of a rename are read")
     void theTablesOfARenameAreRead() {
         assertEquals(
-                List.of(new DdlRewriter.RenamePair("t_a", "t_b"), new DdlRewriter.RenamePair("t_c", "t_d")),
+                List.of(new RenamePair("t_a", "t_b"), new RenamePair("t_c", "t_d")),
                 DdlRewriter.renamePairs("RENAME TABLE t_a TO t_b, t_c TO t_d"));
         // the name of the database is dropped: the destination has its own schema
         assertEquals(
-                List.of(new DdlRewriter.RenamePair("t_a", "t_b")),
-                DdlRewriter.renamePairs("RENAME TABLE `demo`.`t_a` TO `t_b`"));
+                List.of(new RenamePair("t_a", "t_b")), DdlRewriter.renamePairs("RENAME TABLE `demo`.`t_a` TO `t_b`"));
         assertTrue(DdlRewriter.renamePairs("CREATE TABLE t (id INT)").isEmpty());
         assertTrue(DdlRewriter.renamePairs(null).isEmpty());
     }

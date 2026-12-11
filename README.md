@@ -2034,6 +2034,13 @@ a syntax error that the sink could not tell from a transient failure). The landi
 what happens to it (it waits for an operator, or it goes to the dead letter), and the option
 `ddl-policy=skip` skips the DDL and writes it to the dead letter, so that it is not lost.
 
+**A rename whose new name is in the destination already** is reconciled: the rows of the old table
+are copied into the table of the new name (the rows of the new name are the newer ones, they win
+when the two tables have a row with the same key) and the table of the old name is dropped. The
+rows of a table travel on the topic of its name and the rename travels on the topic of its old
+name, so the sink reads the two topics in any order: the table of the new name may be in the
+destination when the rename is read, and the rename of it fails then (`Table 'x' already exists`).
+
 **A conflict target that the destination does not have** (the primary key of the source is not a
 column of the table of the destination, and the schema of the destination is not evolved) is a
 permanent failure as well: the upsert cannot be built out of it. The landing policy decides what
@@ -3797,7 +3804,7 @@ refused it with a foreign key that was broken. The script writes such a transact
 that the destination holds the child and that the sink skipped nothing.
 
 The end-to-end verification of the **semantics of the DDL** (the escapes of the candidate values of
-an ENUM and of a SET, the statements that name no table, and the renames of several tables) is a
+an ENUM and of a SET, the statements that name no table, and the renames of the tables) is a
 script too:
 
 ```bash
@@ -3828,6 +3835,17 @@ hold the schema of the table that had the name before, and the rows of the new t
 decoded against the columns of the old one, so the values would be silently misaligned. The
 script checks that the row that is written after the rename holds the columns of the table that
 took the name.
+
+The rows of a table travel on the topic of its name, and the rename of a table is published on the
+topic of its **old** name: the sink reads the two topics in any order, so the table of the new name
+may be in the destination when the rename is read. The rename failed then — the table of the new
+name was there already — and the failure was read as "the DDL was applied already", so the rename
+was not applied and the destination held two tables where the source holds one. The tables of the
+destination are reconciled now: the rows of the old table are copied into the table of the new name
+(the rows of the new name are the newer ones, they win when the two tables have a row with the same
+key) and the table of the old name is dropped. The script publishes the row of the new name before
+the rename is executed, and it checks that the destination holds one table with the rows of the two
+names.
 
 The last phase asks the schema of several tables at the same time, from many threads at once: the
 connection of the metadata is shared by the binlog thread and by the threads of the management

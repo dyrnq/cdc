@@ -373,6 +373,14 @@ CREATE TABLE t_rename_c (
   c_col VARCHAR(32) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- The table of the rename that finds the table of its new name in the destination already: the
+-- rows of the new name travel on the topic of the new name, so the sink may read them before it
+-- reads the rename.
+CREATE TABLE t_rename_race (
+  id     INT NOT NULL PRIMARY KEY,
+  r_col VARCHAR(32) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- The tables of the schema that is asked at the same time: their columns are different, so an
 -- answer that holds the columns of the other table is visible.
 CREATE TABLE t_schema_a (
@@ -415,7 +423,7 @@ info "the tables of the source are ready"
 
 # The keys of the previous run are removed: the length of the streams is checked.
 for table in t_enum t_rename_a t_rename_b t_rename_c t_rename_d t_rename_e t_rename_x t_rename_y \
-             t_schema_a t_schema_b ddl; do
+             t_rename_race t_rename_race_v2 t_schema_a t_schema_b ddl; do
   python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
     --key "$(stream_key "$table")" del >/dev/null 2>&1 || true
 done
@@ -772,7 +780,74 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. the schema of two tables at the same time
+# 8. the rename whose new name is in the destination already
+# ---------------------------------------------------------------------------
+log "the rename whose new name is in the destination already"
+# The rows of a table travel on the topic of its name, and the rename of a table is published on
+# the topic of its OLD name: the sink reads the two topics in any order, so the table of the new
+# name may be in the destination when the rename is read.
+#
+# The rename failed then: the table of the new name was there already (MySQL refuses the rename
+# with "Table 'x' already exists"), and the failure was read as "the DDL was applied already", so
+# the rename was not applied and the destination held two tables where the source holds one.
+#
+# The order is forced here: the row of the new name is published by hand, and the source is
+# renamed only after the row is in the destination. The message is published in the stream of the
+# old name (the stream the sink reads), but it carries the name of the new table, so the row lands
+# in the table of the new name.
+mysql_root "$DB" -e "INSERT INTO t_rename_race(id, r_col) VALUES (1, 'the row of the old name');"
+if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race;" 1 60; then
+  pass "the row of the old name is in the destination"
+else
+  fail "the row of the old name is not in the destination" \
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race;") rows"
+  exit 1
+fi
+
+# The schema of the table is the one the capture published: the row that is published by hand is
+# decoded against it, and the table of the new name is created with the same primary key as the
+# table of the old name.
+SCHEMA_OF_TABLE=$(python3 "$REDIS_SCRIPT" --host "$REDIS_HOST" --port "$REDIS_PORT" \
+  --key "$(stream_key t_rename_race)" stream --field cdc.schema 2>/dev/null | tail -1)
+publish t_rename_race '{"op":0,"row":{"id":2,"r_col":"the row of the new name","__cdc_f_ts":1700000000000}}' \
+  "cdc.db=$DB" "cdc.table=t_rename_race_v2" "cdc.op=0" "cdc.ts=1700000000000" "cdc.schema=$SCHEMA_OF_TABLE"
+info "the row of the new name is published"
+
+if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race_v2;" 1 60; then
+  pass "the row of the new name is in the destination before the rename" \
+       "the destination holds the table of the new name"
+else
+  fail "the row of the new name is not in the destination" \
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race_v2;") rows"
+  exit 1
+fi
+
+# The source is renamed now: the capture publishes the rename on the topic of the old name, and
+# the table of the new name is in the destination already.
+mysql_root "$DB" -e "RENAME TABLE t_rename_race TO t_rename_race_v2;"
+info "the statement of the rename is executed"
+
+# The tables of the destination are reconciled: the rows of the old table are copied into the table
+# of the new name, and the table of the old name is dropped. The destination holds one table, like
+# the source.
+if wait_for_dest "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race_v2;" 2 60; then
+  pass "the rows of the two names are in the table of the new name" \
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race_v2;") rows"
+else
+  fail "the rows of the two names are not in the table of the new name" \
+       "the destination holds $(mysql_value "SELECT COUNT(*) FROM $DEST.${TPREFIX}t_rename_race_v2;") rows"
+fi
+
+OLD_TABLE=$(mysql_value "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DEST' AND table_name = '${TPREFIX}t_rename_race';")
+if [ "${OLD_TABLE:-1}" = "0" ]; then
+  pass "the table of the old name is gone in the destination"
+else
+  fail "the table of the old name is still in the destination" \
+       "the destination holds the table of the old name and the table of the new one"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. the schema of two tables at the same time
 # ---------------------------------------------------------------------------
 log "the schema of two tables at the same time"
 # The connection of the metadata is shared by the binlog thread and by the threads of the
@@ -804,7 +879,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. the summary
+# 10. the summary
 # ---------------------------------------------------------------------------
 SKIPPED=$(skipped_count)
 DEAD_FILES=$(find "$DEAD_LETTER" -type f -name '*.json' 2>/dev/null | wc -l || true)

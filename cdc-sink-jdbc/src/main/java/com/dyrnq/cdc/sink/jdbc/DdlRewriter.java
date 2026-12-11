@@ -44,14 +44,6 @@ public final class DdlRewriter {
     private DdlRewriter() {}
 
     /**
-     * A table of a {@code RENAME TABLE}: the table of the source, and the name it is renamed to.
-     *
-     * @param oldTable the name of the table of the source
-     * @param newTable the name the table is renamed to
-     */
-    public record RenamePair(String oldTable, String newTable) {}
-
-    /**
      * A {@code RENAME TABLE} that was read: the tables it renames, and the position right after
      * the last one.
      *
