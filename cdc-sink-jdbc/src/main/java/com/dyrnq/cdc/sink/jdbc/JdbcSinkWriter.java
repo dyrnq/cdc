@@ -1407,6 +1407,13 @@ public class JdbcSinkWriter implements SinkWriter {
                 execute(conn, sql);
             } catch (SQLException e) {
                 if (SqlErrors.isAlreadyApplied(e)) {
+                    if (DdlRewriter.isRename(record.ddl())) {
+                        // A rename that fails because the table of the new name is there is not a
+                        // DDL that was applied already: the tables of the destination are not the
+                        // ones of the source, and the operator has to see it.
+                        LOG.log(Level.SEVERE, "The rename was not applied: " + sql, e);
+                        continue;
+                    }
                     // The DDL was applied by an earlier attempt of the same batch: a statement
                     // that creates something cannot be applied twice, so the failure of the
                     // second attempt means that the DDL was applied, not that it was not.

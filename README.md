@@ -2040,6 +2040,8 @@ when the two tables have a row with the same key) and the table of the old name 
 rows of a table travel on the topic of its name and the rename travels on the topic of its old
 name, so the sink reads the two topics in any order: the table of the new name may be in the
 destination when the rename is read, and the rename of it fails then (`Table 'x' already exists`).
+A rename that the destination refuses anyway is an **error** in the log and not a line of INFO: the
+tables of the destination are not the ones of the source, and the operator has to see it.
 
 **A rename that gives the name of a table to another one** is applied in the order that frees the
 name: the statement of MySQL renames the tables in the order it names them, and the table of the

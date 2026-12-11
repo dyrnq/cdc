@@ -5,6 +5,7 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +28,16 @@ final class RecordingConnection {
      * Whether the connection was closed.
      */
     private boolean closed;
+
+    /**
+     * The text of the statements that fail.
+     */
+    private String failure;
+
+    /**
+     * The code of the error of the statements that fail.
+     */
+    private int failureCode;
 
     /**
      * The connection itself: it is the same object for the whole life of the fake one.
@@ -78,6 +89,17 @@ final class RecordingConnection {
      */
     List<String> statements() {
         return statements;
+    }
+
+    /**
+     * Makes the connection fail when a statement that holds the given text is executed.
+     *
+     * @param text the text of the statement
+     * @param code the code of the error (1050 is the table that is there already)
+     */
+    void failOn(String text, int code) {
+        this.failure = text;
+        this.failureCode = code;
     }
 
     /**
@@ -199,7 +221,11 @@ final class RecordingConnection {
                 Statement.class.getClassLoader(), new Class<?>[] {Statement.class}, (p, method, args) -> {
                     switch (method.getName()) {
                         case "execute":
-                            statements.add(String.valueOf(args[0]));
+                            String sql = String.valueOf(args[0]);
+                            statements.add(sql);
+                            if (failure != null && sql.contains(failure)) {
+                                throw new SQLException("Table '" + failure + "' already exists", "S1000", failureCode);
+                            }
                             return Boolean.TRUE;
                         case "close":
                             return null;

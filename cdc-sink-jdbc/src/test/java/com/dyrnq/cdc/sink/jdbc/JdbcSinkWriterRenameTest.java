@@ -1,10 +1,17 @@
 package com.dyrnq.cdc.sink.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogManager;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import com.dyrnq.cdc.model.OpType;
@@ -25,6 +32,63 @@ class JdbcSinkWriterRenameTest {
      * field of the test.
      */
     private static RecordingConnection connection;
+
+    /**
+     * The handlers of the log that were there before the test.
+     */
+    private static List<Handler> handlers;
+
+    /**
+     * The records of the log of the test.
+     */
+    private static final List<LogRecord> RECORDS = new ArrayList<>();
+
+    /**
+     * Watches the log of the landing.
+     *
+     * @return the records of the log
+     */
+    private static List<LogRecord> watchTheLog() {
+        Logger root = LogManager.getLogManager().getLogger("");
+        handlers = List.of(root.getHandlers());
+        RECORDS.clear();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                RECORDS.add(record);
+            }
+
+            @Override
+            public void flush() {
+                // nothing to flush
+            }
+
+            @Override
+            public void close() {
+                // nothing to close
+            }
+        };
+        for (Handler h : handlers) {
+            root.removeHandler(h);
+        }
+        root.addHandler(handler);
+        return RECORDS;
+    }
+
+    /**
+     * Stops the watch of the log of the landing.
+     */
+    private static void unwatchTheLog() {
+        Logger root = LogManager.getLogManager().getLogger("");
+        for (Handler h : root.getHandlers()) {
+            root.removeHandler(h);
+        }
+        if (handlers != null) {
+            for (Handler h : handlers) {
+                root.addHandler(h);
+            }
+        }
+    }
 
     @Test
     @DisplayName("every table of a rename is renamed in the destination")
@@ -69,6 +133,36 @@ class JdbcSinkWriterRenameTest {
                 List.of("RENAME TABLE `landing`.`p_t_order` TO `landing`.`p_t_order_v2`"),
                 connection.statements(),
                 "the table of the rename was not renamed in the destination");
+    }
+
+    @Test
+    @DisplayName("a rename that fails because the table of the new name is there is an error")
+    void aRenameThatFailsBecauseTheTableOfTheNewNameIsThereIsAnError() throws Exception {
+        connection = new RecordingConnection();
+        // MySQL refuses the rename with "Table 'x' already exists"
+        connection.failOn("RENAME TABLE", 1050);
+        TestWriter writer = new TestWriter(options());
+
+        List<LogRecord> records = watchTheLog();
+        try {
+            writer.write(List.of(new SinkRecord(
+                    "flink.demo.t_order",
+                    "",
+                    OpType.DDL,
+                    "demo",
+                    "t_order",
+                    "RENAME TABLE `t_order` TO `t_order_v2`",
+                    1700000000000L,
+                    Map.of())));
+        } finally {
+            unwatchTheLog();
+        }
+
+        assertTrue(
+                records.stream()
+                        .anyMatch(r -> r.getLevel() == Level.SEVERE
+                                && String.valueOf(r.getMessage()).contains("The rename was not applied")),
+                "the rename that was not applied is not an error in the log: " + records);
     }
 
     private static JdbcSinkOptions options() {
