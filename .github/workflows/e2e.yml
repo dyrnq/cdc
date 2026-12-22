@@ -29,6 +29,12 @@ env:
   # download fails from time to time and the job dies before the build even starts. The runners
   # download it from the canonical address of maven central instead.
   MVNW_REPOURL: https://repo.maven.apache.org/maven2
+  # The central refuses the bursts of the downloads with a 429 (too many requests), and a cold
+  # cache is a burst: the key of the cache of the setup-java is the hash of the pom, so every
+  # change of the pom starts the jobs with an empty local repository. The build goes through the
+  # script that tries it again, and the attempts and the pause between them are here.
+  MVN_ATTEMPTS: 4
+  MVN_DELAY_SECONDS: 30
 
 jobs:
   build:
@@ -42,7 +48,7 @@ jobs:
           java-version: "21"
           cache: maven
       - name: the build
-        run: ./mvnw -B clean install
+        run: ./scripts/mvn-ci.sh clean install
       - name: the jars
         run: ls -la cdc-*/target/*.jar
 
@@ -89,7 +95,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the images
         # The images are the way the product is deployed, and no other job of the pipeline builds
         # them: a Dockerfile that does not build any more (or a container that does not come up)
@@ -159,7 +165,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the chaos test
         id: chaos
         env:
@@ -261,7 +267,7 @@ jobs:
           command -v mysql
           command -v psql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the client of ZooKeeper
         run: |
           curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.7/apache-zookeeper-3.9.7-bin.tar.gz \
@@ -350,7 +356,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the cluster of the capture
         id: cluster
         run: ./scripts/ha-cluster-e2e.sh
@@ -443,7 +449,7 @@ jobs:
           command -v mysql
           command -v psql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the landings
         # the capture reads the binlog of MySQL and writes the messages to the Redis, the two
         # sinks read the stream with their own consumer group and land the messages: the rows of
@@ -518,7 +524,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
         # the cluster of Elasticsearch refuses to start when the default of Linux is left alone
         run: sudo sysctl -w vm.max_map_count=262144
@@ -577,7 +583,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the XA transactions
         # the script starts a MySQL of the 9.7 of its own: the tagged GTID is a feature of the
         # 8.4 and later, and the XA transactions are read in the GTID mode
@@ -640,7 +646,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the trimming
         # the trimming of the streams must not drop the entries that a consumer group has not
         # read yet, neither when there is no group at all nor when a group is created while the
@@ -707,7 +713,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
         # the cluster of Elasticsearch refuses to start when the default of Linux is left alone
         run: sudo sysctl -w vm.max_map_count=262144
@@ -776,7 +782,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
         # the cluster of Elasticsearch refuses to start when the default of Linux is left alone
         run: sudo sysctl -w vm.max_map_count=262144
@@ -840,7 +846,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the landing
         # the landing folds the changes of one row: the key of the fold has to tell the rows
         # apart, and the changes of a batch have to keep the order of the binlog, so that a
@@ -902,7 +908,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the DDL
         # the escapes of the candidate values of an ENUM and of a SET, the statements that name
         # no table, and the renames of the tables: the cache of the schema of a table that takes
@@ -961,7 +967,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the refusal of Kafka
         # the script starts a broker of its own, with a message.max.bytes that is smaller than
         # the row of the test: the broker refuses the message for good, and the capture has to
@@ -1018,7 +1024,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the purged binlog
         # the script starts a MySQL of its own and purges the binary logs of it: the check of
         # the start position is done in the file/pos mode, and the takeover of the HA mode
@@ -1079,7 +1085,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends strace
           command -v strace
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of a corrupted offset
         # the script starts a MySQL and a ZooKeeper of its own: the replay of the oldest binlog
         # file of the machine runs into the tables of the other runs, and the ensemble of the
@@ -1142,7 +1148,7 @@ jobs:
           command -v mysql
           command -v psql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the big transaction
         # the script starts a MySQL of its own: the binlog of the machine is polluted, and the
         # transaction that is too big has to be the only one of the window
@@ -1203,7 +1209,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the Elasticsearch needs a bigger map count
         # the cluster of Elasticsearch refuses to start when the default of Linux is left alone
         run: sudo sysctl -w vm.max_map_count=262144
@@ -1267,7 +1273,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the filtering
         # the capture is started once per phase with the filters of the phase: the rows of the
         # tables that are kept are published and land, and the rows of the tables that are let go
@@ -1364,7 +1370,7 @@ jobs:
           command -v mysql
           command -v psql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the e2e of the time types
         # the capture reads the binlog of MySQL and writes the messages to the Redis, the two
         # sinks read the stream with their own consumer group and land the messages: the time
@@ -1436,7 +1442,7 @@ jobs:
           fi
           command -v mysql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the RocketMQ e2e
         # the script starts a RocketMQ of its own (a name server and a broker) and stops it
         # at the end
@@ -1529,7 +1535,7 @@ jobs:
           command -v mysql
           command -v psql
       - name: the build
-        run: ./mvnw -B clean install -DskipTests
+        run: ./scripts/mvn-ci.sh clean install -DskipTests
       - name: the client of ZooKeeper
         run: |
           curl -fsSL https://archive.apache.org/dist/zookeeper/zookeeper-3.9.7/apache-zookeeper-3.9.7-bin.tar.gz \

@@ -20,6 +20,12 @@ env:
   # it (the one of the local runs) is not reachable from the runners of the CI, so they download
   # it from the canonical address of maven central instead.
   MVNW_REPOURL: https://repo.maven.apache.org/maven2
+  # The central refuses the bursts of the downloads with a 429 (too many requests), and a cold
+  # cache is a burst: the key of the cache of the setup-java is the hash of the pom, so every
+  # change of the pom starts the jobs with an empty local repository. The build goes through the
+  # script that tries it again, and the attempts and the pause between them are here.
+  MVN_ATTEMPTS: 4
+  MVN_DELAY_SECONDS: 30
 
 jobs:
   release:
@@ -58,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PROJECT_VERSION=$(./mvnw -B -q help:evaluate -Dexpression=project.version -DforceStdout | tail -n 1)
+          PROJECT_VERSION=$(./scripts/mvn-ci.sh -q help:evaluate -Dexpression=project.version -DforceStdout | tail -n 1)
           echo "the tag: ${TAG_VERSION}, the project: ${PROJECT_VERSION}"
           if [ "$TAG_VERSION" != "$PROJECT_VERSION" ]; then
             echo "the tag does not carry the version of the project" >&2
@@ -66,7 +72,7 @@ jobs:
           fi
 
       - name: the build
-        run: ./mvnw -B clean install
+        run: ./scripts/mvn-ci.sh clean install
 
       - name: the mysql client
         run: |
