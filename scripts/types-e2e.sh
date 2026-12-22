@@ -29,9 +29,9 @@
 #   8. the two landings hold no poison and no dead letter.
 #
 # The document of a JSON column is published as the base64 of the **binary JSON** of MySQL (the
-# contract of the capture, see the README), and the destinations decode it: the landing of MySQL
-# writes the document of the source in its JSON column, and the index of Elasticsearch holds it
-# as an object. The two landings consume every message that the capture published - the three
+# contract of the capture, see docs/wire-format.md), and the destinations decode it: the landing
+# of MySQL writes the document of the source in its JSON column, and the index of Elasticsearch
+# holds it as an object. The two landings consume every message that the capture published - the three
 # inserts of the rows and the two partial updates of the document - so the document that lands is
 # the document of the source after the updates.
 #
@@ -267,7 +267,7 @@ wait_for_messages() {
 #                                 given as the last argument.
 #
 # The document of a JSON column is published as the base64 of the binary JSON of MySQL: the
-# decoder below is the one of the capture (the format is described in the README).
+# decoder below is the one of the capture (the format is described in docs/wire-format.md).
 message() {
   python3 - "$WORK/messages.jsonl" "$1" "$2" "$3" "$4" "${5:-}" <<'PY' 2>/dev/null || true
 import base64, hashlib, json, struct, sys
